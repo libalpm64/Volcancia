@@ -2,35 +2,37 @@
 
 The [analysis guide](analysis.md) follows a value through a Windows x64 function. The [backend contract](backend-contract.md) explains when the compiler can emit code.
 
-The root [Cargo manifest](../Cargo.toml) defines the toolchain-facing package, common dependency versions and the workspace-wide prohibition on unsafe Rust. All workspace packages are default members. The CLI binary is `volcanica`. Existing tests and examples use the root library.
+The root [Cargo manifest](../Cargo.toml) defines the toolchain-facing package, common dependency versions and the workspace-wide prohibition on unsafe Rust. All workspace packages are default members. The CLI binary is volcanica. Existing tests and examples use the root library.
 
 ## Choose a dependency
 
-| Package | Responsibility | Direct workspace dependencies |
-| --- | --- | --- |
-| [volcanica-x64](../crates/x64/src/lib.rs) | Typed AMD64 instructions, register views, decoder and encoder | None |
-| [volcanica-core](../crates/core/src/lib.rs) | PE reader, identity maps, unwind records, discovery and control-flow graphs | x64 |
-| [volcanica-ir](../crates/ir/src/ir.rs) | SSA, lifting, verification, interpretation, optimization and investigation | core, x64 |
-| [volcanica-codegen](../crates/codegen/src/lib.rs) | Scalar compilation with optional spills, strict no-spill identity selection, layout and fragment checks | core, x64, ir |
-| [volcanica-observe](../crates/observe/src/lib.rs) | Import and validation of saved checkout observations | core, ir |
-| [volcanica-lang](../crates/lang/src/lib.rs) | [Analysis language](language.md), typed helpers, symbolic formulas, SSA expression queries and [verified local optimization passes](language.md#prove-and-apply-a-pass) and scalar SSA lowering | core, ir |
-| [volcanica-sdk](../crates/sdk/src/lib.rs) | Combined API and local procedure compiler | core, x64, ir, codegen, lang |
-| [volcanica](../src/lib.rs) | Original API, [CLI](../src/cli/main.rs), examples and integration tests | sdk, observe |
+Most projects can start with [volcanica-sdk](../crates/sdk/src/lib.rs). It brings together the x64, core, ir, codegen and lang crates and adds the local procedure compiler. The root [volcanica](../src/lib.rs) package uses the SDK and observe for its original API, [CLI](../src/cli/main.rs) and tests.
+
+### Reading a binary
+
+[volcanica-x64](../crates/x64/src/lib.rs) decodes and encodes AMD64 instructions and models register views. It has no workspace dependencies. [volcanica-core](../crates/core/src/lib.rs) builds on x64 to read PE images, map addresses, inspect unwind records and discover control flow.
+
+[volcanica-ir](../crates/ir/src/ir.rs) uses both crates to lift instructions into SSA. It also verifies, interprets and optimizes the result.
+
+### Working with SSA
+
+[volcanica-observe](../crates/observe/src/lib.rs) imports and validates saved checkout observations. [volcanica-lang](../crates/lang/src/lib.rs) implements the [analysis language](language.md) and lowers scalar formulas to SSA. Both depend on core and ir.
+
+[volcanica-codegen](../crates/codegen/src/lib.rs) uses core, x64 and ir to select instructions and check the resulting fragments. Scalar compilation can spill values to the stack. Identity selection requires them to fit in registers.
 
 ## Source layout
 
 See the [examples index](../examples/README.md) for runnable programs and the [unit test guide](../tests/unit/README.md) for private test modules.
 
-Each crate keeps its Rust files at the top of `src/` or one directory below it. Each group has one entry point named `mod.rs`. For example, [cfg](../crates/core/src/cfg/mod.rs) builds control-flow graphs and [value_facts](../crates/ir/src/value_facts/mod.rs) tracks known values across branches and loops. Explicit Rust `#[path]` declarations preserve the existing module hierarchy and visibility where the file layout differs.
+Each crate keeps its Rust files at the top of src/ or one directory below it. Each group has one entry point named mod.rs. For example, [cfg](../crates/core/src/cfg/mod.rs) builds control-flow graphs and [value_facts](../crates/ir/src/value_facts/mod.rs) tracks known values across branches and loops. Explicit Rust `#[path]` declarations preserve the existing module hierarchy and visibility where the file layout differs.
 
-| Area | Entry points |
-| --- | --- |
-| IR types and instructions | [IR](../crates/ir/src/ir.rs), [lifting](../crates/ir/src/lift/mod.rs), [verification](../crates/ir/src/verify.rs) |
-| Dataflow and control flow | [Shared engine](../crates/ir/src/dataflow.rs), [control graph](../crates/ir/src/flow/mod.rs), [value facts](../crates/ir/src/value_facts/mod.rs) |
-| Path and loop analysis | [Paths](../crates/ir/src/paths/mod.rs), [iterations](../crates/ir/src/iteration/mod.rs) |
-| Investigation and reporting | [Investigation](../crates/ir/src/investigation/mod.rs), [survey](../crates/ir/src/survey/mod.rs), [cross-call proofs](../crates/ir/src/cross_call/mod.rs) |
-| Compilation | [Frames](../crates/codegen/src/framed/mod.rs), [arguments](../crates/codegen/src/arguments/mod.rs), [outputs](../crates/codegen/src/outputs/mod.rs) |
-| Instruction selection and layout | [Scalar](../crates/codegen/src/scalar/mod.rs), [structural](../crates/codegen/src/structural/mod.rs), [layout](../crates/codegen/src/layout.rs) |
+### Following a function through the source
+
+Start with the [lifter](../crates/ir/src/lift/mod.rs) and [verifier](../crates/ir/src/verify.rs). The [dataflow engine](../crates/ir/src/dataflow.rs) propagates facts through the [control graph](../crates/ir/src/flow/mod.rs). For a loop, follow the [paths](../crates/ir/src/paths/mod.rs) through successive [iterations](../crates/ir/src/iteration/mod.rs).
+
+The [investigation](../crates/ir/src/investigation/mod.rs) follows one result. The [survey](../crates/ir/src/survey/mod.rs) looks across the image and uses [cross-call proofs](../crates/ir/src/cross_call/mod.rs) to connect callers to callees.
+
+For native code, start with [frames](../crates/codegen/src/framed/mod.rs) and check the function's [arguments](../crates/codegen/src/arguments/mod.rs) and [outputs](../crates/codegen/src/outputs/mod.rs). The [scalar backend](../crates/codegen/src/scalar/mod.rs) selects instructions for formulas. [Structural relocation](../crates/codegen/src/structural/mod.rs) preserves an existing [layout](../crates/codegen/src/layout.rs).
 
 ## Binary and source compilation
 
@@ -67,9 +69,9 @@ The analyzer borrows the supplied bytes. Reuse it across entries so discovery ca
 - Add instruction semantics to the [lifter](../crates/ir/src/lift/mod.rs). Keep the [verifier](../crates/ir/src/verify.rs), [interpreter](../crates/ir/src/eval.rs) and [operand traversal](../crates/ir/src/traverse.rs) consistent. The optimizer and dataflow analysis share internal SSA types and remain in the same package.
 - The [procedure compiler](../crates/sdk/src/program/mod.rs) connects typed local functions to the scalar backend. Its [verification pass](../crates/sdk/src/program/verify.rs) reconstructs local edges and compares the source interpreter with the re-lifted IR.
 - The [independent scalar selector](../crates/codegen/src/scalar/mod.rs) consumes verified SSA from the language frontend. It uses the shared x64 encoder and decoder.
-- The identity selector obtains source graphs and instruction patterns through `volcanica_ir::lowering`. The IR crate has no dependency on code generation. The [backend contract](backend-contract.md) describes the current limits.
+- The identity selector obtains source graphs and instruction patterns through volcanica_ir::lowering. The IR crate has no dependency on code generation. The [backend contract](backend-contract.md) describes the current limits.
 - Keep fixture-specific evidence validation in [observe](../crates/observe/src/checkout/mod.rs). The general investigation graph stays in IR. The observation adapter reads saved data and performs no live capture.
-- The root package exposes `volcanica::ir::backend` and `volcanica::checkout`. Applications can also use `volcanica_sdk::codegen` and `volcanica_observe::checkout` directly. The compatibility layer re-exports the same Rust types.
+- The root package exposes volcanica::ir::backend and volcanica::checkout. Applications can also use volcanica_sdk::codegen and volcanica_observe::checkout directly. The compatibility layer re-exports the same Rust types.
 
 ## Verify changes
 

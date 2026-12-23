@@ -2,11 +2,11 @@
 
 Volcanica is a Rust toolkit for analyzing and recompiling Windows x64 binaries. Its command-line tools and Rust SDK read PE files offline, so you can inspect a function, trace what it computes, and check whether it can move without running the binary.
 
-**Research preview.** The code, APIs and command-line interface may change substantially.
+Volcanica is a research project. The code and its interfaces may change substantially.
 
 ## How it works
 
-A loop exits when a number reaches 256. In the [test program](tests/native/branch.S) it exits when the counter is only 3. **What did the processor actually compare?**
+The loop in the [test program](tests/native/branch.S) checks for a value of at least 256. Why does it exit when the counter is only 3?
 
 <p align="center">
   <img src="docs/figures/overview.svg" width="610" alt="On visit three the loop reads 2. On visit four the high byte changes from 0 to 1, so the loop reads 259 and exits.">
@@ -18,15 +18,9 @@ The [analysis guide](docs/analysis.md) follows the branch through the loop. The 
 
 ## Benchmarks
 
-Volcanica reached **72.48% average SSA recompilation coverage** across 455 Windows x64 binaries from a larger benchmark corpus. The goal is 90%. Each checkpoint below uses the same files and code ranges.
+Across 455 Windows x64 binaries, average SSA recompilation coverage rose from 53.78% at baseline to 71.64% in the previous run and 72.48% in the latest run. Each binary counts equally. The number that met the 90% goal grew from 18 to 49 to 54.
 
-| Checkpoint | Average per binary | Coverage by bytes | Binaries at or above 90% |
-| --- | ---: | ---: | ---: |
-| Baseline | 53.78% | 67.39% | 18 |
-| Previous | 71.64% | 76.64% | 49 |
-| Latest | **72.48%** | **76.93%** | **54** |
-
-Coverage measures the share of eligible code bytes the SSA compiler accepted, including code that requires [explicit assumptions about callers or memory](docs/backend-contract.md). The per-binary average gives each file equal weight. Coverage by bytes gives larger files more weight.
+Coverage measures how much eligible code the compiler accepted. Some ranges require [assumptions about callers or memory](docs/backend-contract.md). Counting bytes across the whole corpus gives larger binaries more weight. By that measure coverage rose from 67.39% to 76.64% to 76.93%.
 
 In the latest run, 230 binaries improved and 225 held steady. All previously accepted ranges kept the same output hash and classification.
 
@@ -36,9 +30,9 @@ In the latest run, 230 binaries improved and 225 held steady. All previously acc
   <img src="docs/figures/translation.svg" width="540" alt="The Rust compiler backend accepts .vc programs or supported x64 functions and emits x64 code.">
 </p>
 
-Volcanica can compile a `.vc` program or rebuild a supported x64 function. Both paths produce x64 code. The stem of each T tells you which language the compiler is written in.
+Volcanica can compile a .vc program or rebuild a supported x64 function. Both paths produce x64 code. The stem of each T tells you which language the compiler is written in.
 
-Volcanica's `.vc` language lets you query a function's SSA, simplify symbolic expressions, and test optimization rules. The [word sum example](examples/queries/word_sum.vc) simplifies a bitwise expression for any two unsigned 32-bit inputs.
+Volcanica's .vc language lets you query a function's SSA, simplify symbolic expressions, and test optimization rules. The [word sum example](examples/queries/word_sum.vc) simplifies a bitwise expression for any two unsigned 32-bit inputs.
 
 ```text
 ((a | b) + (a & b))  →  a + b
@@ -54,7 +48,7 @@ Download the [Windows x64 release](https://github.com/libalpm64/Volcancia/releas
 .\volcanica.exe eval .\examples\queries\word_sum.vc
 ```
 
-To build from source, install Rust with [rustup](https://rustup.rs/) and add the x64 MinGW-w64 tools to your `PATH`. From the repository root, run the following commands in PowerShell.
+To build from source, install Rust with [rustup](https://rustup.rs/) and add the x64 MinGW-w64 tools to your PATH. From the repository root, run the following commands in PowerShell.
 
 ```powershell
 cargo build --release --locked --bin volcanica
