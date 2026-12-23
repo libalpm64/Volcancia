@@ -1,0 +1,21 @@
+// Sum up to 15 items. Alternate full price and a 25% discount.
+fn discounted(price: u64) -> u64 {
+    return price - (price >> 2)
+}
+
+fn main(units: u32, price: u64, fee: u64) -> u64 {
+    let count = units & 15
+    var i: u32 = 0
+    var total = fee
+    while i < count {
+        let odd = i & 1
+        if odd == 0 {
+            total = total + price
+        } else {
+            let sale = discounted(price)
+            total = total + sale
+        }
+        i = i + 1
+    }
+    return total
+}

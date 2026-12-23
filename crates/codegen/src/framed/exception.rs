@@ -1,0 +1,1250 @@
+//! Identity SSA selection at the original instruction offsets. The original
+//! handler, language data, frame layout and image must remain mapped.
+use super::fixed::ReadCheck;
+use super::*;
+use crate::structural;
+
+// Preserve the preferred product. Evidence from a failed attempt can
+// schedule another verifier but can never certify its result.
+#[derive(Default)]
+struct Selection {
+    layout: bool,
+    missing_landing: bool,
+    residual: bool,
+    effects: bool,
+    disputed: BTreeSet<u32>,
+}
+impl Selection {
+    fn observe(&mut self, stage: &str, err: &anyhow::Error) {
+        if stage == "compact"
+            && let Some(read) = err.downcast_ref::<Unproved>()
+        {
+            self.disputed.insert(read.site);
+            if let Some(report) = &read.report {
+                self.disputed.extend(&report.unresolved);
+            }
+        }
+        self.layout |= stage == "layout";
+        self.missing_landing |=
+            stage == "layout" && err.to_string().contains("unverified landing call");
+        self.residual |= err.is::<Unproved>()
+            || homes::missing_read(err)
+            || matches!(
+                err.to_string().as_str(),
+                "uninitialized caller home slot" | "missing outgoing bytes"
+            );
+        self.effects |= self.residual
+            || matches!(
+                err.to_string().as_str(),
+                "atomic fixed memory trace" | "stack spill live at call"
+            );
+    }
+}
+
+fn pending_tail(t: &TailCall) -> bool {
+    !t.open_successors.is_empty()
+        || !t.open_continuations.is_empty()
+        || !t.open_dispatches.is_empty()
+}
+
+pub type ExceptionBody = FixedBody<ir::ExceptionSsa>;
+pub struct FixedBody<S> {
+    /// Block RVA to original table RVA. No runtime index bound is implied.
+    pub open_tables: BTreeMap<u32, u32>,
+    pub landing_evidence: BTreeMap<u32, structural::LandingEvidence>,
+    pub declared_jumps: BTreeMap<u32, u32>,
+    pub declared_calls: BTreeMap<u32, u32>,
+    /// Incoming bytes verified on every discovered direct caller of a fixed body.
+    pub input_contract: Option<StackContract>,
+    /// Reads of arbitrary initial bytes paired at the same instruction offsets.
+    /// Only single-entry fixed SSA can carry this certificate.
+    pub paired_reads: Vec<Access>,
+    /// Conditional equivalence at unchanged direct calls, never a definition.
+    pub paired_call_reads: Vec<PairedCallRead>,
+    /// Direct fixed-offset exits and their transitive incoming obligations.
+    pub tails: Vec<TailCall>,
+    /// Callee output evidence used to establish definite initialization.
+    pub stack_writes: Vec<StackWrite>,
+    pub ssa: S,
+    pub fragment: structural::Fragment,
+    pub allocation: Allocation,
+    pub frame: Frame,
+}
+
+/// A re-encoded body that still needs linker evidence remains excluded.
+/// compile_traced exposes these obligations without exporting the bytes.
+#[derive(Debug, Serialize)]
+pub struct PendingFixedTails {
+    pub entry_rva: u32,
+    pub calls: Vec<TailCall>,
+}
+impl std::fmt::Display for PendingFixedTails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("open fixed tail")
+    }
+}
+impl std::error::Error for PendingFixedTails {}
+
+pub enum CompiledRange {
+    Joined(Box<Joined>),
+    Independent(Box<Independent>, Option<StackContract>),
+    /// Verified single-entry SSA, re-encoded at the original slot offsets.
+    Fixed(Box<FixedBody<ir::Function>>),
+    Exception(Box<ExceptionBody>),
+    Regions(Box<FixedBody<ir::RegionSsa>>),
+}
+
+/// One immutable image and caller index. Exception-bearing ranges have
+/// different linker obligations, so carry their original unwind reference.
+pub struct RangeCompiler<'a, 'data> {
+    analyzer: &'a Analyzer<'data>,
+    image: structural::Image<'a, 'data>,
+    pub(super) effects: outputs::EffectCache,
+    pub(super) tail_cache: tail::TailCache,
+    pub(super) objects: homes::ObjectCache,
+    pub(super) read_only: homes::ReadOnlyCache,
+    pub(super) private_cache: tail::PrivateCache,
+    pub(super) callers: CallerIndex<'a, 'data>,
+}
+impl<'a, 'data> RangeCompiler<'a, 'data> {
+    pub(super) fn placement_delta(&self) -> Result<u32> {
+        self.analyzer
+            .map()
+            .headers
+            .image_size
+            .checked_next_multiple_of(65536)
+            .context("placement overflow")
+    }
+
+    pub(super) fn constant_word(&self, rva: u32) -> Option<i32> {
+        self.image.constant_word(rva)
+    }
+
+    pub(super) fn image_analyzer(&self) -> &Analyzer<'data> {
+        self.analyzer
+    }
+    pub fn new(a: &'a Analyzer<'data>) -> Result<Self> {
+        let image = structural::Image::new(a)?;
+        let callers = CallerIndex::with_layout(a, &image)?;
+        Ok(Self {
+            analyzer: a,
+            image,
+            effects: Default::default(),
+            tail_cache: Default::default(),
+            objects: Default::default(),
+            read_only: Default::default(),
+            private_cache: Default::default(),
+            callers,
+        })
+    }
+    /// Share the immutable structural index with offline coverage surveys.
+    pub fn structural_image(&self) -> &structural::Image<'a, 'data> {
+        &self.image
+    }
+
+    /// Separate compilation only. Linkers must discharge the returned
+    /// contract before accepting the fragment for a specific caller.
+    pub fn compile_unbound(&self, entry: u32) -> Result<(Independent, StackContract)> {
+        self.callers.compile_unbound(entry, self)
+    }
+    pub fn compile(&self, entry: u32) -> Result<CompiledRange> {
+        self.compile_traced(entry, |_, _| {})
+    }
+
+    /// Report failed alternatives even when a later selection succeeds.
+    /// The returned result remains authoritative for the final path.
+    pub fn compile_traced(
+        &self,
+        entry: u32,
+        mut rejected: impl FnMut(&'static str, &anyhow::Error),
+    ) -> Result<CompiledRange> {
+        let mut plan = Selection::default();
+        let result = self.single_range(entry, |stage, err| {
+            plan.observe(stage, err);
+            rejected(stage, err);
+        });
+        if result.is_err()
+            && let Some(f) = self.analyzer.map().lookup(entry)
+            && f.range.begin_rva == entry
+        {
+            let group = f.unwind.as_ref().is_some_and(|u| u.chain.is_some())
+                || self
+                    .analyzer
+                    .map()
+                    .lookup(f.range.end_rva)
+                    .and_then(|n| n.unwind.as_ref())
+                    .is_some_and(|u| u.chain == Some(f.range));
+            let mut retry_cookie = false;
+            if group
+                || self.analyzer.region_cookie_handler(f.range).is_ok()
+                || (plan.layout
+                    && self.analyzer.at(entry).is_ok_and(|g| {
+                        !g.unvisited.is_empty()
+                            && (g.instructions().any(|l| l.instruction.mnemonic == "int3")
+                                || (f.unwind.as_ref().is_some_and(|u| u.handler_rva.is_none())
+                                    && self.analyzer.independent_alignment(&g).is_err()))
+                    }))
+            {
+                match self.joined(entry) {
+                    Ok(body) => return Ok(body),
+                    Err(e) => {
+                        let reason = e.to_string();
+                        retry_cookie = !group
+                            && (reason.contains("unverified landing call")
+                                || reason.contains("no exact SSA encoding"));
+                        rejected(
+                            if group {
+                                "joint attempt"
+                            } else {
+                                "runtime regions"
+                            },
+                            &e,
+                        )
+                    }
+                }
+            }
+            if !group
+                && f.unwind
+                    .as_ref()
+                    .is_some_and(|u| u.handler_rva.is_some() && u.termination_handler)
+            {
+                let destination = entry
+                    .checked_add(self.placement_delta()?)
+                    .context("placement overflow")?;
+                match self.compile_eh_regions(entry, destination) {
+                    Ok(body) => return Ok(CompiledRange::Regions(Box::new(body))),
+                    Err(e) => rejected("FH4 relative", &e),
+                }
+            }
+            let gs_cookie = !group && self.analyzer.cookie_handler(f.range).is_ok();
+            if !group
+                && let Some(u) = f
+                    .unwind
+                    .as_ref()
+                    .filter(|u| u.handler_rva.is_none() || gs_cookie)
+            {
+                let destination = || {
+                    entry
+                        .checked_add(self.placement_delta()?)
+                        .context("placement overflow")
+                };
+                if u.handler_rva.is_none() {
+                    for (enabled, stage, compose) in [
+                        (plan.residual, "residual replay", false),
+                        (plan.effects, "composed memory", true),
+                    ] {
+                        if !enabled {
+                            continue;
+                        }
+                        let attempt = || -> Result<CompiledRange> {
+                            let layout = self.image.fixed_layout(entry)?;
+                            ensure!(
+                                !layout.has_region_roots()
+                                    && layout.open_tables.is_empty()
+                                    && layout.terminal_site().is_none(),
+                                "open residual layout"
+                            );
+                            let body = self.checked_layout(
+                                layout,
+                                u,
+                                destination()?,
+                                None,
+                                Some(if compose {
+                                    ReadCheck::Composed(&plan.disputed)
+                                } else {
+                                    ReadCheck::Definite(&plan.disputed)
+                                }),
+                            )?;
+                            ensure!(body.fragment.retained == 0, "retained residual instruction");
+                            Ok(CompiledRange::Fixed(Box::new(body)))
+                        };
+                        match attempt() {
+                            Ok(body) => return Ok(body),
+                            Err(e) => rejected(stage, &e),
+                        }
+                    }
+                }
+                if (!plan.layout || plan.missing_landing)
+                    && matches!(u.frame_register, None | Some(5))
+                {
+                    let attempt = || -> Result<CompiledRange> {
+                        let layout = if gs_cookie {
+                            self.image.chained_layout(&[f.range])?.0
+                        } else {
+                            self.relocation_layout(f.range)?
+                        };
+                        ensure!(
+                            layout.open_tables.is_empty() && layout.terminal_site().is_none(),
+                            "open relocation layout"
+                        );
+                        let body = self.checked_layout(
+                            layout,
+                            u,
+                            destination()?,
+                            None,
+                            Some(ReadCheck::Relocated(&plan.disputed)),
+                        )?;
+                        ensure!(
+                            !body.tails.iter().any(pending_tail)
+                                && body
+                                    .input_contract
+                                    .as_ref()
+                                    .is_none_or(|c| c.blocker.is_none()),
+                            "open relocation contract"
+                        );
+                        Ok(CompiledRange::Fixed(Box::new(body)))
+                    };
+                    match attempt() {
+                        Ok(b) => return Ok(b),
+                        Err(e) => rejected("relocation retry", &e),
+                    }
+                }
+                if retry_cookie && gs_cookie && plan.disputed.is_empty() {
+                    match self.joined_checked(entry, ReadCheck::Relocated(&plan.disputed)) {
+                        Ok(body) => return Ok(body),
+                        Err(e) => rejected("cookie relocation", &e),
+                    }
+                }
+                if u.handler_rva.is_none() && plan.layout && plan.disputed.is_empty() {
+                    for stable in [false, true] {
+                        let attempt = || -> Result<CompiledRange> {
+                            let layout = self.image.verified_partition(entry, stable)?;
+                            ensure!(
+                                layout.has_region_roots()
+                                    && layout.open_tables.is_empty()
+                                    && layout.terminal_site().is_none(),
+                                "no closed secondary roots"
+                            );
+                            let ssa = layout.lift_region_ssa()?;
+                            self.finish_regions(layout, ssa, u, destination()?, None)
+                        };
+                        match attempt() {
+                            Ok(b) => return Ok(b),
+                            Err(e) => rejected(
+                                if stable {
+                                    "stable partition"
+                                } else {
+                                    "entry partition"
+                                },
+                                &e,
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn single_range(
+        &self,
+        entry: u32,
+        mut rejected: impl FnMut(&'static str, &anyhow::Error),
+    ) -> Result<CompiledRange> {
+        let a = self.analyzer;
+        let dest = || {
+            entry
+                .checked_add(self.placement_delta()?)
+                .context("placement overflow")
+        };
+        let u = a.map().lookup(entry).and_then(|f| f.unwind.as_ref());
+        if u.is_some_and(|u| u.handler_rva.is_some() || u.chain.is_some()) {
+            return Ok(CompiledRange::Exception(Box::new(
+                self.compile_exception(entry, dest()?)?,
+            )));
+        }
+        // Keep the existing fixed-slot product for home saves whenever
+        // available. Neither strategy can discharge the other's obligations.
+        let prefer_fixed = u.is_some_and(|u| {
+            u.prologue_size != 0
+                && u.codes
+                    .iter()
+                    .any(|c| matches!(c.op, Operation::Save { .. }))
+        });
+        let compact = || self.callers.compile_indexed(entry, Some(self));
+        let first = (!prefer_fixed).then(compact);
+        let mut single_root = false;
+        let mut landings = BTreeMap::new();
+        // A newly verified frameless target can make compact lowering
+        // available to a formerly fixed caller. Keep the caller's offsets
+        // when the independent fixed proof also succeeds.
+        let preserve_offsets = matches!(&first, Some(Ok((Some(body),_))) if body.calls.iter().any(|c|
+            matches!(c.target, ExternalTarget::Direct{rva} if a.discovery().is_ok_and(|d|d.shifted_dispatch(rva) || d.aligned_tail_dependency(rva)))));
+        if preserve_offsets || !matches!(first, Some(Ok(_))) {
+            if let Some(Err(original)) = &first {
+                rejected("compact", original);
+            }
+            // A failed caller proof stays failed. Reuse the fixed-slot
+            // emitter only for a separately verified identity lowering.
+            if let Some(u) = u
+                && let Ok(layout) = self
+                    .image
+                    .fixed_layout(entry)
+                    .inspect_err(|e| rejected("layout", e))
+            {
+                if !layout.has_region_roots()
+                    && first.as_ref().is_none_or(
+                        |r| matches!(r, Err(e) if e.is::<independent::MissingCallBoundary>() || e.is::<independent::ReplayRequired>()),
+                    )
+                {
+                    single_root = true;
+                    landings.extend(
+                        layout
+                            .landing_evidence
+                            .iter()
+                            .map(|(&site, p)| (site, p.target)),
+                    );
+                }
+                if layout.has_region_roots() {
+                    if !preserve_offsets
+                        && let Ok(ssa) = layout
+                            .lift_region_ssa()
+                            .inspect_err(|e| rejected("region SSA", e))
+                    {
+                        return self.finish_regions(layout, ssa, u, dest()?, None);
+                    }
+                } else if !matches!(&first, Some(Err(e)) if e.is::<Unproved>())
+                    && let Ok(body) = self
+                        .single_layout(layout, u, dest()?, None)
+                        .inspect_err(|e| rejected("fixed SSA", e))
+                {
+                    if body.tails.iter().any(pending_tail) {
+                        let error = anyhow::Error::new(PendingFixedTails {
+                            entry_rva: entry,
+                            calls: body.tails,
+                        });
+                        rejected("fixed SSA", &error);
+                    } else {
+                        return Ok(CompiledRange::Fixed(Box::new(body)));
+                    }
+                }
+            }
+        }
+        // Keep successful products stable. Only retry compact lowering
+        // for verified gap destinations or paired atomic and trap instructions. Run both
+        // argument-width inference and the normal emitted-call replay.
+        let (body, contract) = first
+            .unwrap_or_else(|| compact().inspect_err(|e| rejected("compact", e)))
+            .or_else(|original| {
+                if !(original.is::<independent::MissingCallBoundary>() && !landings.is_empty()
+                    || original.is::<independent::ReplayRequired>() && single_root)
+                {
+                    return Err(original);
+                }
+                self.callers
+                    .attempt(entry, |a, at, n| {
+                        independent::compile_bound(
+                            a,
+                            at,
+                            n,
+                            true,
+                            true,
+                            Evidence::default(),
+                            (Some(self), Some(&landings)),
+                        )
+                    })
+                    .inspect_err(|e| rejected("compact landing", e))
+            })?;
+        // Both compact exceptions prefer independently proven secondary roots.
+        // An extended tail alone permits fallback on emission failure.
+        // An actual stack XOR requires the region result, including its error.
+        let extended = body
+            .as_ref()
+            .is_some_and(|b| b.tails.iter().any(|t| !t.extended_frames.is_empty()));
+        let check_xor = body.as_ref().is_none_or(|b| {
+            b.fragment
+                .instructions
+                .iter()
+                .any(|i| allocate::stack_xor(&i.decoded))
+        });
+        if let Some(u) = u
+            && (extended || check_xor)
+            && let Ok(graph) = a.at(entry)
+            && !graph.unvisited.is_empty()
+        {
+            let required = check_xor
+                && graph
+                    .instructions()
+                    .any(|l| allocate::stack_xor(&l.instruction));
+            if (extended || required)
+                && let Ok(layout) = self.image.lift(entry)
+                && layout.has_region_roots()
+                && let Ok(ssa) = layout.lift_region_ssa()
+            {
+                let regions = self.finish_regions(layout, ssa, u, dest()?, None);
+                if required || regions.is_ok() {
+                    return regions;
+                }
+            }
+        }
+        if let Some(reason) = contract.as_ref().and_then(|c| c.blocker) {
+            let error = anyhow::anyhow!(reason);
+            rejected("compact contract", &error);
+            // A new compact footprint can expose an unbound stack input
+            // where selection previously stopped earlier. Keep the fixed
+            // region path available on the same independently proven holes.
+            // Never return the unbound compact fragment here.
+            if reason == "no independent direct caller"
+                && self
+                    .image
+                    .primary_layout(entry)
+                    .inspect_err(|e| rejected("primary layout", e))
+                    .is_ok()
+                && let Ok(fixed) = self
+                    .compile_regions(entry, dest()?)
+                    .inspect_err(|e| rejected("fixed regions", e))
+            {
+                return Ok(fixed);
+            }
+            return Err(error);
+        }
+        let body = body.context("missing SSA body")?;
+        // The frame-local retry is a fallback. Keep a verified multi-root
+        // layout ahead of it so secondary entry offsets remain stable.
+        if body
+            .read_proof
+            .as_ref()
+            .or_else(|| body.memory_equivalence.as_ref()?.initialization.as_deref())
+            .is_some_and(|p| p.strategy == Some("frame-local"))
+            && let Ok(fixed) = self.compile_regions(entry, dest()?)
+        {
+            return Ok(fixed);
+        }
+        Ok(CompiledRange::Independent(Box::new(body), contract))
+    }
+
+    /// Reproduce the fixed-slot SSA product when a linker needs stable
+    /// offsets even though compact selection is also available.
+    pub fn compile_regions(&self, entry: u32, destination: u32) -> Result<CompiledRange> {
+        let a = self.analyzer;
+        let record = a
+            .map()
+            .lookup(entry)
+            .filter(|r| r.range.begin_rva == entry)
+            .context("missing region entry")?;
+        let u = record.unwind.as_ref().context("missing region unwind")?;
+        ensure!(
+            u.handler_rva.is_none() && u.chain.is_none(),
+            "requires exception compilation"
+        );
+        let graph = a.at(entry)?;
+        ensure!(
+            !graph.unvisited.is_empty() && a.independent_alignment(&graph).is_err(),
+            "no separate regions"
+        );
+        let layout = self.image.lift(entry)?;
+        let ssa = layout.lift_region_ssa()?;
+        self.finish_regions(layout, ssa, u, destination, None)
+    }
+
+    pub(super) fn single_layout(
+        &self,
+        layout: structural::StructuralIr<'_>,
+        u: &UnwindInfo,
+        destination: u32,
+        input: Option<stable::ReturnInput>,
+    ) -> Result<FixedBody<ir::Function>> {
+        self.checked_layout(layout, u, destination, input, None)
+    }
+    fn checked_layout(
+        &self,
+        mut layout: structural::StructuralIr<'_>,
+        u: &UnwindInfo,
+        destination: u32,
+        input: Option<stable::ReturnInput>,
+        replay: Option<ReadCheck<'_>>,
+    ) -> Result<FixedBody<ir::Function>> {
+        let residual = replay.is_some();
+        layout.relocated_word_repeat = matches!(replay, Some(ReadCheck::Relocated(_)));
+        let graph = layout.graph();
+        let gs_cookie = matches!(replay, Some(ReadCheck::Relocated(_)))
+            && u.handler_rva.is_some()
+            && self
+                .analyzer
+                .map()
+                .lookup(graph.range.begin_rva)
+                .is_some_and(|f| {
+                    f.range.begin_rva == graph.range.begin_rva
+                        && f.range.end_rva == graph.range.end_rva
+                        && self.analyzer.cookie_handler(f.range).is_ok()
+                });
+        if residual {
+            if matches!(replay, Some(ReadCheck::Relocated(_))) {
+                paired_calls::closure_relocated(graph, gs_cookie)?;
+            } else {
+                paired_calls::closure(graph, true)?;
+            }
+        }
+        ensure!(
+            graph.origin == cfg::Origin::Runtime
+                && (graph.exception.is_none() || gs_cookie)
+                && (u.prologue_size > 0 || u.codes.is_empty()),
+            "not an ordinary entry"
+        );
+        ensure!(
+            input.is_some() == (destination == graph.range.begin_rva),
+            "wrong placement for return input"
+        );
+        let ssa = if matches!(replay, Some(ReadCheck::Relocated(_))) {
+            super::fixed::lift_relocated(graph)?
+        } else {
+            ir::lift_independent(graph)?
+        };
+        ensure!(
+            ssa.blocks.len() == graph.blocks.len(),
+            "uncovered fixed block"
+        );
+        let aligned = if input.is_none() && layout.terminal_site().is_none() && !gs_cookie {
+            aligned::prove(self, graph, u, &ssa)?
+        } else {
+            None
+        };
+        let (fragment, allocation, frame) = self.emit_regions(
+            &layout,
+            &ssa.blocks,
+            u,
+            (
+                gs_cookie.then_some(u.handler_rva).flatten(),
+                None,
+                aligned.as_ref(),
+                if matches!(replay, Some(ReadCheck::Relocated(_))) && !layout.has_region_roots() {
+                    homes::relocated_frame(&layout, u)
+                } else {
+                    None
+                },
+            ),
+            destination,
+            None,
+        )?;
+        if residual {
+            // Only verified guest traps can end the paired trace.
+            // Do not invent a continuation or assume a preceding call diverges.
+            for b in &graph.blocks {
+                for l in b
+                    .instructions
+                    .iter()
+                    .filter(|l| l.instruction.flow == Flow::Trap)
+                {
+                    let offset = l
+                        .rva
+                        .checked_sub(graph.range.begin_rva)
+                        .context("trap offset")?;
+                    let relocated = matches!(replay, Some(ReadCheck::Relocated(_)));
+                    let encoding = super::fixed::terminal_encoding(&l.instruction, relocated);
+                    let offset = offset as usize;
+                    ensure!(
+                        l.rva.checked_add(l.instruction.len.into()) == Some(b.end_rva)
+                            && (super::fixed::verified_breakpoint(graph, &ssa, b, relocated)
+                                || (relocated && super::fixed::verified_fault(&ssa, b)))
+                            && encoding.is_some_and(|bytes| fragment
+                                .bytes
+                                .get(offset..offset + bytes.len())
+                                == Some(bytes)),
+                        "unverified residual trap {}",
+                        l.instruction.mnemonic
+                    );
+                }
+            }
+        }
+        if matches!(replay, Some(ReadCheck::Relocated(_))) {
+            ensure!(aligned.is_none(), "aligned relocation");
+            equivalence::verify_relocation(self, &layout, &ssa, &frame, &fragment)?;
+        }
+        let mut tails = tail::FixedTransfers::default();
+        let (input_contract, paired_reads, stack_writes, paired_call_reads) = if let Some(cert) =
+            aligned
+        {
+            ensure!(!residual, "unverified aligned replay");
+            (cert.contract, vec![], vec![], vec![])
+        } else {
+            let verify = |input, check, tails: &mut tail::FixedTransfers| {
+                super::fixed::verify(
+                    self,
+                    input,
+                    graph,
+                    &ssa,
+                    &frame,
+                    (layout.terminal_site(), check),
+                    tails,
+                )
+            };
+            if let Some(ReadCheck::Relocated(required)) = replay {
+                let proof = verify(None, ReadCheck::Relocated(required), &mut tails)
+                    .context("relocation obligations")?;
+                ensure!(
+                    !tails.calls.iter().any(pending_tail),
+                    "open relocation tail"
+                );
+                if proof.1.is_empty() && proof.3.is_empty() {
+                    tails = tail::FixedTransfers::default();
+                    let definite = verify(None, ReadCheck::RelocatedDefinite(required), &mut tails)
+                        .context("relocation ordinary replay")?;
+                    ensure!(
+                        definite.1.is_empty() && definite.3.is_empty(),
+                        "unresolved relocation replay"
+                    );
+                    definite
+                } else {
+                    proof
+                }
+            } else if let Some(ReadCheck::Composed(required)) = replay {
+                let proof = verify(None, ReadCheck::Composed(required), &mut tails)?;
+                ensure!(
+                    proof.1.is_empty() && proof.3.is_empty(),
+                    "unresolved composed memory"
+                );
+                ensure!(!tails.calls.iter().any(pending_tail), "open fixed tail");
+                proof
+            } else if let Some(ReadCheck::Definite(required)) = replay {
+                let candidate = verify(None, ReadCheck::Paired, &mut tails)?;
+                if candidate.1.is_empty() && candidate.3.is_empty() {
+                    // The compact allocator failed before trying the ordinary
+                    // fixed proof. Rebuild evidence from scratch without the
+                    // paired caller allowance. Only a definite result can win.
+                    tails = tail::FixedTransfers::default();
+                    let proof = verify(None, ReadCheck::Definite(required), &mut tails)?;
+                    ensure!(
+                        proof.1.is_empty() && proof.3.is_empty(),
+                        "conditional initialization replay"
+                    );
+                    ensure!(!tails.calls.iter().any(pending_tail), "open fixed tail");
+                    proof
+                } else {
+                    ensure!(tails.calls.is_empty(), "paired residual tail");
+                    candidate
+                }
+            } else {
+                verify(input, ReadCheck::Normal, &mut tails)?
+            }
+        };
+        if !paired_call_reads.is_empty() {
+            ensure!(
+                layout.open_tables.is_empty() && fragment.retained == 0,
+                "open paired call layout"
+            );
+            paired_calls::verify(
+                self.analyzer,
+                graph,
+                &ssa,
+                &fragment,
+                &paired_call_reads,
+                &frame,
+            )?;
+        }
+        Ok(FixedBody {
+            paired_call_reads,
+            tails: tails.calls,
+            input_contract,
+            paired_reads,
+            stack_writes,
+            ssa,
+            fragment,
+            allocation,
+            frame,
+            open_tables: layout.open_tables,
+            landing_evidence: layout.landing_evidence,
+            declared_calls: layout.declared_calls,
+            declared_jumps: layout.declared_jumps,
+        })
+    }
+
+    pub(super) fn finish_regions(
+        &self,
+        layout: structural::StructuralIr<'_>,
+        ssa: ir::RegionSsa,
+        u: &UnwindInfo,
+        destination: u32,
+        releases: Option<&joined::Releases>,
+    ) -> Result<CompiledRange> {
+        self.finish_regions_with_handler(layout, ssa, u, destination, releases, None)
+    }
+    pub(super) fn finish_regions_with_handler(
+        &self,
+        layout: structural::StructuralIr<'_>,
+        ssa: ir::RegionSsa,
+        u: &UnwindInfo,
+        destination: u32,
+        releases: Option<&joined::Releases>,
+        proof: Option<&cfg::SourceHandler>,
+    ) -> Result<CompiledRange> {
+        let (mut fragment, allocation, frame) = self.emit_regions(
+            &layout,
+            ssa.blocks(),
+            u,
+            (None, proof, None, None),
+            destination,
+            releases,
+        )?;
+        if let Some(map) = proof.and_then(|p| p.fh3.as_ref()) {
+            ensure!(
+                fragment.pending_unwind.is_none() && fragment.runtime.is_some(),
+                "conflicting cleanup record"
+            );
+            let base = fragment
+                .end_rva
+                .checked_next_multiple_of(4)
+                .context("cleanup placement overflow")?;
+            fragment.pending_unwind = Some(map.relocate(fragment.begin_rva, base)?);
+            fragment.pending_unwind_rva = Some(base);
+            fragment.runtime = None;
+            fragment.bind_unwind(base)?;
+        }
+        Ok(CompiledRange::Regions(Box::new(FixedBody {
+            input_contract: None,
+            paired_call_reads: vec![],
+            paired_reads: vec![],
+            tails: vec![],
+            stack_writes: vec![],
+            ssa,
+            open_tables: layout.open_tables,
+            declared_jumps: layout.declared_jumps,
+            landing_evidence: layout.landing_evidence,
+            declared_calls: layout.declared_calls,
+            fragment,
+            allocation,
+            frame,
+        })))
+    }
+
+    pub(super) fn declared_entry(&self, pc: u32) -> bool {
+        self.image.verify_declared_entry(pc).is_ok()
+    }
+
+    /// A frameless adapter may forward a Win64 argument through plain
+    /// pointer loads. Its final indirect transfer stays an open obligation.
+    pub(super) fn declared_adapter(&self, entry: u32) -> Option<ExternalTail> {
+        let mut available = BTreeSet::from(["rcx", "rdx", "r8", "r9"]);
+        let mut pc = entry;
+        for _ in 0..16 {
+            let inst = self.image.declared_instruction(entry, pc).ok()?;
+            let pointer = |op: &Operand| match op {
+                Operand::Register { name, bits: 64 } => available.contains(name),
+                base_mem!(base, _, 64) => available.contains(base),
+                _ => false,
+            };
+            match (inst.flow, inst.mnemonic, inst.operands.as_slice()) {
+                (Flow::Next, "mov", [Operand::Register { name, bits: 64 }, src])
+                    if inst.modifier.is_none() && cfg::preserves_frame(&inst) && pointer(src) =>
+                {
+                    available.insert(*name);
+                }
+                (Flow::Jump, "jmp", [op]) if pointer(op) => {
+                    let target = independent::target(self.analyzer, entry, pc, &inst).ok()?;
+                    return Some(ExternalTail {
+                        site_rva: pc,
+                        target,
+                    });
+                }
+                _ => return None,
+            }
+            pc = pc.checked_add(u32::from(inst.len))?;
+        }
+        None
+    }
+
+    pub(super) fn resolve_splits(&self, g: &mut cfg::Graph) -> Result<()> {
+        self.image.resolve_splits(g)?;
+        // Compact selection independently compares the decoded live
+        // Frame to the target record in continuation::matching_frame.
+        for edge in g.blocks.iter_mut().flat_map(|b| &mut b.edges) {
+            if matches!(edge.kind, cfg::EdgeKind::Taken | cfg::EdgeKind::Jump)
+                && edge.resolution == cfg::Resolution::UnvisitedTarget
+                && let Some(owner) = edge.target_owner_rva
+                && owner != g.range.begin_rva
+                && let Some(target) = edge.target_rva.and_then(|r| u32::try_from(r).ok())
+                && structural::trap_sibling(self.analyzer, owner, target).is_some()
+            {
+                edge.resolution = cfg::Resolution::OtherInstruction;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn dispatch_footprint(
+        &self,
+        g: &cfg::Graph,
+    ) -> Option<(cfg::Graph, BTreeMap<u32, u32>)> {
+        self.image.dispatch_footprint(g)
+    }
+
+    pub(super) fn tail_layout(&self, entry: u32) -> Result<structural::StructuralIr<'_>> {
+        // Include every protected interval and landing pad in the stack
+        // footprint. A normal-entry-only graph would miss exceptional reads.
+        self.image.primary_layout(entry)
+    }
+
+    pub fn compile_exception(&self, entry: u32, destination: u32) -> Result<ExceptionBody> {
+        let a = self.analyzer;
+        let layout = self.image.lift(entry).or_else(|original| {
+            if destination != entry
+                && matches!(
+                    original.to_string().as_str(),
+                    "unsupported handler flags" | "unrecognized exception personality"
+                )
+                && let Ok(layout) = self.image.static_c_layout(entry)
+            {
+                return Ok(layout);
+            }
+            if !a
+                .map()
+                .lookup(entry)
+                .and_then(|f| f.unwind.as_ref())
+                .is_some_and(|u| u.exception_handler && !u.termination_handler && u.chain.is_none())
+            {
+                return Err(original);
+            }
+            self.image.dispatch_layout(entry).map_err(|error| {
+                if error.to_string() == "handler profile mismatch" {
+                    original
+                } else {
+                    error
+                }
+            })
+        })?;
+        let u = a
+            .map()
+            .lookup(entry)
+            .and_then(|f| f.unwind.as_ref())
+            .context("missing unwind")?;
+        let ssa = layout.lift_exception_ssa()?;
+        let emit = |frame| {
+            self.emit_regions(
+                &layout,
+                ssa.blocks(),
+                u,
+                (Some(ssa.table().handler_rva), None, None, frame),
+                destination,
+                None,
+            )
+        };
+        let (fragment, allocation, frame) = emit(None).or_else(|original| {
+            if destination == entry
+                || !matches!(
+                    original.to_string().as_str(),
+                    "unsupported frame operation" | "invalid home prefix"
+                )
+                || joined::region_probe(a, layout.graph()).is_some()
+            {
+                return Err(original);
+            }
+            let Some(frame) = homes::dispatch_setup(&layout, u, ssa.table()) else {
+                return Err(original);
+            };
+            let result = emit(Some(frame))?;
+            let reference = layout.relocate(destination)?;
+            ensure!(
+                result.0.bytes == reference.bytes
+                    && result.0.runtime.is_none()
+                    && result.0.pending_unwind.is_some()
+                    && result.0.pending_unwind == reference.pending_unwind,
+                "changed C handler placement"
+            );
+            Ok(result)
+        })?;
+        Ok(FixedBody {
+            input_contract: None,
+            paired_call_reads: vec![],
+            paired_reads: vec![],
+            tails: vec![],
+            stack_writes: vec![],
+            open_tables: layout.open_tables,
+            declared_jumps: layout.declared_jumps,
+            landing_evidence: layout.landing_evidence,
+            declared_calls: layout.declared_calls,
+            ssa,
+            fragment,
+            allocation,
+            frame,
+        })
+    }
+
+    pub(super) fn emit_regions(
+        &self,
+        layout: &structural::StructuralIr<'_>,
+        blocks: &BTreeMap<u32, ir::Block>,
+        u: &UnwindInfo,
+        (handler, proof, aligned, relocated_base): (
+            Option<u32>,
+            Option<&cfg::SourceHandler>,
+            Option<&aligned::Certificate>,
+            Option<Frame>,
+        ),
+        destination: u32,
+        releases: Option<&joined::Releases>,
+    ) -> Result<(structural::Fragment, Allocation, Frame)> {
+        let a = self.analyzer;
+        let graph = layout.graph();
+        let joined = releases.is_some();
+        let probe = joined::region_probe(a, graph);
+        let inherited = u.prologue_size == 0 && !u.codes.is_empty();
+        let mut physical;
+        let original_u = u;
+        let u = if let Some(p) = proof {
+            ensure!(
+                joined
+                    && handler.is_none()
+                    && (destination == graph.range.begin_rva
+                        || (p.scopes.contributions.len() == 1
+                            && p.scopes.contributions.contains_key(&graph.range.begin_rva)))
+                    && u.handler_rva == Some(p.handler_rva),
+                "unverified handler placement"
+            );
+            // Separate physical frame decoding from the checked personality.
+            physical = u.clone();
+            physical.handler_rva = None;
+            physical.exception_handler = false;
+            physical.termination_handler = false;
+            &physical
+        } else {
+            u
+        };
+        let cookie = joined && u.handler_rva.is_some();
+        let gs = proof.and_then(|p| p.cookie);
+        let delayed = || {
+            if joined {
+                homes::split_region(graph, u)
+            } else {
+                homes::decode_split(graph, u)
+            }
+        };
+        let frame = if let Some(c) = gs {
+            let row = a
+                .map()
+                .lookup(graph.range.begin_rva)
+                .context("missing source EH owner")?
+                .range;
+            joined::checked_cookie_frame(a, graph, original_u, probe, row, c)?
+        } else if cookie {
+            joined::cookie_frame(a, graph, u, probe)?
+        } else if inherited {
+            Frame::inherited_record(
+                u,
+                graph
+                    .instructions()
+                    .any(|i| i.instruction.flow == Flow::Call),
+                handler,
+            )?
+        } else if let Some(base) = relocated_base {
+            base
+        } else if !joined
+            && !layout.has_region_roots()
+            && probe.is_none()
+            && (handler.is_none()
+                || (layout.terminal_site().is_some() && graph.exception.is_some()))
+            && u.codes
+                .iter()
+                .any(|c| matches!(c.op, Operation::Save { .. }))
+            && let Ok(setup) = homes::linear(graph, u, handler)
+        {
+            setup
+        } else if u.version == 1
+            && !u.codes.is_empty()
+            && !u
+                .codes
+                .iter()
+                .any(|c| matches!(c.op, Operation::Save { .. }))
+            && graph
+                .instructions()
+                .next()
+                .is_some_and(|l| homes::argument(l, None).is_some())
+        {
+            if joined
+                && destination != graph.range.begin_rva
+                && handler.is_none()
+                && proof.is_none()
+                && probe.is_none()
+                && let Some(frame) = homes::relocated_rbp(graph, u)
+            {
+                frame
+            } else {
+                homes::argument_prefix(graph, u, probe.map(|p| p.bytes)).or_else(|err| {
+                    if handler.is_none()
+                        && probe.is_none()
+                        && (joined || !layout.has_region_roots())
+                        && u.codes
+                            .iter()
+                            .any(|c| matches!(c.op, Operation::SaveXmm { .. }))
+                    {
+                        delayed()
+                    } else {
+                        Err(err)
+                    }
+                })?
+            }
+        } else if handler.is_none()
+            && u.frame_register.is_none()
+            // A disconnected parent with adjacent chained saves needs
+            // the joint placement proof before using the wider decoder.
+            && (joined || !layout.has_region_roots()
+                || !a.map().lookup(graph.range.end_rva)
+                    .and_then(|n| n.unwind.as_ref()).and_then(|n|n.chain)
+                    .is_some_and(|r| r.begin_rva==graph.range.begin_rva && r.end_rva==graph.range.end_rva))
+            && (joined
+                || homes::starts_with_argument(graph)
+                || probe.is_some()
+                || u.codes.iter().any(|c| matches!(c.op,Operation::SaveXmm{..}))
+                || u.codes
+                    .iter()
+                    .any(|c| matches!(c.op, Operation::Save { .. }))
+                || graph
+                    .instructions()
+                    .take_while(|l| l.rva - graph.range.begin_rva < u32::from(u.prologue_size))
+                    .any(|l| l.instruction.mnemonic == "lea"))
+            && let Ok(frame) = homes::decode(graph, u, probe, joined).or_else(|err|{
+                if probe.is_none() && (joined || !layout.has_region_roots()) && u.version==1{
+                    delayed()
+                }else{Err(err)}
+            })
+        {
+            frame
+        } else {
+            Frame::decode_frame(
+                graph.instructions().map(|i| &i.instruction),
+                u.codes.len(),
+                probe.map(|p| p.bytes),
+            )?
+        };
+        if !cookie && gs.is_none() {
+            frame
+                .check_fixed_record(original_u, handler.or_else(|| proof.map(|p| p.handler_rva)))?;
+        }
+        let mut allocation = Allocation {
+            frame_pointer: frame.frame_pointer.is_some(),
+            inherited_stack: if inherited {
+                i64::from(frame.size())
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let mut forms = BTreeMap::new();
+        let vector_homes = allocate::vector_homes(graph);
+        for src in &graph.blocks {
+            let block = blocks.get(&src.begin_rva).context("missing SSA block")?;
+            if joined
+                && src.edges.iter().any(|e| {
+                    e.kind == cfg::EdgeKind::Jump && e.resolution == cfg::Resolution::Indirect
+                })
+            {
+                ensure!(
+                    matches!(&block.exit,Exit::UnknownTarget{site} if site.frontier.transfer==ir::Transfer::IndirectJump && site.condition.is_none() && site.dispatch.is_empty() && site.continuation.is_none())
+                        && frame.xmm_saves().next().is_none(),
+                    "unverified joined dispatch"
+                );
+                let prefix = frame.tail_epilogue(
+                    &src.instructions
+                        .iter()
+                        .map(|l| &l.instruction)
+                        .collect::<Vec<_>>(),
+                )?;
+                let mut homes: BTreeSet<_> = frame.homes().map(|(r, _)| r).collect();
+                for l in src.instructions[..prefix].iter().rev() {
+                    let Some(r) = frame.home_restore(&l.instruction) else {
+                        break;
+                    };
+                    homes.remove(&r);
+                }
+                ensure!(homes.is_empty(), "unverified joined home restores");
+            }
+            let (tiles, exit) = select::cover_mode(a, block, src, true)?;
+            // Lockstep allocation forbids copy folding. Padding NOPs have no
+            // values, but still need encoder output at the source PC.
+            for t in &tiles {
+                if t.code.inst.mnemonic == "nop" {
+                    forms.insert(t.code.sources[0], t.code.inst.clone());
+                }
+            }
+            let mut selected =
+                allocate::assign_tiles(block, tiles, &mut allocation, 14, vector_homes, true)?;
+            let last = src.instructions.last().context("empty region")?;
+            if let Some(exit) = exit {
+                if last.instruction.mnemonic == "nop"
+                    && last.instruction.flow == Flow::Next
+                    && src.end_rva == graph.range.end_rva
+                {
+                    // The sole final NOP is a validated terminal call return
+                    // PC. Preserve its width instead of widening to a jump.
+                    ensure!(
+                        src.instructions.len() == 1
+                            && last.instruction.len == 1
+                            && matches!(block.exit, Exit::UnknownTarget { .. }),
+                        "invalid resume boundary"
+                    );
+                    selected.push(Selected::new(
+                        last.rva,
+                        instruction("nop", Flow::Next, vec![]),
+                    ));
+                } else {
+                    selected.push(exit);
+                }
+            } else if last.instruction.flow == Flow::Jump {
+                // Compact lowering elides a direct jump to its successor.
+                // In protected code the transfer itself occupies a fixed slot.
+                let (Exit::Jump { target } | Exit::DirectJump { target, .. }) = &block.exit else {
+                    bail!("missing local transfer")
+                };
+                ensure!(
+                    target.rva == src.end_rva
+                        && last.instruction.direct_target() == Some(i64::from(target.rva)),
+                    "unexpected elided jump"
+                );
+                let mut j =
+                    Selected::new(last.rva, instruction("jmp", Flow::Jump, vec![relative(8)]));
+                j.reference = Some(Reference::Local {
+                    block_rva: target.rva,
+                });
+                selected.push(j);
+            }
+            let release = if let Some(releases) = releases {
+                releases.get(&src.begin_rva).copied()
+            } else if handler.is_none() && !layout.has_region_roots() {
+                frame.home_release(src).map(|proof| proof.delta())
+            } else {
+                None
+            };
+            if let Some(cert) = aligned {
+                cert.sequence(src, &selected)?;
+            } else {
+                allocate::verify_fixed_sequence(src, &selected, probe, release)?;
+            }
+            super::partial::bind_forms(src, selected, &mut forms)?;
+        }
+        let source = (proof.is_some() && destination == graph.range.begin_rva)
+            || destination == graph.range.begin_rva
+                && !joined
+                && handler.is_none()
+                && !layout.has_region_roots()
+                && u.handler_rva.is_none()
+                && u.chain.is_none();
+        let fragment = if source {
+            layout.source_slots(&forms)?
+        } else {
+            layout.emit_slots(destination, Some(&forms))?
+        };
+        ensure!(
+            fragment.encoded == forms.len() && fragment.retained == 0,
+            "incomplete region emission"
+        );
+        // The slot encoder checks operands, prefixes, source positions,
+        // branch targets and re-decoding. Compare the complete product too.
+        if source {
+            let original = a
+                .map()
+                .lookup(destination)
+                .context("missing source owner")?
+                .range;
+            ensure!(
+                fragment.runtime == Some(original)
+                    && fragment.pending_unwind.is_none()
+                    && fragment.bytes == a.code_bytes(original.begin_rva, original.end_rva)?,
+                "source layout mismatch"
+            );
+        } else if handler.is_none() {
+            let reference = layout.relocate(destination)?;
+            ensure!(
+                fragment.bytes == reference.bytes && fragment.runtime == reference.runtime,
+                "fixed layout mismatch"
+            );
+        }
+        Ok((fragment, allocation, frame))
+    }
+}

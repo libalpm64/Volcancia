@@ -1,0 +1,13 @@
+analysis open_reads(function f) {
+    for read in f.memory.loads {
+        let source = provenance(read)
+        where source.confidence != "complete"
+        emit {
+            rva: read.rva,
+            bits: read.bits,
+            confidence: source.confidence,
+            known_bytes: source.proven_bytes,
+            stack_offset: read.stack_offset
+        }
+    }
+}

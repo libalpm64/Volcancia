@@ -1,0 +1,15 @@
+// Read consecutive entries, leaving the last partial group to the guards.
+fn main(x: u64, n: u32) -> u64 {
+    let table: [u64; 24] = [17, 11, 19, 3, 2, 7, 5, 23, 41, 37, 29, 31,
+                             43, 47, 59, 53, 67, 61, 73, 71, 79, 83, 89, 97]
+    let count = n & 15
+    var i: u32 = 0
+    var sum: u64 = 0
+    while i < count {
+        let scale = x * 8
+        let value = table[i]
+        sum = sum + (value ^ scale)
+        i = i + 1
+    }
+    return sum
+}

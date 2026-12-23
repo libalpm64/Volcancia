@@ -1,0 +1,4 @@
+// Filter reads with at least one byte that lacks a unique store.
+from loads
+where provenance.proven_bytes < bits / 8
+select rva, stack_offset, missing: bits / 8 - provenance.proven_bytes, consumers: uses.count

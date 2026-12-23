@@ -1,0 +1,25 @@
+// Both branches establish the same tax rate. The per-unit surcharge
+// remains valid across the loop because neither input is reassigned.
+fn price(units: u32, amount: u64, fee: u64) -> u64 {
+    var rate: u64 = 0
+    if units == 0 {
+        rate = 5
+    } else {
+        rate = u64(2) + 3
+    }
+    let tax = amount * rate
+    let first = (amount + fee) * 3
+    let count = units & 15
+    var sum = first + tax
+    var i: u32 = 0
+    while i < count {
+        let extra = (amount + fee) * 3
+        sum = sum + extra
+        i = i + 1
+    }
+    return sum
+}
+
+fn main(n: u32, amount: u64, fee: u64) -> u64 {
+    return price(n, amount, fee)
+}

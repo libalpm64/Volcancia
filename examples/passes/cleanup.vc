@@ -1,0 +1,10 @@
+// The proof includes partially known bits.
+rule double_not(x: u64) { ~~x => x }
+rule merge_masks(x: u32) { (x & 0xff) | (x & 0xffffff00) => x }
+rule de_morgan(x: u64, y: u64) { ~(~x | ~y) => x & y }
+rule or_zero(x: u64) { x | 0 => x }
+rule and_same(x: u64) { x & x => x }
+rule xor_same(x: u32) { x ^ x => 0 }
+rule zero_offset(x: u64) { 0 + x => x }
+rule add_zero(x: u64) { x + 0 => x }
+rule subtract_zero(x: u32) { x - 0 => x }

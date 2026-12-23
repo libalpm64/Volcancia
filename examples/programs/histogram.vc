@@ -1,0 +1,13 @@
+// Count the eight low nibbles by their bottom two bits.
+fn main(word: u64, bucket: u32) -> u32 {
+    var bins: [u32; 4] = [0; 4]
+    var bits = word
+    var i: u32 = 0
+    while i < 8 {
+        let key = u32(bits) & 3
+        bins[key] = bins[key] + 1
+        bits = bits >> 4
+        i = i + 1
+    }
+    return bins[bucket & 3]
+}

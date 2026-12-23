@@ -1,0 +1,9 @@
+fn main(value: i32, i: u32) -> i64 {
+    let bins: [u32; 4] = [5, 0, 7, 11]
+    let half = value >> 1
+    var result = select(value < 0, half, value)
+    if i < 4 && (bins[i] != 0 || value < -10) {
+        result = result + 1
+    }
+    return i64(result)
+}

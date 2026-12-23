@@ -1,0 +1,15 @@
+// Entry-RSP-relative reads, including those without a unique writer.
+analysis stack_dependencies(function f) {
+    for load in f.memory.loads {
+        let origin = provenance(load)
+        where load.stack == true
+        emit {
+            rva: load.rva,
+            id: load.id,
+            offset: load.stack_offset,
+            bits: load.bits,
+            source: origin,
+            consumers: uses(load)
+        }
+    }
+}

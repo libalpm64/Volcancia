@@ -1,0 +1,12 @@
+fn missing(bits: i64, proven: i64) {
+    let bytes = bits / 8
+    return bytes - proven
+}
+
+analysis incomplete_reads(f) {
+    for read in f.loads {
+        let count = missing(read.bits, provenance(read).proven_bytes)
+        where count > 0
+        emit { rva: read.rva, count, consumers: uses(read).count }
+    }
+}

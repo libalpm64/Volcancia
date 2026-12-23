@@ -1,0 +1,11 @@
+/target/
+/corpus/
+/samples/
+/.disabled/
+*.vmap.json
+__pycache__/
+*.pyc
+*.input
+*.exe
+*.dll
+*.pdb

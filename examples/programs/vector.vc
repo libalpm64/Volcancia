@@ -1,0 +1,9 @@
+fn main(x: u32, y: u32, i: u32) -> u32 {
+    var a: [u32; 9] = [x, 1, 2, 3, x, 5, 6, 7, x]
+    let b: [u32; 9] = [y; 9]
+    a = a + b
+    let v: u32x4 = [x, y, 1, 2]
+    var w: u32x4 = [3, 5, 7, 9]
+    w = w ^ v
+    return a[i & 7] + a[8] + w[i & 3]
+}

@@ -1,0 +1,841 @@
+//! Track defined bytes in fixed Win64 stack slots. Offsets are relative
+//! to entry RSP. The return address and saved-register area are private.
+use super::*;
+use Operand::*;
+
+#[derive(Debug)]
+pub(super) struct StackBounds;
+impl std::fmt::Display for StackBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stack access overlaps protected or undeclared bytes")
+    }
+}
+impl std::error::Error for StackBounds {}
+
+pub(super) fn memory_operand(i: &Decoded) -> Option<Operand> {
+    i.operands
+        .iter()
+        .copied()
+        .find(|op| matches!(op,Memory{bits,..} if *bits!=0))
+}
+
+/// A locked OR with zero preserves each input byte. Its result flags can
+/// depend on the old contents. Follow straight-line successors until a
+/// full overwrite or a Win64 call boundary, where arithmetic flags are volatile.
+pub(super) fn identity_barrier(i: &Decoded) -> bool {
+    i.modifier == Some("lock")
+        && i.mnemonic == "or"
+        && matches!(
+            i.operands.as_slice(),
+            [
+                base_mem!("rsp", 0, 8 | 16 | 32 | 64),
+                Immediate { raw: 0, .. }
+            ]
+        )
+}
+// A register operand alone is never evidence that a locked OR is an identity.
+fn barrier_source(i: &Decoded) -> Option<u8> {
+    if i.modifier != Some("lock") || i.mnemonic != "or" {
+        return None;
+    }
+    match i.operands.as_slice() {
+        [base_mem!("rsp", 0, 32 | 64), src @ Register { .. }] => {
+            reg_num(*src).filter(|&r| nonvolatile(r))
+        }
+        _ => None,
+    }
+}
+
+// Track only Win64 nonvolatile GPRs. Even a partial write kills the whole
+// fact. A 32-bit self-XOR or self-SUB zeroes the upper half as well.
+fn transfer_zero(mut state: u16, i: &Decoded) -> u16 {
+    // String MOVSD shares its spelling with the scalar SSE move but
+    // implicitly advances RSI and RDI.
+    if i.repeat_width().is_some() {
+        return 0;
+    }
+    if i.is_prefetch()
+        || matches!(i.flow, Flow::Call | Flow::Conditional | Flow::Jump)
+        || matches!(i.mnemonic, "test" | "cmp" | "push" | "nop" | "bt")
+    {
+        return state;
+    }
+    if !(ops::integer(i.mnemonic)
+        || ops::scalar_sse(i.mnemonic)
+        || vector_move(i.mnemonic)
+        || vector_compute(i.mnemonic)
+        || matches!(
+            i.mnemonic,
+            "pop" | "imul" | "mul" | "div" | "idiv" | "cdq" | "cqo"
+        )
+        || i.mnemonic.starts_with("cmov")
+        || i.mnemonic.starts_with("set"))
+    {
+        return 0;
+    }
+    if let Some(&dst) = i.operands.first()
+        && let Some(r) = reg_num(dst).filter(|&r| nonvolatile(r))
+    {
+        let copied_zero = matches!((i.mnemonic, i.operands.as_slice()),
+            ("mov",[_,src @ Register{bits:32|64,..}]) if reg_num(*src).is_some_and(|id| state & (1<<id)!=0));
+        state &= !(1 << r);
+        if matches!(dst, Register { bits: 32 | 64, .. })
+            && (copied_zero
+                || (matches!(i.mnemonic, "xor" | "sub") && i.operands.get(1) == Some(&dst)))
+        {
+            state |= 1 << r;
+        }
+    }
+    state
+}
+
+pub(super) fn proven_barriers(g: &cfg::Graph, f: &Function) -> BTreeSet<u32> {
+    let mut proven = BTreeSet::new();
+    if !g
+        .instructions()
+        .any(|l| barrier_source(&l.instruction).is_some())
+    {
+        return proven;
+    }
+    let mut flow = Worklist::new(g.range.begin_rva, 0u16, |old, new| {
+        let before = *old;
+        *old &= *new;
+        before != *old
+    });
+    while let Some(at) = flow.pop() {
+        let Ok(n) = g.blocks.binary_search_by_key(&at, |b| b.begin_rva) else {
+            return BTreeSet::new();
+        };
+        let Some(block) = f.blocks.get(&at) else {
+            return BTreeSet::new();
+        };
+        let mut state = flow.state(at);
+        for l in &g.blocks[n].instructions {
+            if let Some(r) = barrier_source(&l.instruction) {
+                // A later predecessor or backedge can revoke an earlier proof.
+                if state & (1 << r) != 0 {
+                    proven.insert(l.rva);
+                } else {
+                    proven.remove(&l.rva);
+                }
+            }
+            state = transfer_zero(state, &l.instruction);
+        }
+        for edge in block.exit.edges(None) {
+            flow.send(edge.rva, &state);
+        }
+    }
+    proven
+}
+
+pub(super) fn flags_unused(g: &cfg::Graph, at: u32, pc: u32) -> bool {
+    let mut block = at;
+    let mut after = Some(pc);
+    let mut seen = BTreeSet::new();
+    while seen.insert(block) {
+        let Ok(index) = g.blocks.binary_search_by_key(&block, |b| b.begin_rva) else {
+            return false;
+        };
+        let b = &g.blocks[index];
+        for item in &b.instructions {
+            if after.is_some_and(|x| item.rva <= x) {
+                continue;
+            }
+            let i = &item.instruction;
+            match i.flow {
+                Flow::Call => return true,
+                Flow::Jump => break,
+                Flow::Next => match i.mnemonic {
+                    "cmp" | "test" | "xor" | "or" | "and" | "add" | "sub" | "neg"
+                    | "cmpxchg" | "xadd" | "popcnt" | "comisd"
+                    | "comiss" | "ucomisd" | "ucomiss" => return true,
+                    // These SIMD instructions leave EFLAGS untouched. A
+                    // later flag consumer must still reject the proof.
+                    name if vector_move(name) || vector_compute(name) || ops::scalar_sse(name) => {}
+                    "nop" | "mov" | "movzx" | "movsx" | "movsxd" | "lea" | "pop"
+                    // These operations do not consume incoming arithmetic
+                    // flags. Keep walking even for a possibly zero shift:
+                    // only a later definite overwrite or call ends the proof.
+                    | "inc" | "dec" | "not" | "bswap" | "cdq" | "cqo" | "xchg"
+                    | "rol" | "ror" | "shlx" | "shrx" | "sarx" | "rorx" | "cdqe" | "cwde" | "cbw" | "shl" | "shr" | "sar" | "imul" | "mul" => {}
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        let [edge] = b.edges.as_slice() else {
+            return false;
+        };
+        if edge.resolution != cfg::Resolution::Block {
+            return false;
+        }
+        let Some(next) = edge.target_rva.and_then(|v| u32::try_from(v).ok()) else {
+            return false;
+        };
+        block = next;
+        after = None;
+    }
+    false
+}
+
+fn vector_move(name: &str) -> bool {
+    matches!(name, "movlpd" | "movhpd") || caller_vector_move(name)
+}
+pub(super) fn caller_vector_move(name: &str) -> bool {
+    matches!(
+        name,
+        "movss"
+            | "movsd"
+            | "movd"
+            | "movq"
+            | "movaps"
+            | "movups"
+            | "movdqa"
+            | "movdqu"
+            | "movapd"
+            | "movupd"
+            | "movhps"
+            | "movlps"
+            | "movddup"
+    )
+}
+
+// Outgoing argument inference has its own whitelist. A new lane
+// lowering is not, on its own, a proof about a different caller frame.
+pub(super) fn vector_compute(name: &str) -> bool {
+    matches!(
+        name,
+        "sqrtss"
+            | "rsqrtss"
+            | "rcpss"
+            | "rsqrtps"
+            | "rcpps"
+            | "sqrtsd"
+            | "hsubpd"
+            | "pshufhw"
+            | "pmaddwd"
+            | "pmullw"
+            | "hsubps"
+            | "cvtdq2pd"
+            | "packsswb"
+            | "psubusw"
+            | "pmaxub"
+            | "lddqu"
+            | "haddpd"
+            | "haddps"
+            | "pminub"
+            | "packssdw"
+            | "cvttps2dq"
+            | "cvtps2pd"
+            | "pslldq"
+    ) || caller_vector_compute(name)
+        || matches!(name, |"addps"| "addpd"
+            | "subps"
+            | "subpd"
+            | "mulps"
+            | "mulpd"
+            | "divps"
+            | "divpd"
+            | "minps"
+            | "minpd"
+            | "maxps"
+            | "maxpd"
+            | "cvtdq2ps"
+            | "cvttpd2dq"
+            | "cvtpd2ps"
+            | "movshdup"
+            | "movsldup"
+            | "packuswb"
+            | "andps"
+            | "orps"
+            | "orpd"
+            | "andnps"
+            | "andnpd"
+            | "cmpss"
+            | "cmpsd"
+            | "cmpps"
+            | "cmppd"
+            | "unpcklps"
+            | "unpckhps"
+            | "movlhps")
+}
+
+pub(super) fn caller_vector_compute(name: &str) -> bool {
+    matches!(
+        name,
+        "pmovsxbw"
+            | "pmovsxbd"
+            | "pmovsxbq"
+            | "pmovsxwd"
+            | "pmovsxwq"
+            | "pmovsxdq"
+            | "pmovzxbw"
+            | "pmovzxbd"
+            | "pmovzxbq"
+            | "pmovzxwd"
+            | "pmovzxwq"
+            | "pmovzxdq"
+            | "pextrb"
+            | "pextrd"
+            | "pextrq"
+            | "extractps"
+            | "pinsrb"
+            | "pinsrd"
+            | "pinsrq"
+            | "pshufb"
+            | "cvtps2dq"
+            | "cvtpd2dq"
+            | "phaddd"
+            | "phsubd"
+            | "cvtss2si"
+            | "cvtsd2si"
+            | "paddsb"
+            | "paddsw"
+            | "paddusb"
+            | "paddusw"
+            | "psubsb"
+            | "psubsw"
+            | "psubusb"
+            | "pavgb"
+            | "pavgw"
+            | "pmaxsb"
+            | "pminsb"
+            | "pminsw"
+            | "pmaxsw"
+            | "pminuw"
+            | "pmaxuw"
+            | "pminsd"
+            | "pmaxsd"
+            | "pminud"
+            | "pmaxud"
+            | "pmulld"
+            | "pmulhw"
+            | "pmulhuw"
+            | "pmulhrsw"
+            | "pmuldq"
+            | "psadbw"
+            | "pmaddubsw"
+            | "pabsb"
+            | "pabsw"
+            | "pabsd"
+            | "addsubps"
+            | "addsubpd"
+            | "sqrtps"
+            | "sqrtpd"
+            | "blendps"
+            | "blendpd"
+            | "pblendw"
+            | "pcmpgtw"
+            | "pxor"
+            | "xorps"
+            | "xorpd"
+            | "paddd"
+            | "paddq"
+            | "pcmpeqb"
+            | "pcmpgtb"
+            | "pcmpgtd"
+            | "pandn"
+            | "pmuludq"
+            | "shufps"
+            | "pextrw"
+            | "pinsrw"
+            | "pcmpeqw"
+            | "pcmpeqd"
+            | "punpcklbw"
+            | "punpcklwd"
+            | "punpckldq"
+            | "punpcklqdq"
+            | "punpckhbw"
+            | "punpckhwd"
+            | "punpckhdq"
+            | "punpckhqdq"
+            | "unpckhpd"
+            | "pmovmskb"
+            | "movmskps"
+            | "movmskpd"
+            | "pshufd"
+            | "movhlps"
+            | "shufpd"
+            | "pshuflw"
+            | "unpcklpd"
+            | "psrldq"
+            | "psrlq"
+            | "psllq"
+            | "paddb"
+            | "paddw"
+            | "psubb"
+            | "psubw"
+            | "psubd"
+            | "psubq"
+            | "pand"
+            | "por"
+            | "andpd"
+            | "psllw"
+            | "psrlw"
+            | "psraw"
+            | "pslld"
+            | "psrld"
+            | "psrad"
+    )
+}
+
+// Locked updates through a general base register are observable read/write
+// events. Never classify one as a private-slot store or identity barrier.
+pub(super) fn locked_update(i: &Decoded) -> bool {
+    if i.modifier != Some("lock") || i.flow != Flow::Next {
+        return false;
+    }
+    let [base_mem!(base, _, bits), rest @ ..] = i.operands.as_slice() else {
+        return false;
+    };
+    if matches!(*base, "rbp" | "rsp" | "rip") || !matches!(bits, 8 | 16 | 32 | 64) {
+        return false;
+    }
+    match (i.mnemonic, rest) {
+        ("inc" | "dec", []) => true,
+        ("xadd" | "add" | "sub" | "and" | "xor", [Register { bits: w, .. }]) => w == bits,
+        ("add" | "sub" | "and" | "xor", [Immediate { .. }]) => true,
+        _ => false,
+    }
+}
+
+pub(super) fn access(
+    frame: &Frame,
+    item: &cfg::Located,
+    argc: u8,
+    allow_buffers: bool,
+    independent: bool,
+) -> Result<Option<Access>> {
+    access_mode(
+        frame,
+        item,
+        argc,
+        allow_buffers,
+        independent,
+        Layout::Compact,
+    )
+}
+
+pub(super) fn fixed_access(frame: &Frame, item: &cfg::Located, argc: u8) -> Result<Option<Access>> {
+    access_mode(frame, item, argc, true, true, Layout::Fixed)
+}
+
+#[derive(PartialEq)]
+enum Layout {
+    Compact,
+    Fixed,
+    Relocated,
+}
+
+pub(super) fn relocated_access(
+    frame: &Frame,
+    item: &cfg::Located,
+    argc: u8,
+) -> Result<Option<Access>> {
+    access_mode(frame, item, argc, true, true, Layout::Relocated)
+}
+
+fn access_mode(
+    frame: &Frame,
+    item: &cfg::Located,
+    argc: u8,
+    allow_buffers: bool,
+    independent: bool,
+    layout: Layout,
+) -> Result<Option<Access>> {
+    let fixed = layout != Layout::Compact;
+    let i = &item.instruction;
+    if independent && i.repeat_width().is_some() {
+        let saved = |r| {
+            frame.saved.contains(&r)
+                || (layout == Layout::Relocated && frame.home_slot(r).is_some())
+        };
+        ensure!(
+            saved(7) && (!i.mnemonic.starts_with("movs") || saved(6)),
+            "unpreserved REP register"
+        );
+        return Ok(None);
+    }
+    let update = independent && !fixed && locked_update(i);
+    let cas = independent
+        && i.modifier == Some("lock")
+        && i.mnemonic == "cmpxchg"
+        && matches!(i.operands.as_slice(), [base_mem!(base, _, 32), Register { bits: 32, .. }] if !matches!(*base,"rsp"|"rbp"));
+    // Retain the locked RMW and both stack events, even for OR with zero.
+    ensure!(
+        i.modifier.is_none()
+            || cas
+            || update
+            || (independent && identity_barrier(i))
+            || (fixed && barrier_source(i).is_some())
+            || (independent
+                && i.modifier == Some("lock")
+                && i.mnemonic == "or"
+                && matches!(
+                    i.operands.as_slice(),
+                    [Memory { bits: 64, .. }, Immediate { raw: 0, .. }]
+                )),
+        "modified operation"
+    );
+    // A memory-indirect CALL reads its operand before it changes RSP.
+    // Both selectors use the same local-slot footprint.
+    if !fixed
+        && independent
+        && i.flow == Flow::Call
+        && let Some(Memory { base, index, .. }) = memory_operand(i)
+    {
+        if base == Some("rbp")
+            && index.is_none()
+            && frame.frame_pointer.is_none()
+            && matches!(i.operands.as_slice(), [base_mem!("rbp", _, 64)])
+        {
+            // The compact frame walk checks that no stack address can
+            // reach this register before accepting the call.
+            return Ok(None);
+        }
+        if base == Some("rsp") && index.is_none() {
+            return super::fixed::call_slot(frame, item, argc).map(Some);
+        }
+        ensure!(
+            ![base, index]
+                .into_iter()
+                .flatten()
+                .any(|r| matches!(r, "rsp" | "esp" | "rbp" | "ebp")),
+            "stack call needs fixed verification"
+        );
+    }
+    if i.is_prefetch() || (independent && i.flow == Flow::Call) {
+        return Ok(None);
+    }
+    if i.flow != Flow::Next {
+        ensure!(
+            matches!(i.flow, Flow::Conditional | Flow::Jump | Flow::Call)
+                && i.direct_target().is_some(),
+            "nonlocal transfer"
+        );
+        return Ok(None);
+    }
+    let divisor = independent
+        && matches!(i.mnemonic, "div" | "idiv")
+        && matches!(
+            i.operands.as_slice(),
+            [Register { bits: 32 | 64, .. } | Memory { bits: 32 | 64, .. }]
+        );
+    let scalar = independent && ops::scalar_sse(i.mnemonic);
+    ensure!(
+        (ops::integer(i.mnemonic)
+            || matches!(i.mnemonic, "test" | "cmp" | "imul" | "cdqe" | "nop"))
+            || i.mnemonic.starts_with("cmov")
+            || i.mnemonic.starts_with("set")
+            || (independent
+                && matches!(i.mnemonic, "bt" | "bts" | "btr" | "btc")
+                && (matches!(i.operands.first(), Some(Register { .. }))
+                    // A register index selects a signed bit string and can
+                    // move the access outside the decoded memory operand.
+                    || (layout == Layout::Relocated
+                        && i.modifier.is_none()
+                        && matches!(i.operands.as_slice(),
+                            [Memory {bits: bits @ (16 | 32 | 64), address_bits: 64, base: Some(_), index: None, segment: None, .. },
+                             Immediate {encoded_bits:8,raw,..}] if *raw < u64::from(*bits)))))
+            || (independent
+                && matches!(
+                    i.mnemonic,
+                    "shlx" | "shrx" | "sarx" | "rorx" | "xchg" | "shld" | "shrd"
+                ))
+            || cas
+            || update
+            || divisor
+            || scalar
+            || (independent
+                && matches!(i.mnemonic, "cbw" | "cwde" | "cwd" | "cdq" | "cqo" | "mul"))
+            || (independent && (vector_move(i.mnemonic) || vector_compute(i.mnemonic))),
+        "unsupported body operation {}",
+        i.mnemonic
+    );
+    if i.mnemonic == "nop" {
+        return Ok(None);
+    }
+    if independent && frame.restore(i).is_some() {
+        return Ok(None);
+    }
+    // Only an unwind-backed save can authorize a nonvolatile destination.
+    if !matches!(i.mnemonic, "comiss" | "comisd" | "ucomiss" | "ucomisd")
+        && let Some(Register { name, bits: 128 }) = i.operands.first()
+    {
+        ensure!(
+            matches!(*name, "xmm0" | "xmm1" | "xmm2" | "xmm3" | "xmm4" | "xmm5")
+                || (independent
+                    && Frame::xmm(i.operands[0])
+                        .is_some_and(|reg| frame.xmm_saves().any(|(r, _)| r == reg))),
+            "unpreserved XMM register"
+        );
+    }
+    let compare = matches!(i.mnemonic, "cmp" | "test" | "bt" | "mul")
+        || divisor
+        || (i.mnemonic == "imul" && i.operands.len() == 1);
+    for (n, &op) in i.operands.iter().enumerate() {
+        if let Some(r) = reg_num(op) {
+            // Only the independent paths preserve the original frame and
+            // check the selected RSP read against that exact stack sequence.
+            ensure!(
+                r != 4 || (independent && n == 1 && allocate::stack_xor(i)),
+                "exposed stack pointer"
+            );
+            if (n == 0 || matches!(i.mnemonic, "xchg" | "xadd")) && !compare && nonvolatile(r) {
+                ensure!(
+                    (frame.saved.contains(&r) || (independent && frame.home_slot(r).is_some()))
+                        && !(r == 5 && frame.frame_pointer.is_some()),
+                    "unpreserved register"
+                );
+            }
+        }
+        if let Memory {
+            base,
+            index,
+            bits: 0,
+            ..
+        } = op
+        {
+            ensure!(
+                i.mnemonic == "lea"
+                    && (independent
+                        || [base, index].into_iter().flatten().all(|r| !matches!(
+                            r,
+                            "rip" | "eip" | "rsp" | "esp"
+                        ) && !(frame
+                            .frame_pointer
+                            .is_some()
+                            && matches!(r, "rbp" | "ebp")))),
+                "escaping frame or image address"
+            );
+        }
+    }
+    let Some(mem) = memory_operand(i) else {
+        return Ok(None);
+    };
+    if let Memory {
+        base,
+        index: Some(index),
+        ..
+    } = mem
+        && (vector_move(i.mnemonic)
+            || vector_compute(i.mnemonic)
+            || scalar
+            || divisor
+            || i.mnemonic == "xchg"
+            || matches!(i.mnemonic, "shlx" | "sarx" | "shrx" | "rorx"))
+    {
+        ensure!(
+            base != Some("rsp")
+                && !(frame.frame_pointer.is_some() && (base == Some("rbp") || index == "rbp")),
+            "dynamic vector stack slot"
+        );
+    }
+    if independent
+        && matches!(
+            mem,
+            Memory {
+                address_bits: 64,
+                segment: None,
+                index: Some(_),
+                bits: 8 | 16 | 32 | 64 | 128,
+                ..
+            }
+        )
+    {
+        return Ok(None);
+    }
+    if independent
+        && frame.prologue.first().is_some_and(|c| c.end_offset == 0)
+        && matches!(
+            mem,
+            Memory {
+                address_bits: 64,
+                segment: None,
+                base: None,
+                index: None,
+                ..
+            }
+        )
+    {
+        return Ok(None);
+    }
+    if fixed
+        && let Memory {
+            base,
+            index,
+            segment,
+            ..
+        } = mem
+        && (segment.is_some() || base.is_none())
+        && ![base, index].into_iter().flatten().any(|r| {
+            matches!(r, "rsp" | "esp")
+                || (frame.frame_pointer.is_some() && matches!(r, "rbp" | "ebp"))
+        })
+    {
+        return Ok(None);
+    }
+    let base_mem!(base, displacement, bits) = mem else {
+        bail!("indexed or segmented access")
+    };
+    ensure!(
+        matches!(bits, 8 | 16 | 32 | 64 | 128),
+        "unsupported slot size"
+    );
+    let Some(base) = frame.entry_base(base) else {
+        if allow_buffers {
+            return Ok(None);
+        }
+        bail!("non-stack access")
+    };
+    let offset = base.checked_add(displacement).context("slot overflow")?;
+    let bytes = bits / 8;
+    let end = offset
+        .checked_add(i32::from(bytes))
+        .context("slot end overflow")?;
+    let private = if fixed {
+        frame.owns_local(offset, end)
+    } else {
+        offset >= -frame.size() && end <= frame.private_end()
+    };
+    let home = offset >= 8 && end <= 40;
+    let argument = offset >= 40 && end <= 8 + 8 * i32::from(argc);
+    if fixed && !private && !home && !argument {
+        let reason = if offset < 8 && end > 0 {
+            "protected return address"
+        } else if offset < -frame.size() {
+            "below allocated frame"
+        } else if offset < 0 {
+            "protected register save"
+        } else {
+            "outside declared stack inputs"
+        };
+        return Err(anyhow::Error::new(StackBounds).context(reason));
+    }
+    ensure!(private || home || argument, StackBounds);
+    let write = i.operands.first() == Some(&mem)
+        && !compare
+        && !(i.mnemonic == "imul" && i.operands.len() == 1);
+    let read = !write
+        || (i.mnemonic != "mov" && !vector_move(i.mnemonic) && !i.mnemonic.starts_with("set"));
+    Ok(Some(Access {
+        source_rva: item.rva,
+        preserves_bytes: false,
+        entry_offset: offset,
+        bytes,
+        read,
+        write,
+    }))
+}
+
+pub(super) fn check(
+    f: &Function,
+    frame: &Frame,
+    args: &BTreeMap<u32, u8>,
+    events: &BTreeMap<u32, Vec<Access>>,
+) -> Result<()> {
+    check_guarded(f, frame, args, events, &[])
+}
+
+pub(super) fn check_guarded(
+    f: &Function,
+    frame: &Frame,
+    args: &BTreeMap<u32, u8>,
+    events: &BTreeMap<u32, Vec<Access>>,
+    proof: &[StackWrite],
+) -> Result<()> {
+    check_reads(f, frame, args, events, proof, None)
+}
+
+// Fixed-slot identity selection needs the complete set of obligations.
+// Recording a read never defines its bytes or changes the transfer function.
+pub(super) fn check_reads(
+    f: &Function,
+    frame: &Frame,
+    args: &BTreeMap<u32, u8>,
+    events: &BTreeMap<u32, Vec<Access>>,
+    proof: &[StackWrite],
+    mut outstanding: Option<&mut BTreeSet<u32>>,
+) -> Result<()> {
+    let mut edges = BTreeMap::<(u32, u32), BTreeSet<i32>>::new();
+    for w in proof {
+        if let Some(g) = &w.guard {
+            edges
+                .entry((g.branch_rva, g.successor_rva))
+                .or_default()
+                .extend(w.entry_offset..w.entry_offset + i32::from(w.bytes));
+        }
+    }
+    let root = f.range.begin_rva;
+    let mut flow = Worklist::new(
+        root,
+        (40..8 + 8 * i32::from(args[&root])).collect::<BTreeSet<_>>(),
+        |old, new| {
+            let len = old.len();
+            old.retain(|n| new.contains(n));
+            old.len() != len
+        },
+    );
+    let mut budget = 65536usize;
+    while let Some(at) = flow.pop() {
+        budget = budget
+            .checked_sub(1 + events[&at].len())
+            .context("stack dataflow limit")?;
+        let mut defined = flow.state(at);
+        for op in &events[&at] {
+            if op.preserves_bytes {
+                continue;
+            }
+            let bytes = op.entry_offset..op.entry_offset + i32::from(op.bytes);
+            if op.read && !bytes.clone().all(|n| defined.contains(&n)) {
+                if let Some(sites) = &mut outstanding {
+                    sites.insert(op.source_rva);
+                } else {
+                    return Err(outputs::paths::Unproved {
+                        site: op.source_rva,
+                        report: None,
+                    }
+                    .into());
+                }
+            }
+            if op.write {
+                defined.extend(bytes);
+            }
+        }
+        let exit = &f.blocks[&at].exit;
+        if let Exit::Call { site } = exit {
+            let reserved = 8 * i32::from(args[&site.target_rva].max(4));
+            ensure!(
+                frame.usable() as i32 >= reserved && frame.size() % 16 == 8,
+                "invalid outgoing call area"
+            );
+            let bottom = -frame.size();
+            ensure!(
+                (bottom + 32..bottom + reserved).all(|n| defined.contains(&n)),
+                "missing outgoing argument"
+            );
+            defined.retain(|&n| n >= bottom + reserved);
+        } else if matches!(exit, Exit::UnknownTarget { site } if site.dispatch.is_empty()) {
+            // Any outgoing home bytes must be written again. We do not
+            // infer how many stack arguments an opaque callee consumed.
+            defined.retain(|&n| n >= -frame.size() + 32);
+        }
+        for edge in exit.edges(None) {
+            let mut after;
+            let defined = if let Some(extra) = edges.get(&(f.blocks[&at].exit_rva, edge.rva)) {
+                after = defined.clone();
+                after.extend(extra);
+                &after
+            } else {
+                &defined
+            };
+            flow.send(edge.rva, defined);
+        }
+    }
+    ensure!(flow.len() == f.blocks.len(), "unvisited stack state");
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/codegen/framed_slots.rs"]
+mod tests;

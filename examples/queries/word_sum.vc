@@ -1,0 +1,9 @@
+// These symbolic inputs can be supplied together or independently.
+fn sum(a: u32, b: u32) -> u32 {
+    return (a | b) + (a & b)
+}
+
+let a = symbolic<u32>("a")
+let b = symbolic<u32>("b")
+let original = sum(a, b)
+emit { original, reduced: simplify(original) }

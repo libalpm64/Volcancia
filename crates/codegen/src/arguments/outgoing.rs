@@ -1,0 +1,134 @@
+//! Definite writes in the Win64 outgoing area. All aliases refer to the
+//! post-prologue RSP. A join must agree on both the register and its offset.
+use super::*;
+use Operand::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct State {
+    pub written: Mask,
+    aliases: [Option<i32>; 16],
+}
+
+impl State {
+    pub fn invalidate_count(&mut self) {
+        self.aliases[1] = None;
+    }
+    pub fn meet(mut self, other: Self) -> Self {
+        self.written &= other.written;
+        for (a, b) in self.aliases.iter_mut().zip(other.aliases) {
+            if *a != b {
+                *a = None;
+            }
+        }
+        self
+    }
+
+    fn base(&self, frame: &Frame, name: &str) -> Option<i32> {
+        match name {
+            "rsp" => frame.allocated_base(name),
+            "rbp" if frame.frame_pointer.is_some() => frame.allocated_base(name),
+            _ => self.aliases[integer_view(name, 64)?.0],
+        }
+    }
+
+    fn address(&self, frame: &Frame, operand: Operand) -> Option<i32> {
+        let base_mem!(name, displacement, _) = operand else {
+            return None;
+        };
+        self.base(frame, name)?.checked_add(displacement)
+    }
+
+    pub fn step(mut self, frame: &Frame, i: &Decoded) -> Option<Self> {
+        let op = i.mnemonic;
+        // Only vector destinations in the explicit computation set.
+        // A memory source cannot change RSP, a pointer alias or the
+        // outgoing byte mask. Extractions to memory or GPRs fall through.
+        if i.flow == Flow::Next
+            && i.modifier.is_none()
+            && matches!(i.operands.first(), Some(Register {name,bits:128}) if name.starts_with("xmm"))
+            && slots::vector_compute(op)
+        {
+            return Some(self);
+        }
+        // Only unconditional stores establish bytes. A derived stack pointer
+        // must still be exact at the store, even if the value is unknown.
+        let store = op == "mov" || slots::caller_vector_move(op) || op.starts_with("set");
+        if store
+            && i.modifier.is_none()
+            && let Some(&dst @ Memory { bits, .. }) = i.operands.first()
+            && let Some(offset) = self.address(frame, dst)
+        {
+            self.written |= bytes(offset.checked_sub(32)?, bits / 8);
+            return Some(self);
+        }
+        self.written = match (i.modifier, op, i.operands.first()) {
+            // Preserve the frame, never a previous argument across a
+            // potentially aliasing update. XADD also overwrites its source.
+            (_, "bts" | "btr" | "btc", Some(Memory { .. }))
+            | (
+                Some("lock"),
+                "add" | "sub" | "or" | "and" | "xor" | "inc" | "dec",
+                Some(Memory { .. }),
+            ) => 0,
+            (None | Some("lock"), "xadd" | "xchg", Some(Memory { .. }))
+                if matches!(
+                    i.operands.get(1).copied().and_then(reg_num),
+                    Some(0..=3 | 6..=15)
+                ) =>
+            {
+                0
+            }
+            (None, "pause" | "lfence" | "mfence" | "sfence", _) => self.written,
+            _ => outgoing_transfer(frame, i, self.written)?,
+        };
+        // Only these forms can propagate pointers. Unmodeled implicit and
+        // multi-register destinations invalidate every derived address.
+        if i.is_prefetch() || matches!(op, "cmp" | "test" | "bt" | "nop" | "endbr64") {
+            return Some(self);
+        }
+        if i.modifier.is_none()
+            && matches!(
+                op,
+                "mov" | "lea" | "movzx" | "movsx" | "movsxd" | "add" | "sub" | "xor" | "and" | "or"
+            )
+        {
+            if let [dst @ Register { bits, .. }, src] = i.operands.as_slice()
+                && let Some(n) = reg_num(*dst)
+            {
+                let n = usize::from(n);
+                self.aliases[n] = match (op, *bits, *src) {
+                    ("lea", 64, m) => self.address(frame, m),
+                    ("mov", 64, Register { name, bits: 64 }) => self.base(frame, name),
+                    (
+                        "add" | "sub",
+                        64,
+                        Immediate {
+                            raw, encoded_bits, ..
+                        },
+                    ) => {
+                        let delta = match encoded_bits {
+                            8 => Some(i32::from(raw as i8)),
+                            32 => Some(raw as i32),
+                            _ => None,
+                        };
+                        self.aliases[n].zip(delta).and_then(|(at, delta)| {
+                            if op == "add" {
+                                at.checked_add(delta)
+                            } else {
+                                at.checked_sub(delta)
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+            }
+        } else {
+            self.aliases.fill(None);
+        }
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/codegen/arguments_outgoing.rs"]
+mod tests;

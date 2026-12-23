@@ -1,0 +1,1375 @@
+//! Verified exits to other runtime ranges. Target inspection needs no
+//! selection or inlining, and follows only bounded, direct tail chains.
+use super::*;
+use cfg::{EdgeKind, Resolution};
+#[path = "tail_bounds.rs"]
+pub(super) mod bounds;
+
+/// Open continuation of an external tail callee following its last call.
+/// Only the footprint up to this boundary has been inspected.
+#[derive(Debug, Clone, Serialize)]
+pub struct TailContinuation {
+    pub owner_rva: u32,
+    pub site_rva: u32,
+    pub resume_rva: u32,
+    pub rsp_delta: i64,
+}
+
+/// A table consumer with an unproved index bound keeps its current
+/// frame. It does not establish an ABI exit or a complete footprint.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenDispatch {
+    pub owner_rva: u32,
+    pub site_rva: u32,
+    pub table_rva: u32,
+    pub rsp_delta: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TailCall {
+    /// Destination footprints that rely on a checked frameless region,
+    /// guarded private index or aligned double-precision XMM save.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extended_frames: Vec<u32>,
+    pub site_rva: u32,
+    pub target_rva: u32,
+    pub offset: u32,
+    pub rsp_delta: i64,
+    /// Fixed stack bytes at this target or its transitive tail destinations.
+    pub required: Vec<std::ops::Range<u32>>,
+    /// Signature obligations that cannot be reduced to a fixed byte mask.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_successors: Vec<ExternalTail>,
+    /// Exact import contracts with no arguments beyond the Win64 registers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub register_imports: Vec<ExternalTail>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_continuations: Vec<TailContinuation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_dispatches: Vec<OpenDispatch>,
+}
+
+pub(super) fn is_direct(e: &cfg::Edge) -> bool {
+    e.kind == EdgeKind::Jump && e.resolution == Resolution::OtherRange && e.target_rva.is_some()
+}
+
+/// This transfer leaves the known call graph. Neither its concrete target
+/// nor the number of additional stack arguments it consumes is known.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalTail {
+    pub site_rva: u32,
+    pub target: ExternalTarget,
+}
+
+pub(super) fn conditional(e: &cfg::Edge) -> bool {
+    e.kind == EdgeKind::Taken
+        && matches!(
+            e.resolution,
+            Resolution::OtherRange | Resolution::OtherInstruction | Resolution::InferredEntry
+        )
+        && e.target_rva.is_some()
+}
+
+// Refine this compilation's copy only. Do not promote the destination
+// into the global discovery ledger or infer a signature from its symbol.
+pub(super) fn classify_adapters(index: &RangeCompiler<'_, '_>, graph: &mut cfg::Graph) {
+    for edge in graph.blocks.iter_mut().flat_map(|b| &mut b.edges) {
+        if matches!(edge.kind, EdgeKind::Jump | EdgeKind::Taken)
+            && edge.resolution == Resolution::ExecutableGap
+            && let Some(pc) = edge.target_rva.and_then(|t| u32::try_from(t).ok())
+            && index.declared_adapter(pc).is_some()
+        {
+            edge.resolution = Resolution::InferredEntry;
+            edge.target_owner_rva = Some(pc);
+        }
+    }
+}
+
+pub(super) fn external_edge(e: &cfg::Edge) -> bool {
+    conditional(e)
+        || e.kind == EdgeKind::Jump
+            && matches!(
+                e.resolution,
+                Resolution::InferredEntry | Resolution::OtherInstruction | Resolution::Indirect
+            )
+}
+
+pub(super) fn import_stub(a: &Analyzer<'_>, g: &cfg::Graph) -> Result<ExternalTail> {
+    let at = g.range.begin_rva;
+    let c = a
+        .discovery()?
+        .candidates
+        .get(&at)
+        .context("no discovered stub")?;
+    ensure!(
+        g.origin == cfg::Origin::ImportThunk
+            && c.origin == g.origin
+            && c.range.end_rva == g.range.end_rva
+            && g.issues.is_empty()
+            && g.exception.is_none()
+            && g.unvisited.is_empty()
+            && a.map().lookup(at).is_none()
+            && g.instructions().count() == 1,
+        "unverified import stub"
+    );
+    let item = g.instructions().next().context("missing import jump")?;
+    let target = independent::target(a, at, at, &item.instruction)?;
+    ensure!(
+        item.rva == at
+            && item.instruction.flow == Flow::Jump
+            && item.instruction.len == 6
+            && g.range.end_rva.checked_sub(at) == Some(6)
+            && matches!(&target,ExternalTarget::Slot{rva,symbol:Some(_)} if g.edges().any(|e|e.resolution==Resolution::Indirect && e.slot_rva==Some(*rva))),
+        "expected exact import slot jump"
+    );
+    Ok(ExternalTail {
+        site_rva: at,
+        target,
+    })
+}
+
+// A frameless callback can use a Win64 argument directly or load an
+// unindexed pointer. Arithmetic dispatch and table lookups stay out.
+fn leaf_callback(g: &cfg::Graph, b: &cfg::Block, name: &str) -> bool {
+    let Some((reg, _)) = integer_view(name, 64) else {
+        return false;
+    };
+    // Every incoming path must supply a pointer from a plain load or
+    // an unmodified Win64 pointer argument. A scaled table lookup or
+    // arithmetic on the target is not a callback proof.
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![b.begin_rva];
+    let mut grounded = false;
+    'block: while let Some(at) = pending.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        if seen.len() > 128 {
+            return false;
+        }
+        let Ok(n) = g.blocks.binary_search_by_key(&at, |x| x.begin_rva) else {
+            return false;
+        };
+        for loc in g.blocks[n].instructions.iter().rev() {
+            let i = &loc.instruction;
+            if matches!(i.flow, Flow::Jump | Flow::Conditional)
+                || matches!(i.mnemonic, "cmp" | "test" | "bt" | "nop")
+            {
+                continue;
+            }
+            if i.flow != Flow::Next
+                || i.modifier.is_some()
+                || !(ops::basic_integer(i.mnemonic)
+                    || i.mnemonic.starts_with("cmov")
+                    || i.mnemonic.starts_with("set"))
+            {
+                return false;
+            }
+            if i.operands.first().and_then(|&o| reg_num(o)) != Some(reg as u8) {
+                continue;
+            }
+            if i.mnemonic != "mov"
+                || !matches!(i.operands.as_slice(),
+                [Operand::Register{name:dst,bits:64},base_mem!(base, _, 64)]
+                if *dst==name && !matches!(*base,"rsp"|"rbp"))
+            {
+                return false;
+            }
+            grounded = true;
+            continue 'block;
+        }
+        if at == g.range.begin_rva {
+            if !matches!(name, "rcx" | "rdx" | "r8" | "r9") {
+                return false;
+            }
+            grounded = true;
+        }
+        for pred in &g.blocks {
+            if pred
+                .edges
+                .iter()
+                .any(|e| e.resolution == Resolution::Block && e.target_rva == Some(i64::from(at)))
+            {
+                pending.push(pred.begin_rva);
+            }
+        }
+    }
+    grounded
+}
+
+pub(super) fn indirect(
+    a: &Analyzer<'_>,
+    g: &cfg::Graph,
+    b: &cfg::Block,
+    frame: &Frame,
+) -> Result<ExternalTail> {
+    let item = b.instructions.last().context("empty indirect tail")?;
+    let target = independent::target(a, g.range.begin_rva, item.rva, &item.instruction)?;
+    // Do not interpret arbitrary dispatches (including indexed jump tables)
+    // as ABI exits. The source and generated frames must both be restored.
+    ensure!(
+        matches!(b.edges.as_slice(),[edge] if edge.kind==EdgeKind::Jump && edge.resolution==Resolution::Indirect && edge.target_rva.is_none())
+            && match &target {
+                ExternalTarget::Slot { rva, .. } =>
+                    b.edges[0].slot_rva == Some(*rva)
+                        && rva
+                            .checked_add(8)
+                            .is_some_and(|end| end <= a.map().headers.image_size),
+                ExternalTarget::Memory {
+                    operand:
+                        Operand::Memory {
+                            base: Some(reg),
+                            index: None,
+                            ..
+                        },
+                } => !matches!(*reg, "rsp" | "rbp"),
+                ExternalTarget::Register { name } =>
+                    (frame.size() > 0 || leaf_callback(g, b, name))
+                        && matches!(*name, "rax" | "rcx" | "rdx" | "r8" | "r9" | "r10" | "r11"),
+                _ => false,
+            },
+        "unverified indirect tail shape"
+    );
+    Ok(ExternalTail {
+        site_rva: item.rva,
+        target,
+    })
+}
+
+fn check_indirect(
+    a: &Analyzer<'_>,
+    old: &cfg::Graph,
+    src: &cfg::Block,
+    dst: &mut cfg::Block,
+    body: &Body,
+) -> Result<ExternalTail> {
+    let expected = indirect(a, old, src, &body.frame)?;
+    let f = &body.fragment;
+    let item = dst.instructions.last().context("empty generated tail")?;
+    let i = &item.instruction;
+    let actual = independent::target(a, f.entry_rva, item.rva, i)?;
+    ensure!(
+        actual == expected.target
+            && i.flow == Flow::Jump
+            && dst.edges.len() == 1
+            && dst.edges[0].kind == EdgeKind::Jump
+            && dst.edges[0].target_rva.is_none()
+            && f.rsp_deltas[&src.begin_rva] == 0,
+        "changed indirect tail"
+    );
+    let end = dst.end_rva - f.entry_rva;
+    let mut fixes = f.fixups.iter().filter(|fix| fix.relative_to_end == end);
+    if let ExternalTarget::Slot { rva, symbol } = &actual {
+        let fix = fixes.next().context("missing tail slot relocation")?;
+        ensure!(
+            fix.bits == 32
+                && fix.offset + 4 == end
+                && match (&fix.target, symbol) {
+                    (Reference::Image { rva: addr }, None) => *addr == i64::from(*rva),
+                    (
+                        Reference::Import {
+                            slot_rva,
+                            symbol: actual,
+                        },
+                        Some(name),
+                    ) => slot_rva == rva && actual == name,
+                    _ => false,
+                },
+            "wrong tail slot relocation"
+        );
+        dst.edges[0].slot_rva = Some(*rva);
+    }
+    ensure!(fixes.next().is_none(), "extra tail fixup");
+    dst.edges[0].resolution = Resolution::Indirect;
+    Ok(expected)
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Footprint {
+    extended_frames: Vec<u32>,
+    required: u128,
+    open: Vec<ExternalTail>,
+    resumes: Vec<TailContinuation>,
+    dispatches: Vec<OpenDispatch>,
+}
+
+#[derive(Default)]
+pub(super) struct Transfers {
+    pub direct: Vec<TailCall>,
+    pub indirect: Vec<ExternalTail>,
+    pub split: Vec<RangeContinuation>,
+}
+
+pub(super) fn validate(
+    a: &Analyzer<'_>,
+    old: &cfg::Graph,
+    new: &mut cfg::Graph,
+    body: &Body,
+    argc: u8,
+    external: bool,
+    index: Option<&RangeCompiler<'_, '_>>,
+) -> Result<Transfers> {
+    let f = &body.fragment;
+    if !old.edges().any(|e| is_direct(e) || external_edge(e)) {
+        return Ok(Transfers::default());
+    }
+    // The frame decoder and unwind checks have already validated the
+    // prologue stores. A matching XMM restore is a private save-slot load.
+    let prologue_bytes = body
+        .frame
+        .prologue
+        .last()
+        .map_or(0, |c| u32::from(c.end_offset));
+    for loc in old.instructions() {
+        if loc.rva - old.range.begin_rva < prologue_bytes
+            || body.frame.restore(&loc.instruction).is_some()
+        {
+            continue;
+        }
+        // Indexed frame references are outside the fixed-slot proof. Calls
+        // using a stack operand need the same bounds as ordinary loads.
+        let mask = fixed_arguments(&body.frame, &loc.instruction)?;
+        ensure!(
+            mask >> (8 * argc.saturating_sub(4)) == 0,
+            slots::StackBounds
+        );
+    }
+    let mut transfers = Transfers::default();
+    let mut summaries = BTreeMap::<u32, Footprint>::new();
+    let mut budget = cfg::MAX_INSTRUCTIONS;
+    for (src, dst) in old.blocks.iter().zip(&mut new.blocks) {
+        let Some(edge) = src
+            .edges
+            .iter()
+            .find(|e| is_direct(e) || (external && external_edge(e)))
+        else {
+            continue;
+        };
+        if edge.resolution == Resolution::Indirect {
+            transfers
+                .indirect
+                .push(check_indirect(a, old, src, dst, body)?);
+            continue;
+        }
+        let target = u32::try_from(edge.target_rva.context("missing tail target")?)?;
+        let emitted = dst.instructions.last().context("empty tail block")?;
+        let jump = &emitted.instruction;
+        let offset = emitted.rva - f.entry_rva;
+        let end = dst.end_rva - f.entry_rva;
+        let rsp = f.rsp_deltas[&src.begin_rva];
+        let guarded = conditional(edge);
+        let count = if guarded { 2 } else { 1 };
+        ensure!(
+            src.edges.len() == count
+                && dst.edges.len() == count
+                && dst.edges[0].kind == edge.kind
+                && jump.direct_target() == edge.target_rva
+                && if guarded {
+                    jump.flow == Flow::Conditional
+                        && jump.len == 6
+                        && jump.mnemonic
+                            == src
+                                .instructions
+                                .last()
+                                .context("missing conditional")?
+                                .instruction
+                                .mnemonic
+                        && dst.edges[1].kind == EdgeKind::Fallthrough
+                        && dst.edges[1].target_rva == Some(i64::from(dst.end_rva))
+                        && f.blocks.get(&src.end_rva) == Some(&end)
+                } else {
+                    jump.flow == Flow::Jump && jump.mnemonic == "jmp" && jump.len == 5
+                },
+            "changed tail destination"
+        );
+        let mut fixups = f.fixups.iter().filter(|fix| fix.relative_to_end == end);
+        let fix = fixups.next().context("missing tail relocation")?;
+        ensure!(
+            fixups.next().is_none()
+                && fix.offset + 4 == end
+                && fix.bits == 32
+                && matches!(fix.target,Reference::Image{rva} if rva==i64::from(target)),
+            "wrong tail relocation"
+        );
+        dst.edges[0].resolution = edge.resolution;
+        dst.edges[0].target_owner_rva = edge.target_owner_rva.or(Some(target));
+        if (guarded || rsp != 0) && body.frame.size() > 0 {
+            ensure!(
+                rsp == -i64::from(body.frame.size()),
+                "split frame depth changed"
+            );
+            continuation::inherits(a, target, &body.frame)?;
+            transfers.split.push(RangeContinuation {
+                site_rva: edge.from_rva,
+                resume_rva: target,
+                offset,
+                rsp_delta: rsp,
+                unconditional: !guarded,
+            });
+            continue;
+        }
+        ensure!(
+            edge.resolution != Resolution::OtherInstruction && rsp == 0,
+            "unbalanced tail frame"
+        );
+        let info = match summaries.entry(target) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(footprint(a, target, &mut budget, external, index)?)
+            }
+        };
+        let mask = info.required;
+        ensure!(
+            mask >> (8 * argc.saturating_sub(4)) == 0,
+            slots::StackBounds
+        );
+        transfers
+            .direct
+            .push(info.contract(edge.from_rva, target, offset, rsp));
+    }
+    Ok(transfers)
+}
+
+impl Footprint {
+    fn contract(&self, site_rva: u32, target_rva: u32, offset: u32, rsp_delta: i64) -> TailCall {
+        TailCall {
+            extended_frames: self.extended_frames.clone(),
+            site_rva,
+            target_rva,
+            offset,
+            rsp_delta,
+            required: arguments::ranges(self.required),
+            open_successors: self.open.clone(),
+            register_imports: Vec::new(),
+            open_continuations: self.resumes.clone(),
+            open_dispatches: self.dispatches.clone(),
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct FixedTransfers {
+    pub calls: Vec<TailCall>,
+    pub mask: u128,
+    known: BTreeMap<u32, Footprint>,
+}
+fn register_import(name: &str) -> bool {
+    let Some((dll, symbol)) = name.split_once('!') else {
+        return false;
+    };
+    // int fflush(FILE *). A variadic CRT entry can consume stack arguments
+    // even when its named parameters all fit in registers.
+    symbol == "fflush"
+        && matches!(
+            dll.to_ascii_lowercase().as_str(),
+            "api-ms-win-crt-stdio-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll"
+        )
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/codegen/framed_tail_imports.rs"]
+mod import_tests;
+
+impl FixedTransfers {
+    // Keep the original jump target in the emitted contract while
+    // deriving its footprint from the checked frame-neutral relay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &mut self,
+        index: &RangeCompiler<'_, '_>,
+        entry: u32,
+        site: u32,
+        target: u32,
+        budget: &mut usize,
+        landing: bool,
+        relocated: bool,
+    ) -> Result<()> {
+        let owner = if landing {
+            index
+                .structural_image()
+                .forwarded_entry(target)
+                .context("unverified fixed tail")?
+        } else {
+            target
+        };
+        self.record_owner(index, entry, site, target, owner, budget, relocated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_owner(
+        &mut self,
+        index: &RangeCompiler<'_, '_>,
+        entry: u32,
+        site: u32,
+        target: u32,
+        owner: u32,
+        budget: &mut usize,
+        relocated: bool,
+    ) -> Result<()> {
+        let info = match self.known.entry(target) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(if relocated {
+                walk_footprint_relocated(
+                    index.image_analyzer(),
+                    owner,
+                    budget,
+                    true,
+                    Some(index),
+                    false,
+                    true,
+                )?
+            } else {
+                footprint(index.image_analyzer(), owner, budget, true, Some(index))?
+            }),
+        };
+        self.mask |= info.required;
+        let mut call = info.contract(
+            site,
+            target,
+            site.checked_sub(entry)
+                .context("invalid fixed tail offset")?,
+            0,
+        );
+        if relocated && !call.open_successors.is_empty() {
+            (call.register_imports, call.open_successors) =
+                call.open_successors.into_iter().partition(|edge| {
+                    matches!(&edge.target, ExternalTarget::Slot{rva,symbol:Some(name)}
+                        if index.image_analyzer().imports().get(rva)==Some(name)
+                        && register_import(name))
+                });
+        }
+        self.calls.push(call);
+        Ok(())
+    }
+
+    /// Relocated-only fallback for direct tail jumps into executable gaps:
+    /// resolves verified E9 thunk chains to inferred candidates or proves
+    /// a frameless leaf with zero stack references (e.g. CFG indirect dispatch).
+    pub fn record_gap_leaf(
+        &mut self,
+        index: &RangeCompiler<'_, '_>,
+        entry: u32,
+        site: u32,
+        target: u32,
+        budget: &mut usize,
+    ) -> Result<()> {
+        let a = index.image_analyzer();
+        let dest = a.forwarding_end(target).context("unverified fixed tail")?;
+        if dest != target && a.discovery()?.candidates.contains_key(&dest) {
+            return self.record_owner(index, entry, site, target, dest, budget, true);
+        }
+        let mut seen = BTreeSet::new();
+        self.mask |= verify_gap_leaf_mask(index, dest, budget, 0, &mut seen)?;
+        Ok(())
+    }
+}
+
+fn verify_gap_leaf_mask(
+    index: &RangeCompiler<'_, '_>,
+    dest: u32,
+    budget: &mut usize,
+    depth: usize,
+    seen: &mut BTreeSet<u32>,
+) -> Result<u128> {
+    let mut mask = 0u128;
+        ensure!(depth <= 2 && seen.insert(dest), "unverified fixed tail");
+        let a = index.image_analyzer();
+        ensure!(a.map().lookup(dest).is_none(), "unverified fixed tail");
+        let section = a
+            .map()
+            .headers
+            .section(dest)
+            .context("unverified fixed tail")?;
+        let available = match section.virtual_size {
+            0 => section.file_size,
+            size => size.min(section.file_size),
+        };
+        let sec_end = section
+            .rva
+            .checked_add(available)
+            .context("unverified fixed tail")?;
+        let next_pdata = a
+            .map()
+            .functions
+            .get(a.map().functions.partition_point(|f| f.range.begin_rva <= dest))
+            .map_or(sec_end, |f| f.range.begin_rva);
+        let gap_end = sec_end.min(next_pdata).min(dest.saturating_add(4096));
+        ensure!(dest < gap_end, "unverified fixed tail");
+
+        let mut pending = vec![dest];
+        let mut visited = BTreeSet::new();
+        let mut external_targets = Vec::new();
+        let mut count = 0usize;
+        while let Some(pc) = pending.pop() {
+            if !visited.insert(pc) {
+                continue;
+            }
+            ensure!(
+                visited.len() <= 16 && pc >= dest && pc < gap_end,
+                "unverified fixed tail"
+            );
+            let mut cur = pc;
+            loop {
+                count += 1;
+                ensure!(count <= 64, "unverified fixed tail");
+                *budget = budget.checked_sub(1).context("tail footprint budget")?;
+                let limit = gap_end.min(cur.saturating_add(15));
+                let inst = volcanica_x64::decode_typed(a.code_bytes(cur, limit)?, cur)
+                    .context("unverified fixed tail")?;
+                let next = cur
+                    .checked_add(u32::from(inst.len))
+                    .filter(|&e| e <= gap_end)
+                    .context("unverified fixed tail")?;
+                ensure!(
+                    (cur..next).all(|r| a.map().lookup(r).is_none())
+                        && !touches_stack_reg(&inst),
+                    "unverified fixed tail"
+                );
+                match inst.flow {
+                    Flow::Next => {
+                        ensure!(
+                            cfg::preserves_frame(&inst) || cfg::region_step(&inst),
+                            "unverified fixed tail"
+                        );
+                        ensure!(next < gap_end, "unverified fixed tail");
+                        cur = next;
+                    }
+                    Flow::Return => {
+                        ensure!(inst.operands.is_empty(), "unverified fixed tail");
+                        break;
+                    }
+                    Flow::Trap => {
+                        ensure!(
+                            inst.modifier.is_none()
+                                && matches!(inst.mnemonic, "ud1" | "ud2" | "int3"),
+                            "unverified fixed tail"
+                        );
+                        break;
+                    }
+                    Flow::Conditional => {
+                        ensure!(next < gap_end, "unverified fixed tail");
+                        pending.push(next);
+                        let t = u32::try_from(
+                            inst.direct_target().context("unverified fixed tail")?,
+                        )
+                        .context("unverified fixed tail")?;
+                        if (dest..gap_end).contains(&t) {
+                            pending.push(t);
+                        } else {
+                            external_targets.push(t);
+                        }
+                        break;
+                    }
+                    Flow::Jump => {
+                        if let Some(raw) = inst.direct_target() {
+                            let t = u32::try_from(raw).context("unverified fixed tail")?;
+                            if (dest..gap_end).contains(&t) {
+                                pending.push(t);
+                            } else {
+                                external_targets.push(t);
+                            }
+                        } else {
+                            ensure!(
+                                valid_gap_indirect_tail(a, cur, &inst),
+                                "unverified fixed tail"
+                            );
+                        }
+                        break;
+                    }
+                    Flow::Call => bail!("unverified fixed tail"),
+                }
+            }
+        }
+        for ext in external_targets {
+            let ext_end = a.forwarding_end(ext).context("unverified fixed tail")?;
+            if a.map()
+                .lookup(ext_end)
+                .is_some_and(|r| r.range.begin_rva == ext_end)
+                || a.discovery()?.candidates.contains_key(&ext_end)
+            {
+                let info = footprint(a, ext_end, budget, true, Some(index))?;
+                ensure!(
+                    info.open.is_empty()
+                        && info.resumes.is_empty()
+                        && info.dispatches.is_empty(),
+                    "unverified fixed tail"
+                );
+                mask |= info.required;
+            } else {
+                mask |= verify_gap_leaf_mask(index, ext_end, budget, depth + 1, seen)?;
+            }
+        }
+        Ok(mask)
+    }
+
+fn touches_stack_reg(inst: &volcanica_x64::Decoded) -> bool {
+    let is_sp = |r: &str| {
+        matches!(
+            r,
+            "rsp" | "esp" | "sp" | "spl" | "rbp" | "ebp" | "bp" | "bpl"
+        )
+    };
+    inst.operands.iter().any(|op| match op {
+        Operand::Register { name, .. } => is_sp(name),
+        Operand::Memory { base, index, .. } => {
+            base.is_some_and(is_sp) || index.is_some_and(is_sp)
+        }
+        _ => false,
+    })
+}
+
+fn valid_gap_indirect_tail(a: &Analyzer<'_>, cur: u32, inst: &volcanica_x64::Decoded) -> bool {
+    match inst.operands.as_slice() {
+        [Operand::Register { name, bits: 64 }] => {
+            matches!(*name, "rax" | "rcx" | "rdx" | "r8" | "r9" | "r10" | "r11")
+        }
+        [Operand::Memory {
+            base: Some("rip"),
+            index: None,
+            displacement,
+            bits: 64,
+            ..
+        }] => cur
+            .checked_add(u32::from(inst.len))
+            .and_then(|next| next.checked_add_signed(*displacement))
+            .and_then(|slot| slot.checked_add(8))
+            .is_some_and(|end| end <= a.map().headers.image_size),
+        [Operand::Memory {
+            base: Some(reg),
+            index: None,
+            ..
+        }] => !matches!(*reg, "rsp" | "rbp" | "rip"),
+        _ => false,
+    }
+}
+
+// Only cache full, image-local traversals. The root argument mask and
+// all unresolved successor contracts are still checked by each caller.
+pub(super) type TailCache = std::sync::Mutex<BTreeMap<u32, (usize, Footprint)>>;
+
+fn footprint(
+    a: &Analyzer<'_>,
+    target: u32,
+    budget: &mut usize,
+    external: bool,
+    index: Option<&RangeCompiler<'_, '_>>,
+) -> Result<Footprint> {
+    let Some(idx) = index.filter(|i| external && std::ptr::eq(i.image_analyzer(), a)) else {
+        return walk_footprint(a, target, budget, external, index, false);
+    };
+    if let Some((cost, info)) = idx
+        .tail_cache
+        .lock()
+        .expect("tail cache poisoned")
+        .get(&target)
+    {
+        *budget = budget.checked_sub(*cost).context("tail footprint budget")?;
+        return Ok(info.clone());
+    }
+    let before = *budget;
+    let info = walk_footprint(a, target, budget, external, index, false)?;
+    if before - *budget >= 8 {
+        let mut cache = idx.tail_cache.lock().expect("tail cache poisoned");
+        if cache.len() < 32768 {
+            cache.insert(target, (before - *budget, info.clone()));
+        }
+    }
+    Ok(info)
+}
+
+// Closed frame footprints have stronger requirements than tail contracts.
+// Cache only successful proofs, scoped to one immutable image. Charge the
+// same walk cost on a hit so parallel scheduling cannot change acceptance.
+#[derive(Default)]
+pub(super) struct PrivateCache(std::sync::Mutex<BTreeMap<u32, (usize, i32)>>);
+
+impl PrivateCache {
+    pub(super) fn boundary(
+        &self,
+        index: &RangeCompiler<'_, '_>,
+        target: u32,
+        budget: &mut usize,
+    ) -> Option<i32> {
+        if let Some(&(cost, start)) = self.0.lock().ok()?.get(&target)
+            && cost <= *budget
+        {
+            *budget = budget.checked_sub(cost)?;
+            return Some(start);
+        }
+        let before = *budget;
+        let start = private_start(index, target, budget)?;
+        let mut cache = self.0.lock().ok()?;
+        if cache.len() < 32768 {
+            cache.insert(target, (before - *budget, start));
+        }
+        Some(start)
+    }
+}
+
+// A minimum incoming mask alone cannot prove disjointness. Require a
+// closed tail chain and exclude all escapes of the target's frame base.
+fn private_start(index: &RangeCompiler<'_, '_>, target: u32, budget: &mut usize) -> Option<i32> {
+    let info = walk_footprint(
+        index.image_analyzer(),
+        target,
+        budget,
+        false,
+        Some(index),
+        true,
+    )
+    .ok()?;
+    if !info.open.is_empty() || !info.resumes.is_empty() || !info.dispatches.is_empty() {
+        return None;
+    }
+    let bytes = 128 - info.required.leading_zeros();
+    Some(32 + bytes.next_multiple_of(8) as i32)
+}
+
+fn walk_footprint(
+    a: &Analyzer<'_>,
+    target: u32,
+    budget: &mut usize,
+    external: bool,
+    index: Option<&RangeCompiler<'_, '_>>,
+    closed_stack: bool,
+) -> Result<Footprint> {
+    walk_footprint_relocated(a, target, budget, external, index, closed_stack, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_footprint_relocated(
+    a: &Analyzer<'_>,
+    target: u32,
+    budget: &mut usize,
+    external: bool,
+    index: Option<&RangeCompiler<'_, '_>>,
+    closed_stack: bool,
+    relocated: bool,
+) -> Result<Footprint> {
+    let mut open = vec![];
+    let mut resumes = vec![];
+    let mut dispatches = vec![];
+    let mut extended_frames = BTreeSet::new();
+    let mut pending = vec![target];
+    let mut seen = BTreeSet::new();
+    let mut required = 0;
+    while let Some(entry) = pending.pop() {
+        if !seen.insert(entry) {
+            continue;
+        }
+        ensure!(seen.len() <= 32, "tail chain limit");
+        let inferred = if external {
+            a.discovery()?.candidates.get(&entry)
+        } else {
+            None
+        };
+        if inferred.is_some_and(|c| c.origin == cfg::Origin::ImportThunk) {
+            open.push(import_stub(a, &a.at(entry)?)?);
+            continue;
+        }
+        if external && inferred.is_none() && a.map().lookup(entry).is_none() {
+            open.push(
+                index
+                    .and_then(|i| i.declared_adapter(entry))
+                    .context("unrecorded tail target")?,
+            );
+            continue;
+        }
+        let handler = a
+            .map()
+            .lookup(entry)
+            .and_then(|r| r.unwind.as_ref())
+            .and_then(|u| u.handler_rva);
+        let (mut g, bounded, tables) = if external && handler.is_some() {
+            index
+                .context("unverified tail target")?
+                .tail_layout(entry)?
+                .into_tail_graph()
+        } else {
+            let ordinary = arguments::switches::extend(a, a.at(entry)?);
+            if (external || closed_stack)
+                && inferred.is_none()
+                && ordinary.edges().any(conditional)
+                && let Some(index) = index
+                && let Ok(layout) = index.chained_tail(&ordinary)
+            {
+                extended_frames.insert(entry);
+                layout.into_tail_graph()
+            } else if (external || closed_stack)
+                && !ordinary.unvisited.is_empty()
+                && ordinary
+                    .edges()
+                    .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect)
+                && let Some(layout) = index.and_then(|i| i.tail_layout(entry).ok())
+                && (!layout.open_tables.is_empty()
+                    || layout.graph().blocks.len() > ordinary.blocks.len())
+            {
+                layout.into_tail_graph()
+            } else if external
+                && handler.is_none()
+                && !ordinary.unvisited.is_empty()
+                && ordinary
+                    .edges()
+                    .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect)
+                && let Some((expanded, tables)) =
+                    index.and_then(|i| i.dispatch_footprint(&ordinary))
+            {
+                (expanded, BTreeSet::new(), tables)
+            } else {
+                (ordinary, BTreeSet::new(), BTreeMap::new())
+            }
+        };
+        if external && let Some(index) = index {
+            classify_adapters(index, &mut g);
+        }
+        ensure!(
+            (!closed_stack || tables.is_empty())
+                && g.issues.is_empty()
+                && g.exception.is_some() == handler.is_some()
+                && (external || handler.is_none())
+                && !a
+                    .map()
+                    .findings
+                    .iter()
+                    .any(|x| x.function_rva == Some(entry)),
+            "unverified tail target"
+        );
+        *budget = budget
+            .checked_sub(g.instructions().count())
+            .context("tail footprint budget")?;
+        let first = g.blocks.first().context("empty target")?;
+        ensure!(first.begin_rva == entry, "tail target entry");
+        let mut body_pc = entry;
+        let frame = if let Some(candidate) = inferred {
+            // Discovery verifies frameless leaves and single-hop thunks.
+            // Their stack arguments still belong to the original caller.
+            ensure!(
+                (matches!(
+                    g.origin,
+                    cfg::Origin::LeafCandidate | cfg::Origin::JumpThunk
+                ) || (g.origin == cfg::Origin::FramelessRegion
+                    && independent::frameless(a, &g, false)))
+                    && candidate.origin == g.origin
+                    && candidate.range.end_rva == g.range.end_rva
+                    && a.map().lookup(entry).is_none(),
+                "unverified inferred tail"
+            );
+            a.independent_alignment(&g)?;
+            Frame::decode(std::iter::empty(), 0)?
+        } else {
+            let record = a
+                .map()
+                .lookup(entry)
+                .filter(|r| r.range.begin_rva == entry && g.origin == cfg::Origin::Runtime)
+                .context("unrecorded tail target")?;
+            let unwind = record.unwind.as_ref().context("tail target unwind")?;
+            let (f, start) =
+                homes::call_frame(&g, unwind, handler, false).context("tail target frame")?;
+            if f.homes().next().is_some()
+                || homes::captures_entry(&g)
+                || f.frame_pointer.map(|_| 5) != unwind.frame_register
+            {
+                ensure!(
+                    handler.is_none()
+                        && start - entry == u32::from(unwind.prologue_size)
+                        && f.homes().next().is_some(),
+                    "tail requires incoming save proof"
+                );
+                verify_saved_target(a, &g, &f, start)?;
+                extended_frames.insert(entry);
+            }
+            body_pc = start;
+            if start - entry != u32::from(unwind.prologue_size)
+                || first.instructions.partition_point(|l| l.rva < start) != f.prologue.len()
+            {
+                extended_frames.insert(entry);
+            }
+            f
+        };
+        if g.origin == cfg::Origin::FramelessRegion
+            || first
+                .instructions
+                .iter()
+                .take(frame.prologue.len())
+                .any(|l| l.instruction.mnemonic == "movapd")
+        {
+            extended_frames.insert(entry);
+        }
+        if closed_stack {
+            ensure!(
+                frame.frame_pointer.is_none()
+                    && !homes::captures_entry(&g)
+                    && g.exception.is_none(),
+                "unbounded incoming frame"
+            );
+        }
+        let shared = if external {
+            frame.shared_epilogues(&g)
+        } else {
+            None
+        };
+        for b in &g.blocks {
+            let mut tail = false;
+            for edge in &b.edges {
+                if edge.kind == EdgeKind::Call {
+                    continue;
+                }
+                // All decoded case blocks are checked below, including
+                // their real returns and the incoming slots they reference.
+                if external
+                    && edge.kind == EdgeKind::Jump
+                    && edge.resolution == Resolution::Indirect
+                {
+                    if bounded.contains(&b.begin_rva) {
+                        continue;
+                    }
+                    if let Some(&table_rva) = tables.get(&b.begin_rva) {
+                        dispatches.push(OpenDispatch {
+                            owner_rva: entry,
+                            site_rva: edge.from_rva,
+                            table_rva,
+                            rsp_delta: -i64::from(frame.size()),
+                        });
+                        continue;
+                    }
+                }
+                // An exceptional landing pad may jump to a shared cleanup
+                // with the same physical saves and personality. Validate the
+                // original unwind-resume call, retaining its return PC.
+                if external
+                    && shared.is_none()
+                    && is_direct(edge)
+                    && let Some(personality) = handler
+                    && let Some(dst) = edge.target_rva.and_then(|t| u32::try_from(t).ok())
+                    && let Some(record) = a.map().lookup(dst).filter(|r| r.range.begin_rva == dst)
+                    && let Some(info) = record.unwind.as_ref()
+                    && continuation::matching_frame(a, dst, &frame, Some(personality)).is_ok()
+                    && let Some(layout) = index.and_then(|i| i.tail_layout(dst).ok())
+                    && let Some(resume) = layout.cleanup_resume()
+                {
+                    Frame::inherited_record(info, true, handler)?;
+                    let cold = layout.graph();
+                    *budget = budget
+                        .checked_sub(cold.instructions().count())
+                        .context("tail footprint budget")?;
+                    ensure!(
+                        cold.edges().all(|e| e.kind == EdgeKind::Call
+                            || continuation::is_end(e)
+                            || e.resolution == Resolution::Block),
+                        "branch in shared cleanup"
+                    );
+                    for loc in cold.instructions() {
+                        let op = &loc.instruction;
+                        ensure!(
+                            matches!(op.flow, Flow::Call | Flow::Jump | Flow::Conditional)
+                                || (op.flow == Flow::Next
+                                    && arguments::outgoing_transfer(&frame, op, 0).is_some()),
+                            "unknown cleanup frame state"
+                        );
+                        required |= fixed_arguments(&frame, op)?;
+                    }
+                    resumes.push(TailContinuation {
+                        owner_rva: dst,
+                        site_rva: resume,
+                        resume_rva: cold.range.end_rva,
+                        rsp_delta: -i64::from(frame.size()),
+                    });
+                    continue;
+                }
+                // Inspect fixed reads in the inherited body before accepting its exit.
+                if external
+                    && shared.is_none()
+                    && edge.resolution == Resolution::OtherRange
+                    && (conditional(edge) || is_direct(edge))
+                    && let Some(dst) = edge.target_rva.and_then(|t| u32::try_from(t).ok())
+                    && continuation::inherits(a, dst, &frame).is_ok()
+                    && let Some(info) = a.map().lookup(dst).and_then(|r| r.unwind.as_ref())
+                {
+                    let cold = a.at(dst)?;
+                    ensure!(
+                        cold.issues.is_empty()
+                            && Frame::cold(&cold, info).is_ok()
+                            && cold.blocks.last().is_some_and(|b| b
+                                .instructions
+                                .last()
+                                .is_some_and(|i| i.instruction.mnemonic == "ud2")
+                                || continuation::eligible(a, &cold, b)),
+                        "unknown split footprint"
+                    );
+                    *budget = budget
+                        .checked_sub(cold.instructions().count())
+                        .context("tail footprint budget")?;
+                    for loc in cold.instructions() {
+                        if frame.restore(&loc.instruction).is_none() {
+                            required |= fixed_arguments(&frame, &loc.instruction)?;
+                        }
+                    }
+                    if let Some(last) = cold.blocks.last()
+                        && continuation::eligible(a, &cold, last)
+                    {
+                        resumes.push(TailContinuation {
+                            owner_rva: dst,
+                            site_rva: last.begin_rva,
+                            resume_rva: cold.range.end_rva,
+                            rsp_delta: -i64::from(frame.size()),
+                        });
+                    }
+                    continue;
+                }
+                // As for a root, retain the active frame and precise
+                // continuation. A return from the final call is possible.
+                if external && continuation::is_end(edge) && continuation::eligible(a, &g, b) {
+                    resumes.push(TailContinuation {
+                        owner_rva: entry,
+                        site_rva: b.begin_rva,
+                        resume_rva: g.range.end_rva,
+                        rsp_delta: -i64::from(frame.size()),
+                    });
+                    continue;
+                }
+                if external && conditional(edge) {
+                    ensure!(frame.size() == 0, "conditional tail with a live frame");
+                    pending.push(u32::try_from(
+                        edge.target_rva.context("missing conditional destination")?,
+                    )?);
+                } else if external && external_edge(edge) && edge.resolution == Resolution::Indirect
+                {
+                    open.push(indirect(a, &g, b, &frame)?);
+                    tail = true;
+                } else if is_direct(edge) || (external && external_edge(edge)) {
+                    pending.push(u32::try_from(
+                        edge.target_rva.context("missing tail target")?,
+                    )?);
+                    tail = true;
+                } else if relocated
+                    && external
+                    && edge.kind == EdgeKind::Jump
+                    && edge.resolution == Resolution::ExecutableGap
+                {
+                    let raw = u32::try_from(edge.target_rva.context("missing tail target")?)?;
+                    let dest = a.forwarding_end(raw).context("unknown tail successor")?;
+                    if a.map()
+                        .lookup(dest)
+                        .is_some_and(|r| r.range.begin_rva == dest)
+                        || a.discovery()?.candidates.contains_key(&dest)
+                    {
+                        pending.push(dest);
+                    } else {
+                        let mut seen_gap = BTreeSet::new();
+                        required |= verify_gap_leaf_mask(
+                            index.context("unknown tail successor")?,
+                            dest,
+                            budget,
+                            0,
+                            &mut seen_gap,
+                        )
+                        .context("unknown tail successor")?;
+                    }
+                    tail = true;
+                } else {
+                    ensure!(
+                        edge.resolution == Resolution::Block,
+                        "unknown tail successor"
+                    );
+                    ensure!(
+                        frame.prologue.is_empty() || edge.target_rva != Some(i64::from(entry)),
+                        "target reenters frame"
+                    );
+                }
+            }
+            let code = b
+                .instructions
+                .iter()
+                .map(|i| &i.instruction)
+                .collect::<Vec<_>>();
+            let start = if b.begin_rva == entry {
+                b.instructions.partition_point(|l| l.rva < body_pc)
+            } else {
+                0
+            };
+            let end = if let Some(ends) = &shared {
+                ends[&b.begin_rva]
+            } else if tail {
+                frame.tail_epilogue(&code)?
+            } else if code.last().is_some_and(|i| i.flow == Flow::Return) {
+                frame.epilogue(&code)?
+            } else {
+                code.len()
+            };
+            for (offset, i) in code
+                .get(start..end)
+                .context("split target frame")?
+                .iter()
+                .enumerate()
+            {
+                if closed_stack {
+                    ensure!(
+                        !i.operands.iter().any(|op| matches!(
+                            op,
+                            Operand::Register {
+                                name: "rsp" | "esp" | "sp" | "spl",
+                                ..
+                            } | Operand::Memory {
+                                index: Some("rsp" | "esp"),
+                                ..
+                            } | Operand::Memory {
+                                base: Some("rsp" | "esp"),
+                                bits: 0,
+                                ..
+                            }
+                        )),
+                        "derived incoming frame"
+                    );
+                }
+                // Reuse the caller analysis's conservative frame-write check.
+                if i.flow == Flow::Next
+                    && arguments::explicit_transfer(&frame, i, 0).is_none()
+                    && !(frame.frame_pointer.is_none() && cfg::preserves_frame(i))
+                {
+                    ensure!(cfg::region_step(i), "unknown target stack state");
+                    // Keep verified secondary roots when only the region proof
+                    // makes a compact tail eligible.
+                    extended_frames.insert(entry);
+                }
+                if i.flow == Flow::Call {
+                    ensure!(
+                        frame.valid_call_frame(),
+                        "invalid call frame in tail target"
+                    );
+                }
+                // A load from the exact unwind-recorded XMM save slot is
+                // private to the target, outside its argument footprint.
+                if frame.vector_save_at(entry, &b.instructions[start + offset])
+                    || frame.restore(i).is_some()
+                {
+                    if i.mnemonic == "movapd" {
+                        extended_frames.insert(entry);
+                    }
+                } else if bounds::private(&frame, &g, b, start + offset) {
+                    extended_frames.insert(entry);
+                } else {
+                    required |= fixed_arguments(&frame, i)?;
+                }
+            }
+        }
+    }
+    Ok(Footprint {
+        extended_frames: extended_frames.into_iter().collect(),
+        required,
+        open,
+        resumes,
+        dispatches,
+    })
+}
+
+// A tail inherits the caller's home area. Before treating a restore
+// as private, check every overlapping access and every path to an exit.
+// Incoming argument ownership is still checked by walk_footprint.
+fn verify_saved_target(a: &Analyzer<'_>, g: &cfg::Graph, frame: &Frame, start: u32) -> Result<()> {
+    let ssa = ir::lift_independent(g)?;
+    ensure!(
+        ssa.blocks.len() == g.blocks.len(),
+        "incomplete saved target"
+    );
+    let mut events = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    for b in &g.blocks {
+        let first = b.instructions.partition_point(|l| l.rva < start);
+        let code: Vec<_> = b.instructions.iter().map(|l| &l.instruction).collect();
+        let end = match &ssa.blocks[&b.begin_rva].exit {
+            Exit::Return { .. } => frame.epilogue(&code)?,
+            Exit::Branch { .. } | Exit::Jump { .. } => code.len(),
+            Exit::UnknownTarget { site }
+                if site.condition.is_none()
+                    && site.frontier.transfer == ir::Transfer::DirectJump =>
+            {
+                frame.tail_epilogue(&code)?
+            }
+            Exit::UnknownTarget { site }
+                if matches!(
+                    site.frontier.transfer,
+                    ir::Transfer::DirectCall | ir::Transfer::IndirectCall
+                ) && site.continuation.is_some() =>
+            {
+                code.len()
+            }
+            _ => bail!("open saved target"),
+        };
+        let mut accesses = homes::argument_events(b, first);
+        for item in b
+            .instructions
+            .get(first..end)
+            .context("split saved target")?
+        {
+            if item.instruction.flow == Flow::Next
+                && frame.home_restore(&item.instruction).is_none()
+                && let Some(access) = slots::fixed_access(frame, item, 16)?
+            {
+                accesses.push(access);
+            }
+        }
+        events.insert(b.begin_rva, accesses);
+        bodies.insert(b.begin_rva, first..end);
+    }
+    if homes::verify(frame, g, &ssa, &events, &BTreeSet::new())? {
+        ensure!(
+            homes::resolve(a, frame, g, &ssa, &bodies, None)?.is_empty(),
+            "alias in saved target"
+        );
+    }
+    Ok(())
+}
+
+fn fixed_arguments(frame: &Frame, i: &Decoded) -> Result<u128> {
+    let mut required = 0;
+    if i.is_prefetch() {
+        return Ok(0);
+    }
+    for operand in &i.operands {
+        let Operand::Memory {
+            base,
+            index,
+            address_bits,
+            segment,
+            displacement,
+            bits,
+            ..
+        } = *operand
+        else {
+            continue;
+        };
+        let framed = frame.frame_pointer.is_some();
+        ensure!(
+            !(framed && matches!(index, Some("rbp" | "ebp"))),
+            "dynamic frame index"
+        );
+        let origin = match base {
+            Some("rsp" | "esp") => -frame.size(),
+            Some("rbp" | "ebp") if framed => frame.frame_pointer.unwrap(),
+            _ => continue,
+        };
+        ensure!(
+            address_bits == 64 && segment.is_none() && index.is_none(),
+            "dynamic stack slot"
+        );
+        let pos = origin
+            .checked_add(displacement)
+            .context("tail slot overflow")?;
+        if bits == 0 {
+            ensure!(pos < 40, "address of incoming tail argument");
+            continue;
+        }
+        let high = pos
+            .checked_add(i32::from(bits / 8))
+            .context("tail slot overflow")?;
+        let local = pos >= -frame.size() && high <= frame.private_end();
+        let home = pos >= 8 && high <= 40;
+        if !local && !home {
+            ensure!(
+                pos >= 40 && high <= 136,
+                "protected or out-of-bounds tail slot"
+            );
+            required |= arguments::bytes(pos - 40, bits / 8);
+        }
+    }
+    Ok(required)
+}

@@ -1,0 +1,22 @@
+// A balanced reduction keeps both subtrees live at every level.
+fn four(x: u64, k: u64) -> u64 {
+    return ((x + (k + 1)) ^ (x + (k + 2))) ^
+           ((x + (k + 3)) ^ (x + (k + 4)))
+}
+
+fn eight(x: u64, k: u64) -> u64 {
+    return four(x, k) ^ four(x, k + 4)
+}
+
+fn sixteen(x: u64, k: u64) -> u64 {
+    return eight(x, k) ^ eight(x, k + 8)
+}
+
+fn chunk(x: u64, k: u64) -> u64 {
+    return sixteen(x, k) ^ sixteen(x, k + 16)
+}
+
+let x = symbolic<u64>("x")
+let lower = chunk(x, 0) ^ chunk(x, 32)
+let upper = chunk(x, 64) ^ chunk(x, 96)
+emit { result: lower ^ upper }

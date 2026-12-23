@@ -1,0 +1,3 @@
+from definitions
+where kind == "add" || kind == "mul"
+select rva, id, bits, kind, expression

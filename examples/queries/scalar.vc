@@ -1,0 +1,7 @@
+// A shared intermediate, two widths and a zero offset for the optional pass.
+let units = symbolic<u32>("units")
+let price = symbolic<u32>("price")
+let fee = symbolic<u64>("fee")
+let subtotal = u64(units) * u64(price)
+let total = subtotal + fee
+emit { total: 0 + total, half: total >> 1 }

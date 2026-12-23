@@ -1,0 +1,9 @@
+analysis missing_bytes(f) {
+    for read in f.loads {
+        let origin = provenance(read)
+        let missing: i64 = read.bits / 8 - origin.proven_bytes
+        let consumers = uses(read).count
+        where missing > 0
+        emit { rva: read.rva, stack_offset: read.stack_offset, missing, consumers }
+    }
+}

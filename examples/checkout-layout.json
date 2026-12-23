@@ -1,0 +1,8 @@
+{
+  "register": "rcx",
+  "fields": [
+    {"offset": 0, "bits": 32, "name": "subtotal"},
+    {"offset": 4, "bits": 32, "name": "fee"},
+    {"offset": 8, "bits": 32, "name": "discount"}
+  ]
+}
