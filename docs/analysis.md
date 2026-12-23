@@ -1,12 +1,12 @@
 # Analyzing a Windows x64 binary
 
-The loop counter starts at zero and increases by one each time. The loop tests a two-byte value in memory against 256. On the fourth comparison that value jumps from 2 to 259.
+The loop counter starts at zero and increases by one on each iteration. The loop tests a two-byte value in memory against 256. On the fourth comparison, that value jumps from 2 to 259.
 
 <p align="center">
   <img src="figures/branch-count.svg" width="500" alt="The loop reads 0, 1, 2 and then 259. The fourth read crosses the threshold of 256.">
 </p>
 
-Volcanica traces the two bytes separately. The trace identifies the instruction that changed each byte and shows where an intervening call can break the chain.
+Volcanica traces the two bytes separately. The trace identifies the memory-write instruction that supplied each byte and shows where an intervening call can break the chain.
 
 ## Build the example
 
@@ -20,17 +20,17 @@ The [test](../tests/branches.rs) builds a [small native program](../tests/native
 
 To generate the static reports on your machine, use the [reproduction steps](#reproduce-the-reports) at the end.
 
-An RVA is an address relative to the image base. Use RVAs from the build you're analyzing. Check the image SHA-256 before combining reports.
+An RVA is an address relative to the image base. Use RVAs from the build you are analyzing. You should also check the image's SHA-256 hash before combining reports.
 
 ## Trace the branch
 
-In the Four visits test, the low byte goes from 2 to 3 on the last pass. The high byte also changes from 0 to 1.
+In the Four visits test case the loop executes four times. On the fourth iteration the low byte at [rsp+32] advances from 0x02 to 0x03, and the high byte at [rsp+33] changes from 0x00 to 0x01.
 
 <p align="center">
   <img src="figures/branch-word.svg" width="570" alt="The low byte advances from 02 to 03 while the high byte changes from 00 to 01. The comparison changes from below 256 to above it.">
 </p>
 
-When DL equals 3, the processor executes the extra byte store at `[rsp+33]`. That byte contributes 256 to the word. The low byte at `[rsp+32]` still contributes 3.
+When DL equals 3, the CPU executes the conditional one-byte write (mov byte ptr [rsp+33], 1). That written value (0x01) supplies the high byte, contributing 256 to the 16-bit word. The low byte written by mov [rsp+32], dx supplies 0x03.
 
 ```asm
 mov  [rsp+32], dx
@@ -45,23 +45,23 @@ jae   accepted
 
 In the Four visits case of word_loop/branch.json, compare events[2].loads[0].bytes with events[3].loads[0].bytes.
 
-Each writer identifies the store by its RVA and visit number. The offset selects a byte within the store. On the third visit one store supplies both bytes. On the fourth visit two stores contribute.
+Each writer record identifies the memory-write instruction by its RVA and its execution count (visit), which tracks how many times that specific write instruction has run so far. The offset field selects a byte index within the width of that write (offset 0 for the low byte and 1 for the high byte of a two-byte store). On the third iteration, a single two-byte write supplies both bytes. On the fourth iteration, two separate write instructions supply one byte each.
 
 ### What the trace establishes
 
-The eight native cases cover 13 branch decisions. The harness records the words, status flags and branch directions. Volcanica infers the writers from the lifted instructions. The CPU trace checks the resulting values and decisions.
+The eight native cases cover 13 branch decisions. The harness records the loaded words, status flags, and branch directions. Volcanica infers the memory-write instructions from the lifted IR, and the CPU trace checks the resulting values and branch decisions.
 
-The comparison field tells you how the trace compares with replay. A matched trace agrees on every observation and the number of visits. A contradiction means a known value, direction or visit count disagreed.
+The comparison field indicates how the static trace compares with dynamic replay. A matched trace agrees on every observation and execution count. A contradiction means a known value, branch direction, or execution count disagreed.
 
-A partial trace leaves a requested flag or load uncertain. An unobserved trace contains only predictions. If the status is stopped, look in the stop field for the missing evidence or limit.
+A partial trace leaves a requested flag or load value uncertain. An unobserved trace contains only predictions. If the status is stopped, check the stop field for the missing evidence or analysis limit.
 
-Try Bypass and Count exhausted next. The first returns before the comparison. The second reaches it twice and leaves through another exit. A branch can have a predictable outcome whenever it runs and still never run for a particular input.
+You should try the Bypass and Count Exhausted cases next. Bypass returns before reaching the comparison. Count exhausted reaches it twice and leaves through another exit. A branch can have a predictable outcome whenever it runs and still never execute for a particular input.
 
 ### Investigate without a recording
 
 Use `--focus branch:HEX_RVA` for a local conditional branch with two modeled successors. Omit `--branch-cases` for static analysis. Volcanica reads the file offline.
 
-In investigation.json the path with the extra store proves something useful. The high byte alone puts the word at 256 or above. The low byte can be unknown and the exit still follows.
+In investigation.json, the path executing the extra one-byte write proves that the high byte alone puts the word at 256 or above. Even if the low byte is unknown, the exit branch still follows.
 
 - Start with cases. Follow flag_sources to the instruction that supplied each input. A null known_condition leaves the choice open.
 - Follow byte_sources back to the stores. At a join, match each incoming edge in memory_ssa to control.edges. Two paths can agree on a value even if different stores wrote it.
