@@ -20,7 +20,7 @@ let first = compiler.compile(first_rva)?;
 let second = compiler.compile(second_rva)?;
 ```
 
-### Can the code move?
+### Placement rules
 
 Suppose a function calls a helper. With an Independent result, the linker can adjust the call so it still reaches the helper after the function moves. Check the caller's stack requirements before using the fragment.
 
@@ -32,17 +32,17 @@ Keep the original image mapped. The copy can still refer to the original handler
 
 ### Entry and exception model
 
-A call normally returns a result to the next instruction. What happens if it throws?
+A normal return passes the result to the next instruction. If the call throws, the exception dispatcher can transfer control to a landing pad.
 
 <p align="center">
   <img src="figures/exception-paths.svg" width="510" alt="A normal return supplies the result to the next instruction. An exception supplies dispatcher state to a landing pad.">
 </p>
 
-The exception dispatcher supplies the state at the landing pad. [ExceptionSsa](../crates/ir/src/lift/mod.rs) gives that entry its own parameters. Using the normal return value here would invent a result the call never produced.
+[ExceptionSsa](../crates/ir/src/lift/mod.rs) gives the landing pad its own parameters. They describe the state supplied by the dispatcher. The call never produced a return value on this path.
 
 ### Selection and placement
 
-A local jump can keep its displacement when the whole function moves. What if the destination stays behind?
+A local jump can keep its displacement when the whole function moves. A call to a helper that stays behind needs a new displacement.
 
 <p align="center">
   <img src="figures/external-call.svg" width="570" alt="A call to 0x5000 moves from 0x1000 to 0x3000. Its displacement changes from 0x3ffb to 0x1ffb.">
@@ -58,17 +58,17 @@ See the [placement rules](#exception-and-placement-rules) for the checks on extr
 
 ## Fixed integer frames and local calls
 
-Suppose A calls B and C. Which functions should you pass to [framed::compile_module](../crates/codegen/src/framed/mod.rs)?
+Function A calls B and C. To rebuild the group with [framed::compile_module](../crates/codegen/src/framed/mod.rs), pass all three entries.
 
 <p align="center">
   <img src="figures/local-calls.svg" width="570" alt="The dashed boundary encloses all three rebuilt functions on the left. On the right only A is rebuilt and its callees stay in place.">
 </p>
 
-The dashed line encloses the functions being rebuilt. In (a) you supply all three entries and relink A to the new B and C. If any one fails, the entire module fails. In (b) use [independent compilation](#independent-function-compilation) to keep the original callees.
+On the left, A calls the rebuilt copies of B and C. If any function fails to compile, the whole module fails. On the right, [independent compilation](#independent-function-compilation) rebuilds A and keeps the original B and C.
 
 ### How the stack frame works
 
-The [test function](../tests/native/offset_frames.s) stores a value at `[rsp+16]` and reads it back from `[rbp-48]`. How can those be the same address?
+The [test function](../tests/native/offset_frames.s) uses two names for the same stack slot. It writes to `[rsp+16]` and reads from `[rbp-48]`.
 
 <p align="center">
   <img src="figures/stack-offsets.svg" width="640" alt="RSP is 88 bytes below entry. RBP is 24 bytes below entry. Adding 16 to RSP or subtracting 48 from RBP reaches the local at minus 72.">
@@ -76,9 +76,9 @@ The [test function](../tests/native/offset_frames.s) stores a value at `[rsp+16]
 
 Use the stack pointer at entry as zero. Saving RBP costs 8 bytes and reserving space for locals costs another 80. That puts RSP at −88. The function sets RBP 64 bytes above it, at −24. Both addresses land at −72.
 
-### Which bytes can a function read?
+### Stack reads after a branch
 
-Imagine two paths through a function. Both write eight bytes before reaching the same load. Is an eight-byte read safe?
+An eight-byte load needs eight initialized bytes on every path. Here each branch writes eight bytes at a different offset.
 
 <p align="center">
   <img src="figures/definite-writes.svg" width="570" alt="The first path writes bytes 0 through 7. The second writes 4 through 11. Only four bytes are written on both paths.">
@@ -98,13 +98,13 @@ The argument stays at the same address. CALL moves RSP down by eight bytes. That
 
 ### When a function reads an argument buffer
 
-A store writes four bytes at offset eight. How large must the buffer be?
+A four-byte store at offset 8 needs a buffer of at least 12 bytes.
 
 <p align="center">
   <img src="figures/argument-buffer.svg" width="570" alt="Writing bytes 8 through 11 of the second argument requires at least twelve accessible bytes.">
 </p>
 
-The crosses mark the four bytes written by mov. The last byte is at offset 11, so the buffer needs at least 12 bytes. On Windows x64 the second argument arrives in RDX. Its entry in Body.buffers is 1 because the compiler counts from zero.
+The crosses mark bytes 8 through 11. On Windows x64 the second argument arrives in RDX. Its entry in Body.buffers is 1 because the compiler counts from zero.
 
 ### Conditional CRT memory calls
 
@@ -150,13 +150,13 @@ For a [standalone formula](language.md#compile-a-scalar-formula), the compiler s
 
 ### Optional scalar spills
 
-Suppose a calculation needs a register that still holds a value called A. The next operation needs the register for B. Where can A go?
+The compiler needs the same register for two values. It saves A on the stack while B occupies the register.
 
 <p align="center">
   <img src="figures/register-spill.svg" width="515" alt="The compiler saves A in an eight-byte stack slot, uses the register for B and reloads A once B is no longer needed.">
 </p>
 
-With `--allow-spills` the compiler can save A to a stack slot and reload it later. The slot becomes available again after the reload. This option applies to source compilation. Fixed-layout image compilation cannot add spills.
+Once the compiler reloads A, it can reuse the stack slot. Enable this with `--allow-spills` when compiling source code. Fixed-layout image compilation cannot add spills.
 
 See [scalar register allocation](#scalar-register-allocation) for the selection rules and spill limits.
 

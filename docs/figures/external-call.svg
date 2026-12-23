@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="246" viewBox="0 0 760 246" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="195" viewBox="0 0 760 195" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
   <title id="title">Recomputing the displacement of an external call</title>
   <desc id="desc">The call moves from 0x1000 to 0x3000. The target remains at 0x5000, so the relative displacement must decrease by 0x2000.</desc>
-  <rect width="760" height="246" fill="#fff"/>
+  <rect width="760" height="195" fill="#fff"/>
   <text x="105" y="56" text-anchor="end" font-size="19">Original</text>
   <rect x="166" y="35" width="9" height="28" fill="#222" stroke="#101010" stroke-width="1.3"/>
   <path d="M175 49 L683 49" fill="none" stroke="#101010" stroke-width="1.35"/>
@@ -20,5 +20,4 @@
   <text x="683" y="17" text-anchor="middle" font-size="17" font-style="italic">Callee</text>
   <path d="M121 158 L728 158" fill="none" stroke="#101010" stroke-width="1.3"/>
   <text x="683" y="182" text-anchor="middle" font-size="17" font-family="Consolas, Liberation Mono, monospace">0x5000</text>
-  <text x="380" y="228" text-anchor="middle" font-size="19" font-style="italic" font-weight="bold">Fig. 3   Recomputing the displacement of an external call</text>
 </svg>

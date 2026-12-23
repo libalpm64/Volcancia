@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="300" viewBox="0 0 760 300" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
-  <title id="title">Why the same branch takes two different paths</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="256" viewBox="0 0 760 256" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
+  <title id="title">The loop exits when the high byte changes</title>
   <desc id="desc">The comparison jumps if the unsigned word is at least 256. On visit three its value is 2, so the loop continues. On visit four a second store changes the high byte and the word becomes 259. The loop exits.</desc>
-  <rect width="760" height="300" fill="#fff"/>
+  <rect width="760" height="256" fill="#fff"/>
   <text x="194" y="30" text-anchor="middle" font-size="21" font-weight="bold">Visit 3</text>
   <text x="566" y="30" text-anchor="middle" font-size="21" font-weight="bold">Visit 4</text>
   <text x="144" y="59" text-anchor="middle" font-size="17" font-style="italic">Low byte</text>
@@ -31,5 +31,4 @@
   <text x="580" y="197" text-anchor="start" font-size="18">259 ≥ 256</text>
   <text x="566" y="236" text-anchor="middle" font-size="21" font-weight="bold">Exit the loop</text>
   <path d="M380 22 L380 236" fill="none" stroke="#101010" stroke-width="0.9" stroke-dasharray="6 5"/>
-  <text x="380" y="282" text-anchor="middle" font-size="19" font-style="italic" font-weight="bold">Fig. 1   Why the same branch takes two different paths</text>
 </svg>

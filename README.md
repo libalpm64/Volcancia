@@ -6,13 +6,13 @@ Volcanica is a research project. The code and its interfaces may change substant
 
 ## How it works
 
-The loop in the [test program](tests/native/branch.S) checks for a value of at least 256. Why does it exit when the counter is only 3?
+The [test program](tests/native/branch.S) exits a loop when a two-byte value reaches 256 or more. The counter supplies only the low byte.
 
 <p align="center">
   <img src="docs/figures/overview.svg" width="610" alt="On visit three the loop reads 2. On visit four the high byte changes from 0 to 1, so the loop reads 259 and exits.">
 </p>
 
-Volcanica traces each byte back to the instruction that wrote it. On the fourth visit a second store changes the high byte to 1. That adds 256 to the low byte's value of 3.
+Volcanica traces each byte back to the instruction that wrote it. On the fourth pass a second instruction sets the high byte to 1. The counter is still 3, but the processor reads 259 and exits the loop.
 
 The [analysis guide](docs/analysis.md) follows the branch through the loop. The [backend guide](docs/backend-contract.md) explains how Volcanica checks whether the code can move or be recompiled.
 

@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="257" viewBox="0 0 760 257" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="231" viewBox="0 0 760 231" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
   <title id="title">The loop exits on the fourth comparison</title>
   <desc id="desc">The first three reads are 0, 1, and 2. The fourth read jumps to 259 after a write to the high byte. This is the first time the load reaches the threshold of 256.</desc>
-  <rect width="760" height="257" fill="#fff"/>
+  <rect width="760" height="231" fill="#fff"/>
   <text x="107" y="39" text-anchor="end" font-size="18">Visit 1</text>
   <text x="146" y="39" text-anchor="start" font-size="18">0</text>
   <text x="107" y="76" text-anchor="end" font-size="18">Visit 2</text>
@@ -28,5 +28,4 @@
   <path d="M638.76 19 L638.76 170" fill="none" stroke="#101010" stroke-width="1.4" stroke-dasharray="6 5"/>
   <text x="626.76" y="41" text-anchor="end" font-size="18" font-style="italic">Exit threshold</text>
   <text x="385" y="212" text-anchor="middle" font-size="18" font-style="italic">Word read by the comparison</text>
-  <text x="380" y="239" text-anchor="middle" font-size="19" font-style="italic" font-weight="bold">Fig. 1   The loop exits on the fourth comparison</text>
 </svg>

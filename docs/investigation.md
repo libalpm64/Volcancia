@@ -1,6 +1,6 @@
 # Reading an investigation
 
-Use investigate to answer one question about one function. Start with a return register. If the result contains an unresolved input, follow it back to the instruction that supplied it.
+Use investigate to trace a return value through a function. Start with the register that holds the result. If the result contains an unresolved input, follow it back to the instruction that supplied it.
 
 The [CLI walkthrough](cli.md#follow-a-result-through-direct-calls) builds a small example called nested_sum. Its first call adds the entry values of RCX and RDX. The next call adds RDX again. The report gives a formula for RAX under the assumption that both calls return normally.
 
@@ -37,7 +37,7 @@ Choose an instruction boundary in the root function. You can ask for a register,
 
 The SDK returns a function and a PointValue from [ir::lift_at_point](../crates/ir/src/lift/point.rs). Keep them together. Asking for a previously unused input can change SSA numbering.
 
-## What does a path prove?
+## Evidence from earlier branches
 
 Suppose the low byte of RCX passed an unsigned comparison against 5 and is strictly below 5. A later test of that same byte against 10 cannot take the greater-or-equal arm. The result still holds after a register copy or a reload from a proved stack writer. An intervening store through a pointer that could overlap the byte breaks that link.
 

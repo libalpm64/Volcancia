@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="349" viewBox="0 0 760 349" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="304" viewBox="0 0 760 304" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
   <title id="title">One stack location measured from two registers</title>
   <desc id="desc">After saving RBP and reserving 80 bytes, RSP is 88 bytes below entry. RBP is 24 bytes below entry. Both operands access the same eight-byte local at offset minus 72.</desc>
-  <rect width="760" height="349" fill="#fff"/>
+  <rect width="760" height="304" fill="#fff"/>
   <text x="158" y="31" text-anchor="middle" font-size="21" font-style="italic">Function prologue</text>
   <path d="M34 43 L285 43" fill="none" stroke="#101010" stroke-width="1"/>
   <text x="49" y="76" text-anchor="start" font-size="18" font-family="Consolas, Liberation Mono, monospace">push rbp</text>
@@ -41,5 +41,4 @@
   <path transform="translate(449 227) rotate(0)" d="M0 0 L-10 -3.6 L-10 3.6 Z"/>
   <text x="326" y="168" text-anchor="end" font-size="17">−48</text>
   <text x="326" y="264" text-anchor="end" font-size="17">+16</text>
-  <text x="380" y="331" text-anchor="middle" font-size="19" font-style="italic" font-weight="bold">Fig. 5   One stack location measured from two registers</text>
 </svg>

@@ -2,7 +2,7 @@
 
 Volcanica scripts use the .vc extension. You can work with a formula on its own or inspect one function in a Windows x64 binary. Volcanica never runs or modifies the binary.
 
-Start with [a formula](#evaluate-a-formula) and run `volcanica eval`. To [inspect a function](#start-with-a-question), use `volcanica query`. You can [test a rewrite](#prove-and-apply-a-pass) on a copy with `volcanica pass`.
+Start with [a formula](#evaluate-a-formula) and run `volcanica eval`. To [inspect a function](#find-loads-with-unknown-writers), use `volcanica query`. You can [test a rewrite](#prove-and-apply-a-pass) on a copy with `volcanica pass`.
 
 Use `volcanica compile` for a checked x64 listing of a [formula](#compile-a-scalar-formula) or [program](#compile-a-program).
 
@@ -83,11 +83,9 @@ analysis incomplete_reads(f) {
 }
 ```
 
-## Start with a question
+## Find loads with unknown writers
 
-Which loads have bytes we cannot trace to a single store?
-
-Start with a [compact query](../examples/queries/missing_bytes.vc). Save it in a .vc file.
+This [query](../examples/queries/missing_bytes.vc) finds loads where Volcanica cannot identify the last write to at least one byte. Save it in a .vc file.
 
 ```text
 from loads
@@ -95,7 +93,7 @@ where provenance.proven_bytes < bits / 8
 select rva, stack_offset, missing: bits / 8 - provenance.proven_bytes, consumers: uses.count
 ```
 
-Each row represents one load. Divide bits by 8 to get its size in bytes. The filter keeps the load if even one byte lacks a known writer. Remove the where clause to see every row.
+Each row represents one load. Dividing bits by 8 gives the load size in bytes. Subtracting provenance.proven_bytes gives the number of bytes with unknown writers. Remove the where clause to see every load.
 
 In select a field keeps its name. Put a label like missing: before a calculation.
 
@@ -508,7 +506,7 @@ Use `--query` to inspect the copy and `--rows` to limit the output. Add `--run` 
 - Supply guest memory with `--bytes`, `--writable` or `--scratch`. Give scratch sizes in decimal.
 - Set a step budget for each execution with `--limit`. Missing memory or an exhausted budget fails the command.
 
-### What is verified
+### Rewrite verification
 
 A rewrite must preserve unknown bits. For example, `x & ~x => 0` fails because the interpreter keeps unknown bits in `x & ~x`. Repeated SSA operands also get special treatment in XOR and subtraction.
 

@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="228" viewBox="0 0 760 228" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
-  <title id="title">Where independent replay stops</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="189" viewBox="0 0 760 189" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
+  <title id="title">Independent replay up to the first external call</title>
   <desc id="desc">When an external call is reached, the interpreter compares pre-call states. Code beyond the call receives structural checks only.</desc>
-  <rect width="760" height="228" fill="#fff"/>
+  <rect width="760" height="189" fill="#fff"/>
   <text x="112" y="78" text-anchor="end" font-size="19">Original</text>
   <rect x="140" y="52" width="188" height="40" fill="#fff" stroke="#101010" stroke-width="1.3"/>
   <text x="234" y="78.08" text-anchor="middle" font-size="19">Compute input</text>
@@ -27,5 +27,4 @@
   <path d="M513 22 L513 173" fill="none" stroke="#101010" stroke-width="1.4" stroke-dasharray="6 5"/>
   <text x="311" y="32" text-anchor="middle" font-size="18" font-style="italic">Compared during replay</text>
   <text x="634" y="32" text-anchor="middle" font-size="18" font-style="italic">Layout checks only</text>
-  <text x="380" y="210" text-anchor="middle" font-size="19" font-style="italic" font-weight="bold">Fig. 11   Where independent replay stops</text>
 </svg>

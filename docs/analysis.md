@@ -1,12 +1,12 @@
 # Analyzing a Windows x64 binary
 
-A loop exits when a word in memory reaches 256. The counter starts at zero and goes up by one. How many times do you expect the loop to run?
+The loop counter starts at zero and increases by one each time. The loop tests a two-byte value in memory against 256. On the fourth comparison that value jumps from 2 to 259.
 
 <p align="center">
   <img src="figures/branch-count.svg" width="500" alt="The loop reads 0, 1, 2 and then 259. The fourth read crosses the threshold of 256.">
 </p>
 
-The loop exits on the fourth comparison. To find out why, we'll follow the two bytes that make up the word. Then we'll see what changes when a call comes between the store and the load.
+Volcanica traces the two bytes separately. The trace identifies the instruction that changed each byte and shows where an intervening call can break the chain.
 
 ## Build the example
 
@@ -24,7 +24,7 @@ An RVA is an address relative to the image base. Use RVAs from the build you're 
 
 ## Trace the branch
 
-Compare the last two visits in the Four visits test. The low byte increases by one as expected. What happened to the high byte?
+In the Four visits test, the low byte goes from 2 to 3 on the last pass. The high byte also changes from 0 to 1.
 
 <p align="center">
   <img src="figures/branch-word.svg" width="570" alt="The low byte advances from 02 to 03 while the high byte changes from 00 to 01. The comparison changes from below 256 to above it.">
@@ -77,7 +77,7 @@ Run investigate with `--focus cf` and open consumers in carry.json.
 
 Look for two readers of `cmp r9w, 0x100`. LAHF saves a snapshot of the flags in AH. JAE reads carry to decide where execution goes. Both name the same producer. Their known_input fields are null because the comparison can give different answers on different visits.
 
-You can identify the instruction that set a flag even when its value varies. The return cases in llm.json answer a third question about the flag at function exit. Later instructions can change it again.
+You can identify the instruction that set a flag even when its value varies. The return cases in llm.json describe the flag at function exit. Instructions after the comparison can still change it.
 
 ### Read the restores
 
@@ -117,9 +117,9 @@ The loop reserves 40 bytes. Its store at `[rsp+32]` therefore appears at entry R
 
 Now look at the word_barrier case in the branch test. This version inserts `call r10` between the stores and the reload. The harness never runs this entry natively. Replay stops at the unknown call. Even if the call returns with a balanced stack, the earlier stores alone cannot establish what the next load reads.
 
-### Which bytes survive a call?
+### Stack bytes written on both paths
 
-Suppose a function writes eight bytes on either branch. The first branch starts at offset 0 and the second starts at offset 4. Which bytes can the caller safely read after both paths rejoin?
+Both branches write eight bytes. One starts at offset 0 and the other at offset 4. After the paths rejoin, the caller can rely on the bytes where the two writes overlap.
 
 <p align="center">
   <img src="figures/write-ranges.svg" width="570" alt="The writes on both branches cover bytes 4 through 7.">
@@ -192,15 +192,15 @@ The [forward copy](../crates/ir/src/cross_call/scan_copying.rs) and [indexed sea
 
 ## Measure recovery
 
-Read survey/recovery.txt first. The strict entry count asks whether every output that a caller reads has an answer. A function with no recorded demand stays outside that count. The report also separates functions that only preserve their inputs.
+Read survey/recovery.txt first. The strict count includes an entry only if the survey can explain every output a caller reads. A function with no recorded demand stays outside that count. The report also separates functions that only preserve their inputs.
 
-### How much of a read is known?
+### Recovery grades
 
 An Answered read has a value, expression or direction with no reported limitation. The value may simply be preserved. A Partial answer still depends on an assumption or incomplete analysis. A Fragment explains only some bits or cases.
 
 Open means none of the requested bits have an answer. Unavailable means the survey lacked a projection, summary or return to examine.
 
-The separate reach counts ask how far the evidence goes for reads projected into the caller. In one build of words.exe the survey found 336 projected reads.
+The reach counts measure how much the survey can explain about reads in the caller. In one build of words.exe the survey found 336 projected reads.
 
 The survey could explain something about 68 of those reads. Of these, 11 were closed. Replay checked all requested bits along every required route to the call and through a normal return. A closed result can still be symbolic.
 
@@ -221,13 +221,13 @@ Open changes.json to inspect lost answers or conflicting bits. You can pass mult
 
 ## Check relocation
 
-A two-byte jump at 0x1000 skips six bytes. Its target is 0x1008. If the function moves to 0x3000, does the jump need a new displacement?
+A two-byte jump at 0x1000 skips six bytes to reach 0x1008. Moving the function to 0x3000 puts the target at 0x3008.
 
 <p align="center">
   <img src="figures/relocation.svg" width="570" alt="The original jump reaches 0x1008. After relocation the same displacement reaches 0x3008.">
 </p>
 
-No. The jump and its target move by the same amount. The processor still counts six bytes from the end of the jump. A reference to data that stays behind needs a fresh calculation.
+The displacement stays the same because the processor still counts six bytes from the end of the jump. A reference to data that stays behind needs a fresh calculation.
 
 Try the structural check on the loop. This check uses the decoded instructions and block graph even when SSA lifting is incomplete.
 
@@ -281,7 +281,7 @@ To replay the loop, run `cargo test --locked --test branches`. The [test harness
 
 ## Reference limits
 
-These limits help explain a stopped analysis. Reaching a limit leaves the question open.
+If analysis stops at one of these limits, the result remains unresolved.
 
 ### Branch replay
 
