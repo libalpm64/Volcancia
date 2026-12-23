@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="300" viewBox="0 0 760 300" role="img" aria-labelledby="title desc" font-family="Times New Roman, Liberation Serif, serif" fill="#101010">
+  <title id="title">Why the same branch takes two different paths</title>
+  <desc id="desc">The comparison jumps if the unsigned word is at least 256. On visit three its value is 2, so the loop continues. On visit four a second store changes the high byte and the word becomes 259. The loop exits.</desc>
+  <rect width="760" height="300" fill="#fff"/>
+  <text x="194" y="30" text-anchor="middle" font-size="21" font-weight="bold">Visit 3</text>
+  <text x="566" y="30" text-anchor="middle" font-size="21" font-weight="bold">Visit 4</text>
+  <text x="144" y="59" text-anchor="middle" font-size="17" font-style="italic">Low byte</text>
+  <text x="244" y="59" text-anchor="middle" font-size="17" font-style="italic">High byte</text>
+  <rect x="94" y="67" width="100" height="38" fill="#fff" stroke="#101010" stroke-width="1.3"/>
+  <text x="144" y="92.4" text-anchor="middle" font-size="20" font-family="Consolas, Liberation Mono, monospace">02</text>
+  <rect x="194" y="67" width="100" height="38" fill="#fff" stroke="#101010" stroke-width="1.3"/>
+  <text x="244" y="92.4" text-anchor="middle" font-size="20" font-family="Consolas, Liberation Mono, monospace">00</text>
+  <path d="M194 105 L194 137" fill="none" stroke="#101010" stroke-width="1.35"/>
+  <path transform="translate(194 137) rotate(90)" d="M0 0 L-10 -3.6 L-10 3.6 Z"/>
+  <text x="194" y="161" text-anchor="middle" font-size="22">2 + 0 × 256 = 2</text>
+  <path d="M194 172 L194 210" fill="none" stroke="#101010" stroke-width="1.35"/>
+  <path transform="translate(194 210) rotate(90)" d="M0 0 L-10 -3.6 L-10 3.6 Z"/>
+  <text x="208" y="197" text-anchor="start" font-size="18">2 &lt; 256</text>
+  <text x="194" y="236" text-anchor="middle" font-size="21" font-weight="bold">Continue the loop</text>
+  <text x="516" y="59" text-anchor="middle" font-size="17" font-style="italic">Low byte</text>
+  <text x="616" y="59" text-anchor="middle" font-size="17" font-style="italic">High byte</text>
+  <rect x="466" y="67" width="100" height="38" fill="#fff" stroke="#101010" stroke-width="1.3"/>
+  <text x="516" y="92.4" text-anchor="middle" font-size="20" font-family="Consolas, Liberation Mono, monospace">03</text>
+  <rect x="566" y="67" width="100" height="38" fill="#dadada" stroke="#101010" stroke-width="1.3"/>
+  <text x="616" y="92.4" text-anchor="middle" font-size="20" font-family="Consolas, Liberation Mono, monospace">01</text>
+  <path d="M566 105 L566 137" fill="none" stroke="#101010" stroke-width="1.35"/>
+  <path transform="translate(566 137) rotate(90)" d="M0 0 L-10 -3.6 L-10 3.6 Z"/>
+  <text x="566" y="161" text-anchor="middle" font-size="22">3 + 1 × 256 = 259</text>
+  <path d="M566 172 L566 210" fill="none" stroke="#101010" stroke-width="1.35"/>
+  <path transform="translate(566 210) rotate(90)" d="M0 0 L-10 -3.6 L-10 3.6 Z"/>
+  <text x="580" y="197" text-anchor="start" font-size="18">259 ≥ 256</text>
+  <text x="566" y="236" text-anchor="middle" font-size="21" font-weight="bold">Exit the loop</text>
+  <path d="M380 22 L380 236" fill="none" stroke="#101010" stroke-width="0.9" stroke-dasharray="6 5"/>
+  <text x="380" y="282" text-anchor="middle" font-size="19" font-style="italic" font-weight="bold">Fig. 1   Why the same branch takes two different paths</text>
+</svg>

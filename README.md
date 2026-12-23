@@ -2,25 +2,19 @@
 
 Volcanica is a Rust toolkit for analyzing and recompiling Windows x64 binaries. Its command-line tools and Rust SDK read PE files offline, so you can inspect a function, trace what it computes, and check whether it can move without running the binary.
 
-> [!WARNING]
-> Volcanica is an active research project. The code, APIs, and command-line interface may change substantially as research continues.
+**Research preview.** The code, APIs and command-line interface may change substantially.
 
 ## How it works
 
-Volcanica decodes x64 instructions and maps the branches between blocks of code. Two independent views of that graph answer different questions.
+A loop exits when a number reaches 256. In the [test program](tests/native/branch.S) it exits when the counter is only 3. **What did the processor actually compare?**
 
-```mermaid
-flowchart TD
-    PE["Windows x64 binary"] --> CFG["Decode instructions and map control flow"]
-    CFG --> Layout["Structural IR<br/>Can this code move?"]
-    CFG --> Values["Typed SSA<br/>What does this code compute?"]
-    Layout --> Checks["Check branch targets, instruction<br/>offsets, and unwind records"]
-    Values --> Trace["Trace registers, flags, and memory<br/>through branches, loops, and calls"]
-    Checks --> Move["Relocate a function while<br/>preserving its layout"]
-    Trace --> Build["Simplify expressions and recompile<br/>supported functions to x64"]
-```
+<p align="center">
+  <img src="docs/figures/overview.svg" width="610" alt="On visit three the loop reads 2. On visit four the high byte changes from 0 to 1, so the loop reads 259 and exits.">
+</p>
 
-[Structural analysis](docs/analysis.md#check-relocation) can still check a function's layout when Volcanica cannot translate it into static single assignment form (SSA). The [analysis reports](docs/investigation.md) show where verification stopped.
+Volcanica traces each byte back to the instruction that wrote it. On the fourth visit a second store changes the high byte to 1. That adds 256 to the low byte's value of 3.
+
+The [analysis guide](docs/analysis.md) follows the branch through the loop. The [backend guide](docs/backend-contract.md) explains how Volcanica checks whether the code can move or be recompiled.
 
 ## Benchmarks
 
@@ -38,6 +32,12 @@ In the latest run, 230 binaries improved and 225 held steady. All previously acc
 
 ## Language (in progress)
 
+<p align="center">
+  <img src="docs/figures/translation.svg" width="540" alt="The Rust compiler backend accepts .vc programs or supported x64 functions and emits x64 code.">
+</p>
+
+Volcanica can compile a `.vc` program or rebuild a supported x64 function. Both paths produce x64 code. The stem of each T tells you which language the compiler is written in.
+
 Volcanica's `.vc` language lets you query a function's SSA, simplify symbolic expressions, and test optimization rules. The [word sum example](examples/queries/word_sum.vc) simplifies a bitwise expression for any two unsigned 32-bit inputs.
 
 ```text
@@ -48,7 +48,7 @@ Volcanica's `.vc` language lets you query a function's SSA, simplify symbolic ex
 
 ## Usage
 
-Download the [Windows x64 release](https://github.com/libalpm64/Volcanica/releases/tag/v0.1.0) and extract the ZIP. Open PowerShell in the extracted folder and run the bundled example.
+Download the [Windows x64 release](https://github.com/libalpm64/Volcancia/releases/tag/v0.1.0) and extract the ZIP. Open PowerShell in the extracted folder and run the bundled example.
 
 ```powershell
 .\volcanica.exe eval .\examples\queries\word_sum.vc

@@ -1,10 +1,12 @@
 # Analyzing a Windows x64 binary
 
-A loop compares a counter with 256. It exits on the fourth visit, when the counter is only 3. Why?
+A loop exits when a word in memory reaches 256. The counter starts at zero and goes up by one. How many times do you expect the loop to run?
 
-The comparison reads two bytes from the stack. One instruction writes the counter. Another replaces just the high byte. The processor ends up comparing **259** with 256.
+<p align="center">
+  <img src="figures/branch-count.svg" width="500" alt="The loop reads 0, 1, 2 and then 259. The fourth read crosses the threshold of 256.">
+</p>
 
-This guide shows how to check that explanation against the instructions and a recorded run. You'll use the same executable to see what happens when a call interrupts the loop and to check whether the function can move.
+The loop exits on the fourth comparison. To find out why, we'll follow the two bytes that make up the word. Then we'll see what changes when a call comes between the store and the load.
 
 | Question | Start here |
 | --- | --- |
@@ -32,16 +34,16 @@ An RVA is an address relative to the image base. Use RVAs from the build you're 
 
 ## Trace the branch
 
-In the branch test, the case called **Four visits** records one event each time the selected branch runs.
+Compare the last two visits in the **Four visits** test. The low byte increases by one as expected. What happened to the high byte?
 
-| Visit | Word read | Decimal | Carry | `JAE` takes the exit |
-| ---: | ---: | ---: | ---: | --- |
-| 1 | `0x0000` | 0 | 1 | No |
-| 2 | `0x0001` | 1 | 1 | No |
-| 3 | `0x0002` | 2 | 1 | No |
-| 4 | `0x0103` | 259 | 0 | Yes |
+<p align="center">
+  <img src="figures/branch-word.svg" width="570" alt="The low byte advances from 02 to 03 while the high byte changes from 00 to 01. The comparison changes from below 256 to above it.">
+</p>
 
-Compare the last two visits. The key instructions are easier to see with the recording code left out.
+When `DL` equals 3, the processor executes the extra byte store at `[rsp+33]`. That byte contributes 256 to the word. The low byte at `[rsp+32]` still contributes 3.
+
+<details>
+<summary>See the instructions and the two writers in the trace</summary>
 
 ```asm
 mov  [rsp+32], dx
@@ -54,11 +56,11 @@ cmp   r9w, 0x100
 jae   accepted
 ```
 
-On visit three the word store supplies both bytes. On visit four `DL` equals 3. The extra store writes `01` to the higher address and leaves `03` at the lower address. On x64 the low byte comes first. The load reads `3 + 256 × 1`.
+In the **Four visits** case of `word_loop/branch.json`, compare `events[2].loads[0].bytes` with `events[3].loads[0].bytes`.
 
-Look at `events[2].loads[0].bytes` and `events[3].loads[0].bytes` in that case.
+Each `writer` identifies the store by its RVA and visit number. The `offset` selects a byte within the store. On the third visit one store supplies both bytes. On the fourth visit two stores contribute.
 
-Each `writer` names the store's RVA and the visit when it ran. Its `offset` selects a byte within that store. The same instruction can write a different value on every visit. Keep the visit number when you compare writers.
+</details>
 
 ### What the trace establishes
 
@@ -142,17 +144,13 @@ Now look at the `word_barrier` case in the branch test. This version inserts `ca
 
 ### Which bytes survive a call?
 
-Start with three questions. Can the callee reach this slot through a pointer? Does every path supply the bytes it reads? Can a later write invalidate the evidence?
+Suppose a function writes eight bytes on either branch. The first branch starts at offset 0 and the second starts at offset 4. Which bytes can the caller safely read after both paths rejoin?
 
-Suppose the left branch writes bytes 0 through 7 and the right branch writes bytes 4 through 11. Both branches return.
+<p align="center">
+  <img src="figures/write-ranges.svg" width="570" alt="The writes on both branches cover bytes 4 through 7.">
+</p>
 
-| Bytes | Left writes | Right writes | Guaranteed written |
-| --- | --- | --- | --- |
-| 0 to 3 | Yes | No | No |
-| 4 to 7 | Yes | Yes | Yes |
-| 8 to 11 | No | Yes | No |
-
-Only bytes 4 through 7 are written on both paths. Their values may differ. A saved pointer anywhere in the twelve bytes could have been overwritten.
+The black bar runs from offset 4 up to, but excluding, offset 8. Both branches wrote these four bytes. Their values may differ. A saved pointer anywhere in the twelve bytes could have been overwritten.
 
 Within one path a write can supply a later read. At a join the compiler keeps guarantees shared by every normal return. It also tracks possible writes from every path, including those that never return.
 
@@ -264,9 +262,15 @@ Open `changes.json` to inspect lost answers or conflicting bits. You can pass mu
 
 ## Check relocation
 
-So far we've asked what the code computes. Moving the instructions raises a different question. Will the branches and data references still reach the right places?
+A two-byte jump at `0x1000` skips six bytes. Its target is `0x1008`. If the function moves to `0x3000`, does the jump need a new displacement?
 
-The structural check uses the decoded instructions and block graph. It can succeed even when the SSA lift is incomplete. Try it on the same loop.
+<p align="center">
+  <img src="figures/relocation.svg" width="570" alt="The original jump reaches 0x1008. After relocation the same displacement reaches 0x3008.">
+</p>
+
+No. The jump and its target move by the same amount. The processor still counts six bytes from the end of the jump. A reference to data that stays behind needs a fresh calculation.
+
+Try the structural check on the loop. This check uses the decoded instructions and block graph even when SSA lifting is incomplete.
 
 ```text
 volcanica structural target/words.exe --entry word_loop --at 0x1000000

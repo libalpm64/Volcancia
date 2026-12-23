@@ -1,80 +1,364 @@
 # Windows x64 backend contract, v1
 
-The [identity backend](../crates/codegen/src/lib.rs) selects instructions from verified SSA and emits a relocatable fragment in memory. The pressure report estimates register demand. It cannot establish whether a function will compile.
+If you can rebuild every function in a call chain, compile them [as a group](#fixed-integer-frames-and-local-calls). If a callee must stay in place, [compile the caller on its own](#independent-function-compilation).
+
+For source code, see [scalar formulas](#standalone-scalar-backend) and [programs with local functions](#local-procedures). The [reference tables](#where-the-contract-applies) cover individual operations and failure conditions.
 
 ## Exception-aware independent SSA compilation
 
-[RangeCompiler](../crates/codegen/src/framed/exception.rs) selects the lowering contract per entry. Construct it once per immutable image. Ordinary functions use the caller-index compiler. The returned `CompiledRange` identifies compact `Independent` fragments with linker fixups and fixed-layout `Exception` or `Regions` fragments. The default fixed placement adds SizeOfImage rounded up to 64 KiB to the original RVA. Use compile_exception for an explicit destination with matching alignment. The linker must keep the source image, handlers, external targets, tables and unwind records available.
+When you analyze several functions in one binary, reuse the same [`RangeCompiler`](../crates/codegen/src/framed/exception.rs). It records which functions call each other. If the binary changes, create a new compiler to rebuild that index.
+
+<p align="center">
+  <img src="figures/image-index.svg" width="540" alt="Three function entries share the layout and caller index built from one binary.">
+</p>
+
+Each call to `compile(entry)` returns a `CompiledRange` on success. Two functions in the same image can require different layouts.
+
+<details>
+<summary>How to compile two entries and place the results</summary>
+
+```rust
+let compiler = RangeCompiler::new(&analyzer)?;
+let first = compiler.compile(first_rva)?;
+let second = compiler.compile(second_rva)?;
+```
+
+| Result | How to place the code |
+| --- | --- |
+| `Independent` | Apply the linker fixups and check any stack requirements on the caller. |
+| [`Fixed`](#single-entry-fixed-ssa) | Keep each instruction at its original offset within the function. |
+| `Exception` | Preserve the instruction offsets used by the exception handler. |
+| `Regions` | Keep the separately verified entry points in one fixed layout. |
+| [`Joined`](#joined-ranges-and-relocated-scope-data) | Move the adjacent ranges together. |
+
+By default the compiler rounds `SizeOfImage` up to a multiple of 64 KiB and adds it to the original RVA for fixed placement. Use `compile_exception(entry, destination)` to choose an aligned destination for an exception range.
+
+Keep the original image mapped. The copy can still refer to the original handlers, external code, tables and unwind records.
+
+</details>
 
 ### Entry and exception model
 
-[ExceptionSsa](../crates/ir/src/lift/mod.rs) has one ordinary entry and a set of additional entry RVAs. The parsed function-relative call-site table associates protected intervals with action indices and landing offsets. Each landing block has SSA parameters for machine state supplied by the dispatcher. A throwing call never supplies its normal result to a landing block. Other independently evidenced decode roots can include switch arms or disconnected entries. Ordinary edges still bind every parameter of their successor. The verifier checks the whole set for complete coverage, types and local dominance. Ordinary single-entry verification still rejects detached blocks.
+A call normally returns a result to the next instruction. What happens if it throws?
 
-A landing pad records a possible entry. It makes no claim about which exception will match a type, which path will execute or which values the unwinder supplies. This representation intentionally has no ordinary-function optimization or execution API. Exact instruction placement and preservation of machine effects let the original personality perform exception dispatch.
+<p align="center">
+  <img src="figures/exception-paths.svg" width="510" alt="A normal return supplies the result to the next instruction. An exception supplies dispatcher state to a landing pad.">
+</p>
+
+The exception dispatcher supplies the state at the landing pad. [`ExceptionSsa`](../crates/ir/src/lift/mod.rs) gives that entry its own parameters. Using the normal return value here would invent a result the call never produced.
+
+<details>
+<summary>What the verifier can establish</summary>
+
+The verifier checks that every block belongs to a verified path. It checks types and local dominance at each entry. Ordinary edges must supply every parameter of the next block. The single-entry verifier still rejects detached blocks.
+
+A landing pad tells you **where execution could resume**. The original handler decides which exception matches and what values the unwinder supplies. The backend keeps that dispatch intact. The ordinary optimization and execution APIs do not apply to `ExceptionSsa`.
+
+</details>
 
 ### Selection and placement
 
-Every reached block must pass SSA pattern selection and precolored register allocation under the existing 14 GPR and 16 XMM budgets. Copy folding and merging are disabled. A zero-distance jump remains a jump, and the validated return PC after an unwind resume call keeps its NOP. All selected operands, references, ordered stack adjustments and instruction widths must agree with the source. Canonical and anchored encoders must reproduce every instruction exactly before relocation. A retained instruction fails this path. Only validated alignment gaps can remain outside selection.
+A local jump can keep its displacement when the whole function moves. What if the destination stays behind?
 
-The output must decode to the selected instruction at its new PC with only the prescribed displacement changes. Paired memory effects follow from the unchanged instruction stream under the same incoming machine state and external environment. Successful emission makes no assertion that stack bytes are initialized. The original prologue operations, code offsets, register saves, stack allocation and handler RVA must match the metadata. Cold fragments can use an inherited zero-offset allocation and nonoverlapping register saves. Their caller must supply that frame. The emitted runtime-function row keeps the original unwind RVA. No new language data is synthesized.
+<p align="center">
+  <img src="figures/external-call.svg" width="570" alt="A call to 0x5000 moves from 0x1000 to 0x3000. Its displacement changes from 0x3ffb to 0x1ffb.">
+</p>
 
-For direct transfers into executable bytes outside the runtime directory, both structural relocation and fixed-layout SSA can use an exact defined COFF function symbol with an executable, file-backed, decodable entry. Transfers retain the original destination. The `declared_calls` and `declared_jumps` maps record this evidence. A symbol does not establish callee behavior or certify an indirect destination.
+The black marks represent five-byte `CALL` instructions. The processor measures the distance from the **end** of the instruction. The original call needs `0x5000 − 0x1005 = 0x3ffb`. The copy needs only `0x5000 − 0x3005 = 0x1ffb`.
+
+<details>
+<summary>Instruction selection, unwinding and external targets</summary>
+
+The fixed-layout compiler checks the code twice.
+
+1. **At the original address**, it must reproduce every selected instruction byte for byte. Only verified alignment gaps may fall outside selection.
+2. **At the new address**, it decodes the result again. Only the approved displacement fields may change.
+
+With the same incoming state and external environment, the two instruction streams perform the same ordered memory operations. This check alone cannot establish whether the bytes they read were initialized.
+
+Every reached block must fit the original register assignments within the budget of 14 general-purpose registers and 16 XMM registers. The compiler disables copy folding and merging. It preserves even a jump to the next instruction and the NOP at a verified return address after an unwind resume call.
+
+The selected operands and references must match the source. So must the instruction widths and the order of stack adjustments. Both the canonical and anchored encoders must reproduce the source bytes. A retained instruction fails this check.
+
+The compiler checks the prologue against the unwind record. It compares code offsets, register saves, stack allocation and the handler RVA. For relative exception tables, the new runtime record reuses the original unwind RVA. The compiler generates no new language data.
+
+The function-relative call-site table maps each protected interval to its action index and landing offset. An independently verified switch arm or disconnected entry can also start a new path.
+
+An exact COFF function definition can identify a direct destination outside the runtime table. The entry must point to executable bytes backed by the file and decode successfully.
+
+Structural relocation and fixed-layout SSA both preserve the original destination. Look in `declared_calls` and `declared_jumps` for the evidence. The symbol tells you where the function starts. It cannot establish callee behavior or resolve an indirect jump.
+
+</details>
 
 ### Disconnected code and inherited frames
 
-When compact compilation fails on a range containing holes, `RegionSsa` can represent separately evidenced entry points without a language handler. Each entry has fresh machine parameters. All blocks must be covered and verified. The compiler uses the fixed-layout selector and checks every emitted slot against the original instruction. The original code must remain mapped.
+A gap in the decoded code can hide a switch case or a cleanup block. The compiler needs evidence of each additional entry before it can check the whole range.
 
-An unbounded dispatch can supply decode roots through a RIP-relative table, signed dword load, base addition and indirect jump. The scanner checks a contiguous prefix of up to 16,384 aligned read-only displacements, rejects loader overlap and requires at least two distinct local destinations. The compiler rechecks the consumer after splitting blocks. `open_tables` records the dispatch block and table RVA. The jump remains indirect, with no inferred index bound. The original table still refers to original code. An open table cannot establish another range's boundary.
+<details>
+<summary>How the compiler verifies extra entry points</summary>
 
-For a split cleanup, [cold-frame discovery](../crates/codegen/src/structural/cold.rs) compares the personality, stack allocation and physical save slots described by both unwind records. It follows transfers from parsed landing pads. A requested interior entry must also land on an instruction boundary in a complete decode between independently anchored ends of the gap. Mismatched saves and mid-instruction targets provide no evidence.
+If compact compilation leaves gaps in a range with no language handler, `RegionSsa` can cover it using additional entry points. Each entry needs independent evidence and starts with fresh machine parameters. The compiler must verify every block and match every emitted instruction to its original slot.
 
-Cold fragments with no local prologue inherit their stack depth. A straight-line path can prepare arguments, call and finish at a fault or a verified resume address. Preserve each original operation and check all calls and continuations after re-encoding. A call requires aligned stack space and 32 bytes of home space. A fault-only fragment may inherit a smaller frame. Neither case creates a new allocation.
+The scanner looks for a RIP-relative table followed by a signed 32-bit load, a base addition and an indirect jump. It checks up to 16,384 consecutive aligned entries in read-only data. No entry may overlap a loader relocation. At least two different destinations must lie inside the function.
+
+After splitting blocks the compiler checks the dispatch again. `open_tables` records the dispatch block and table RVA. The original table still points to the original code. The index bound remains unknown and the jump remains indirect. This table cannot establish a boundary in another range.
+
+A cleanup block with no prologue can inherit a frame from the function that transferred control. [Cold-frame discovery](../crates/codegen/src/structural/cold.rs) follows transfers from verified landing pads. The two unwind records must agree on the handler, allocation and physical save slots.
+
+An interior target must start an instruction in a complete decode between independently verified boundaries. A target in the middle of an instruction fails the check.
+
+A cold fragment can inherit an allocation recorded at offset zero and nonoverlapping register saves. Its caller must supply that frame. A straight-line path can prepare arguments, call another function and end at a fault or a verified resume address. The compiler checks every operation and continuation after encoding.
+
+Calls require an aligned stack with 32 bytes of home space. A path that only faults may use a smaller frame. Neither case allocates a new frame.
+
+</details>
+
+<details>
+<summary>Supported exception records and coverage measurements</summary>
 
 ### Limits and measurement
 
-The supported records are version 1, dual-handler Windows GNU x64 records with a recognized Rust or GNU C++ personality and supported call-site data. Chains, opaque personalities, unsupported selectors and ambiguous layouts remain excluded. No compact relayout, arbitrary handler synthesis or whole-image installation is implied. The [native fixtures](../tests/structural.rs) link source-owned copies and exercise normal return, local handling and propagation with cleanup. The offline survey measures emitted fragments only.
+The Windows GNU x64 path described here supports version 1 unwind records with both handler flags set. It requires a recognized Rust or GNU C++ personality and supported call-site data. Unsupported selectors, opaque handlers, chained records and ambiguous layouts prevent this path from compiling the range.
 
-Compare the same image digests and entry ranges in each run. Count each range once. Track changes in emitted bytes independently of coverage. See [relocation checks](analysis.md#check-relocation) for the separate structural guarantee.
+The [native tests](../tests/structural.rs) exercise normal returns, local handling and cleanup during propagation. The offline survey counts emitted fragments. It does not install them in the image.
+
+Compare runs using the same image digests and entry ranges. Count each range once and track changes to emitted bytes separately. The [relocation check](analysis.md#check-relocation) measures a different property.
+
+</details>
 
 ## Fixed integer frames and local calls
 
-[`framed::compile_module`](../crates/codegen/src/framed/mod.rs) accepts a closed set of Windows x64 runtime ranges and a declared count of zero to sixteen integer arguments for each entry. It returns one relocatable fragment, frame description, serialized AMD64 `UNWIND_INFO` and list of stack accesses per function. A failure rejects the entire set. The client must establish the signatures and the validity of constants at the new addresses and bind all local calls to the rebuilt definitions.
+Suppose A calls B and C. Which functions should you pass to [`framed::compile_module`](../crates/codegen/src/framed/mod.rs)?
 
-- **Selection.** The backend matches lifted SSA against the source operand shapes, allocates without adding spills and re-encodes instructions. It checks stack deltas, stack access order, normal returns and local transfers. Layout fixes branch displacements including back edges. An otherwise empty fallthrough block gets a one-byte NOP so that distinct block entries retain distinct addresses. This route depends on original instruction shapes. The independent leaf selector below has a separate coverage metric.
-- **Frames.** The [frame model](../crates/codegen/src/framed/frame.rs) supports distinct nonvolatile GPR pushes and a single fixed allocation of up to 4,096 bytes. Signed ADD and SUB immediates share the allocator’s RSP calculation. Selection preserves the original operation and its flag effects. A saved RBP may be established by `mov rbp,rsp` or `lea rbp,[rsp+offset]` with a 64-bit base and no index or segment override. The compiler checks the original v1 unwind record against each operation and its end offset. Every return must release the allocation, pop registers in reverse order and use a plain RET. The compiler reconstructs the emitted prologue, checks the frame shape and writes unwind codes using the new offsets. It rejects chained records, exception handlers, incomplete ranges and unsupported frame operations.
-- **Frame coordinates.** `Frame.frame_offset` holds the displacement from RSP at the instruction that establishes RBP. It must be a multiple of 16 between 0 and 240 bytes. The unwind header stores the displacement divided by 16 in its upper nibble and register 5 in the lower nibble. `Frame.frame_pointer` holds the signed position of RBP relative to entry RSP, including the effects of all earlier pushes and allocation. Later allocation leaves this position unchanged. For example, pushing RBP, allocating 80 bytes and establishing RBP at RSP + 64 puts RBP at entry RSP − 24. Both `[rbp-48]` and `[rsp+16]` then name entry RSP − 72. Source and emitted prologues must agree on both coordinates. The [fixture](../tests/native/offset_frames.s) exercises this alias, a 240-byte bias across a call, and signed 128-byte stack adjustments.
-- **Stack bytes.** [Data flow](../crates/codegen/src/framed/slots.rs) uses offsets relative to entry RSP. Reads require all bytes to have been written on every incoming path or supplied as incoming stack arguments. A join intersects the sets of written bytes. A shrinking set requeues the block, including on a loop. Locals, home space and declared stack arguments have distinct bounds. Accesses overlapping return addresses or saved registers fail. The default entry point rejects external memory.
-- **Argument buffers.** [`framed::compile_with_buffers`](../crates/codegen/src/framed/buffers.rs) returns conditional buffer requirements for the first four declared arguments. A map key is a zero-based argument number. Each value gives the minimum contiguous extent in bytes and whether writes are possible. The caller must establish ordinary, initialized, addressable memory disjoint from active frame storage, writable wherever required and valid throughout the call. Buffers may overlap one another. This analysis supplies preconditions and cannot prove a real caller satisfies them.
-- **Pointer tracking.** The analysis tracks full-width register copies, constant ADD, SUB and LEA displacements, and exact eight-byte stack reloads. A partial overwrite kills any overlapping saved pointer. At joins and loop headers all paths must agree on argument and offset. The analysis processes local callees first, translates their requirements to caller arguments and forgets volatile registers and outgoing stack bytes after each call. It rejects unknown pointer bases, negative effective offsets, extents above 4,096 bytes, indexed addresses and escaping stack addresses.
-- **Alignment.** The backend can omit an interior span of at most 31 bytes ending on a four-byte boundary immediately before a reached block. The preceding block must end with a jump or return. Every byte must round-trip as part of a canonical x64 NOP. Known incoming cross-range destinations, exports and the image entry disqualify the span. The CFG still reports the original gap. The client must rule out additional entries and data references before moving the code.
-- **Calls.** Each direct call needs a declared target in the module, aligned RSP, 32 bytes of shadow space and initialized outgoing stack arguments. The caller loses definite assignment for that outgoing area on return. Indirect transfers and unresolved references fail.
-- **Replay.** [The replay checker](../crates/codegen/src/framed/replay.rs) decodes emitted bytes and reconstructs the graph before lifting again. It maps relocated block labels, instruction sites and call return positions back to source coordinates for comparison. The interpreter compares register and flag state, execution paths and ordered memory effects on supplied inputs. Finite replay does not establish equivalence on all inputs.
+<p align="center">
+  <img src="figures/local-calls.svg" width="570" alt="The dashed boundary encloses all three rebuilt functions on the left. On the right only A is rebuilt and its callees stay in place.">
+</p>
 
-Run `cargo test --release --locked --test framed -- --nocapture` for the [Windows fixture](../tests/framed.rs). It links generated bodies in a fresh DLL, compares generated code and unwind bytes against the linked image, exercises Windows virtual unwinding and compares native return streams and final buffer bytes. Two exports exercise separate and aliased buffers, including a caller that swaps and offsets its pointer arguments.
+The dashed line encloses the functions being rebuilt. In **(a)** you supply all three entries and relink A to the new B and C. If any one fails, the entire module fails. In **(b)** use [independent compilation](#independent-function-compilation) to keep the original callees.
+
+<details>
+<summary>What to pass in and what each function returns</summary>
+
+Pass a map from each function's entry RVA to its integer argument count. Each function can take 0 to 16 arguments. On success you get a `Body` for each entry.
+
+| Field | What you get |
+| --- | --- |
+| `fragment` | Machine code you can relocate and link |
+| `frame` | Stack allocation and saved registers |
+| `unwind_bytes` | Encoded AMD64 `UNWIND_INFO` for the new prologue |
+| `accesses` | Stack reads and writes with offsets from the entry stack pointer |
+
+Before linking, verify each signature and check that address constants remain valid at the new location. Bind every local call to the rebuilt function.
+
+</details>
+
+### How the stack frame works
+
+The [test function](../tests/native/offset_frames.s) stores a value at `[rsp+16]` and reads it back from `[rbp-48]`. How can those be the same address?
+
+<p align="center">
+  <img src="figures/stack-offsets.svg" width="640" alt="RSP is 88 bytes below entry. RBP is 24 bytes below entry. Adding 16 to RSP or subtracting 48 from RBP reaches the local at minus 72.">
+</p>
+
+Use the stack pointer at entry as zero. Saving RBP costs 8 bytes and reserving space for locals costs another 80. That puts RSP at −88. The function sets RBP 64 bytes above it, at −24. **Both addresses land at −72.**
+
+<details>
+<summary>How the frame fields map to Windows unwind data</summary>
+
+The [frame model](../crates/codegen/src/framed/frame.rs) records two offsets. In the example above they have different values because they use different starting points.
+
+| Field | Example | Measured from |
+| --- | ---: | --- |
+| `Frame.frame_offset` | 64 | RSP when the function sets RBP |
+| `Frame.frame_pointer` | −24 | RSP on entry to the function |
+
+`frame_offset` must be a multiple of 16 from 0 through 240. The unwind header stores the offset divided by 16 in the upper four bits of the frame register byte. The lower four bits hold register number 5 for RBP.
+
+`frame_pointer` includes earlier pushes and allocations. The original and generated prologues must agree on both offsets. The tests also cover a 240-byte offset across a call and signed 128-byte stack adjustments.
+
+</details>
+
+### Which bytes can a function read?
+
+Imagine two paths through a function. Both write eight bytes before reaching the same load. Is an eight-byte read safe?
+
+<p align="center">
+  <img src="figures/definite-writes.svg" width="570" alt="The first path writes bytes 0 through 7. The second writes 4 through 11. Only four bytes are written on both paths.">
+</p>
+
+Each × marks a byte written on that path. Only bytes 4 through 7 have a writer on both paths. An eight-byte load would also need proof that the other four bytes were already initialized.
+
+<details>
+<summary>Stack bounds, loop checks and return requirements</summary>
+
+| Stage | Requirement |
+| --- | --- |
+| Prologue | Save each nonvolatile general-purpose register at most once. Reserve at most 4,096 bytes in one fixed allocation. |
+| Stack read | Every byte must come from a declared stack argument or an earlier write on every path to the read. |
+| Direct call | The target belongs to the module. RSP is aligned and the caller provides 32 bytes of shadow space plus any initialized stack arguments. |
+| Return | Release the allocation and pop saved registers in reverse order before a plain `RET`. |
+
+The [stack analysis](../crates/codegen/src/framed/slots.rs) keeps separate bounds for locals, home space and stack arguments. It rejects accesses that overlap a saved register or the return address.
+
+At a branch join, only bytes written on every incoming path count as initialized. If a loop brings back fewer initialized bytes, the compiler checks the block again. After a call the caller must treat the outgoing argument area as potentially overwritten.
+
+</details>
+
+<details>
+<summary>Instruction selection, padding and unwind validation</summary>
+
+The compiler matches lifted SSA to the original operand forms and allocates registers without adding spills. It checks stack adjustments and access order along with local transfers and normal returns. The [independent leaf compiler](#whole-integer-leaves-from-native-binaries) uses a separate selection method and coverage measure.
+
+Signed `ADD` and `SUB` immediates use the same calculation for changes to RSP. The emitted instruction preserves the original operation and its effects on flags. A saved RBP can be set with `mov rbp, rsp` or `lea rbp, [rsp+offset]` using a 64-bit base with no index or segment override.
+
+The compiler checks every prologue operation and its end offset against the original version 1 unwind record. It reconstructs the generated prologue and writes the new offsets into the unwind codes. Chained records, exception handlers, incomplete ranges and unsupported frame operations fail this check.
+
+Layout fixes branch displacements in both directions. An empty fallthrough block gets a one-byte NOP so that two block entries keep distinct addresses.
+
+The compiler can omit up to 31 bytes of interior padding only when all of these conditions hold.
+
+- A jump or return immediately precedes the gap.
+- The gap ends on a four-byte boundary just before a reached block.
+- Every byte belongs to a canonical x64 NOP that round-trips through the encoder.
+- No known transfer from another range, export or image entry points into the gap.
+
+The control-flow graph still records the gap. Before moving the code, rule out any additional entry points or data references into those bytes.
+
+Indirect transfers and unresolved references prevent module compilation.
+
+</details>
+
+### Where the fifth argument goes
+
+On Windows x64 the first four integer arguments travel in registers. The fifth sits just above the 32 bytes of home space that the caller reserves.
+
+<p align="center">
+  <img src="figures/call-stack.svg" width="600" alt="The fifth argument moves from RSP plus 32 to RSP plus 40 because the call pushes an eight-byte return address.">
+</p>
+
+The argument stays at the same address. `CALL` moves RSP down by eight bytes. That is why the caller uses `[rsp+32]` and the callee uses `[rsp+40]`. The callee can overwrite the home space.
+
+### When a function reads an argument buffer
+
+A store writes four bytes at offset eight. How large must the buffer be?
+
+<p align="center">
+  <img src="figures/argument-buffer.svg" width="570" alt="Writing bytes 8 through 11 of the second argument requires at least twelve accessible bytes.">
+</p>
+
+The crosses mark the four bytes written by `mov`. The last byte is at offset 11, so the buffer needs **at least 12 bytes**. On Windows x64 the second argument arrives in RDX. Its entry in `Body.buffers` is `1` because the compiler counts from zero.
+
+<details>
+<summary>What the caller must guarantee for argument buffers</summary>
+
+The default module compiler rejects memory outside the stack. Use [`framed::compile_with_buffers`](../crates/codegen/src/framed/mod.rs) when a function accesses memory through one of its first four arguments.
+
+The caller must keep the memory initialized and accessible throughout the call. Buffers must stay outside active stack frames. They may overlap one another unless a [copy operation](#conditional-crt-memory-calls) requires separate regions.
+
+The [pointer analysis](../crates/codegen/src/framed/buffers.rs) follows full-width register copies, constant displacements in `ADD`, `SUB` and `LEA`, and exact eight-byte stack reloads. Overwriting even one byte of a saved pointer invalidates it.
+
+Every path into a join or loop header must agree on the argument and offset. The compiler analyzes local callees first and translates their requirements back to the caller's arguments. It discards volatile register values and outgoing stack bytes after each call.
+
+The check fails for an unknown base, a negative effective offset or a required extent above 4,096 bytes. Indexed addresses and stack pointers that escape the frame also fail.
+
+</details>
 
 ### Conditional CRT memory calls
 
-[`framed::compile_with_memory_contracts`](../crates/codegen/src/framed/mod.rs) is an explicit extension of the buffer API. The two other entry points still require a closed set of local calls. Ordinary image lifting still reports the import boundary. The optional mode accepts direct calls to a [recognized six-byte RIP-relative import thunk](../crates/codegen/src/framed/library.rs) with an exact `memset` or `memcpy` symbol in a supported CRT module. No loaded import slot is read. The client assumes a compatible Windows x64 binding, clear direction flag and ordinary return.
+Use [`framed::compile_with_memory_contracts`](../crates/codegen/src/framed/mod.rs) for supported `memset` and `memcpy` calls. Consider a copy of four bytes from the start of a buffer.
 
-The [IR model](../crates/ir/src/lift/memory_call.rs) uses three synthetic blocks inside the thunk range. It checks R8 before any access, writes the low byte of RDX for a fill or reads the source in RDX for a copy, and returns the original destination in RAX. The six other volatile integer registers and arithmetic status flags become undefined. The model describes ordinary memory effects at the call boundary. Its byte order does not describe the CRT implementation's internal access sequence, fault behavior or concurrency. The native fragment retains a call fixup to the original thunk. A client linking a fresh fixture must bind that fixup to the matching symbol.
+<p align="center">
+  <img src="figures/copy-overlap.svg" width="570" alt="A copy from bytes 0 through 3 to bytes 4 through 7 is disjoint. Starting the destination at byte 2 would overlap the source.">
+</p>
 
-- `Body.memory_calls` records direct call RVAs, original thunk and slot RVAs, declared symbol, routine and constant length when known. A literal or its zero extension may cover up to 4,096 bytes. A null length field requires an unmodified entry argument with an explicit limit of 256 bytes. The compiler propagates the limits through local calls and rejects computed counts it cannot track. No count is silently truncated.
-- `Body.length_limits` and `Body.buffers` are preconditions on the entry signature. For variable counts the reported buffer extent reserves the maximum. `Body::check_arguments` checks unsigned count limits, address overflow and disjointness before replay. Mapping, initialization, permissions, separation from stack storage and the runtime binding remain client obligations. No runtime checks are inserted in native code.
-- Nonempty copies require nonoverlapping source and destination intervals. The compiler checks ranges within one argument directly. Across arguments, `disjoint_buffers` requires pairwise disjoint buffer regions. This conservative requirement can exclude valid callers. Unknown pointers, overlapping copies and unresolved transfers fail closed.
+Copy **(a)** can proceed. Copy **(b)** would overwrite two source bytes. The compiler rejects it even if a particular runtime happens to copy those bytes in a safe order.
 
-The [fixture](../tests/native/framed_caller.c) covers odd constant lengths, an offset destination passed through a local caller and variable counts from zero through 256. It checks destination contents, unchanged source bytes and pointer returns. Negative tests include a computed count, overlapping ranges and a value above the dynamic limit.
+<details>
+<summary>Import bindings, byte counts and caller checks</summary>
+
+The compiler accepts a direct call to a [recognized import thunk](../crates/codegen/src/framed/library.rs). The thunk must be a six-byte RIP-relative jump to a slot with the exact symbol in a supported CRT module. The compiler checks the declaration without reading the loaded slot. Ordinary lifting still stops at the import boundary.
+
+| Byte count | Limit | What the compiler accepts |
+| --- | ---: | --- |
+| Constant | 4,096 | A literal or its zero extension |
+| Variable | 256 | An unmodified entry argument with a recorded upper bound |
+
+The compiler passes these limits back through local calls. It rejects computed counts it cannot track. It never truncates a count to fit.
+
+**A nonempty `memcpy` requires separate source and destination ranges.** The compiler checks offsets within a single argument directly. If `Body.disjoint_buffers` is set, every pair of reported buffer regions must be disjoint. This can exclude callers whose actual copies would be safe.
+
+Before replay, `Body::check_arguments` checks unsigned lengths, address overflow and required separation. The generated code contains no runtime checks. You must supply valid buffers and bind each call to the correct routine. The model assumes a clear direction flag and a normal return.
+
+- `Body.memory_calls` identifies each original call site, thunk and slot. It records the declared symbol and routine. A null length denotes a variable count.
+- `Body.length_limits` gives the maximum unsigned length for each count argument.
+- `Body.buffers` reserves the full maximum extent even when a particular call uses fewer bytes.
+
+The [IR model](../crates/ir/src/lift/memory_call.rs) uses three synthetic blocks inside the thunk range. It checks R8 before touching memory. A fill uses the low byte of RDX. A copy reads from the address in RDX. Both return the original destination in RAX.
+
+The other six volatile integer registers and the arithmetic flags become undefined. The model describes the memory visible across the call. It makes no guarantees about the CRT's internal access order, faults or concurrent access.
+
+The native fragment keeps a fixup to the original thunk. A new link must bind the fixup to the matching symbol. Unknown pointers, overlapping copies and unresolved transfers fail compilation.
+
+</details>
+
+### Check the rebuilt module
+
+The [replay checker](../crates/codegen/src/framed/replay.rs) runs the original and rebuilt functions on the same inputs. Matching return values alone would miss a store to the wrong address.
+
+<p align="center">
+  <img src="figures/independent-replay.svg" width="530" alt="The checker compares register values and flags, execution paths and the order of memory operations.">
+</p>
+
+<details>
+<summary>How to run the Windows integration test</summary>
+
+The [replay checker](../crates/codegen/src/framed/replay.rs) decodes the emitted bytes and lifts the reconstructed graph. It maps the generated blocks, instructions and call return addresses back to their source locations. The interpreter then compares registers, flags, execution paths and ordered memory effects for the inputs you supply.
+
+Run the [Windows integration test](../tests/framed.rs) to check a linked DLL as well.
+
+```text
+cargo test --release --locked --test framed -- --nocapture
+```
+
+The test compares generated code and unwind bytes with the linked image. It exercises Windows unwinding and compares return values and final buffer contents. These results cover the tested inputs.
+
+The [native caller](../tests/native/framed_caller.c) tests shared and separate buffers. It covers swapped arguments, offset pointers, odd copy lengths and variable counts from 0 through 256. The negative cases include a computed count, overlapping copies and an excessive length.
+
+</details>
 
 ## Independent function compilation
 
-[`framed::compile_independent`](../crates/codegen/src/framed/independent.rs) takes an analyzer, one recorded entry RVA and the declared count of integer arguments. It compiles that range without requiring its callees to compile. The result is a relocatable `Independent` fragment, frame and unwind description, call records, stack access inventory and two verified IR functions for comparison. This route can also compile leaves with memory operands whose buffer contracts have yet to be established.
+Use [`framed::compile_independent`](../crates/codegen/src/framed/independent.rs) to rebuild a single function while leaving its callees in place. Pass the analyzer, the entry RVA and the declared integer argument count.
 
-**Native calls.** Each supported call remains a call with a fallthrough continuation. The compiler records source site and continuation RVAs, generated instruction and return offsets relative to the fragment, the stack delta and the target operand. A direct call retains its image fixup. Recursive calls refer to the original entry identity so the linker must map them to the intended definition. A thunk record also identifies its declared import slot. RIP-relative slots carry image or import fixups. Register and other memory calls retain their operands. A symbol describes the image declaration only. No runtime destination is inferred.
+<p align="center">
+  <img src="figures/call-boundary.svg" width="590" alt="The interpreter compares the original and rebuilt states up to the first external call. Instructions after that call receive structural checks only.">
+</p>
 
-**Checks.** The compiler requires a fixed Win64 frame, at least 32 allocated outgoing bytes, correct call alignment, normal returns and local branch targets. A callee can overwrite its shadow space, so earlier definitions of those bytes cannot justify later reads. Stack initialization checks cover direct fixed offsets. The compiler validates the unwind shape and re-decodes generated instructions. It checks each site, operand, fixup and continuation against the original before translating generated addresses to source labels for comparison. Handlers, chains, unsupported transfers and unmodeled frames remain exclusions.
+If both versions reach the same call with the same inputs, replay has checked the work **up to that call**. It cannot tell you what the callee returns. A path that avoids the call can be checked all the way to its return.
 
-**Comparison.** [`ir::lift_independent`](../crates/ir/src/lift/mod.rs) records the state before each call as an `UnknownTarget` exit with a structural continuation. This includes direct calls with a known address. The interpreter can compare a return on a path avoiding calls or stop at the first call. It never substitutes incoming values for callee outputs. Code after a call receives structural checks. A matching stop provides no evidence for the effect of the call or the rest of the path.
+<details>
+<summary>Call records, stack checks and linker responsibilities</summary>
 
-**Linkage obligations.** The client must establish actual signatures, outgoing stack arguments beyond the home area, pointer validity and aliasing (including indexed accesses and escaped stack addresses), constant addresses, import bindings and relocation range. No optimization relies on a guessed callee summary. The [native test](../tests/independent/main.rs) relinks five source-owned callers against unchanged external definitions, checks the linked bytes and unwind records, and compares return values and output words.
+The result includes a relocatable `Independent` fragment, frame and unwind data, call records and stack accesses. It also includes the two verified IR functions used for comparison. A leaf can compile before the caller has established its buffer requirements.
+
+**Call sites.** Each call keeps its fallthrough continuation. The record gives the source site and continuation RVAs. It also records the generated instruction and return offsets, stack delta and target operand.
+
+**Linking.** A direct call keeps its image fixup. Bind recursive calls using the original entry identity. A thunk identifies the declared import slot. RIP-relative slots carry image or import fixups. Register and memory calls retain their operands. The symbol alone cannot establish a runtime destination.
+
+**Frame checks.** Calls require a fixed Win64 frame with correct alignment and at least 32 outgoing bytes. The callee may overwrite its home space. Earlier writes to that space cannot justify later reads.
+
+The compiler checks direct stack offsets, returns and local branch targets. It validates the unwind shape and decodes the emitted instructions again. It compares sites, operands, fixups and continuations before translating addresses back to source labels. Unsupported frames, handlers, chained records and unresolved transfers can prevent compilation.
+
+[`ir::lift_independent`](../crates/ir/src/lift/mod.rs) represents the pre-call state as an `UnknownTarget` exit with a structural continuation. This applies even to a direct call with a known address. The interpreter never substitutes inputs for unknown outputs.
+
+**Caller responsibilities.** Verify the signatures and outgoing stack arguments beyond home space. Check pointer validity and aliases, including indexed accesses and escaped stack addresses. Verify constants, imports and relocation range.
+
+The [native test](../tests/independent/main.rs) relinks five callers against unchanged external definitions. It checks linked bytes and unwind records before comparing returns and output words.
+
+</details>
+
+<details>
+<summary>Faults, tail calls and branches into other ranges</summary>
 
 ### Fault exits in independent compilation
 
@@ -111,6 +395,11 @@ Returning paths and ordinary tails still need their restores.
 The [tail checker](../crates/codegen/src/framed/tail.rs) restricts frameless register exits to an incoming Win64 argument or a register loaded from an unindexed memory operand. The shape check cannot prove that an unknown runtime address points outside the fragment. Relinking must preserve the meaning of any original code pointers. General computed dispatch and indexed jump tables lack a relocation proof.
 
 The [continuation checker](../crates/codegen/src/framed/continuation.rs) treats a conditional jump into a cold range as a transfer with the **current** frame. It requires a recorded entry, no handler or chain, an offset-zero inherited unwind description, matching stack depth, and the same physical saved-register locations. It compares pushes with explicit saves using offsets relative to the final RSP. Unsupported frame registers, mismatched saves and other unwind operations fail this proof. The native [fixture](../tests/independent/external.rs) exercises equivalent and incompatible unwind descriptions, a returning end-of-range call, and relinked external operands.
+
+</details>
+
+<details>
+<summary>Stack arguments, aliases and output buffers</summary>
 
 ### Caller-backed stack arguments
 
@@ -182,6 +471,11 @@ A locked zero OR at [RSP] stays in the compiled fragment. Shifts, multiplies and
 
 Compiler declarations from a byte-identical build can supply argument widths when independent callers are unavailable. [StackContract::covered_by_parameters](../crates/codegen/src/arguments/mod.rs) checks every required byte against the declared width in its eight-byte slot. Four bytes of an integer argument cannot cover an eight-byte read. A signature does not override a failed direct site, alternate transfer or public entry. The normal binary-only inventory retains the caller exclusion. This evidence is available only for matched compiler builds.
 
+</details>
+
+<details>
+<summary>SSE2 instructions, prefetch hints and tail transfers</summary>
+
 ### Independent SSE2 fragments
 
 The [independent compiler](../crates/codegen/src/framed/independent.rs) accepts legacy XMM transfers, packed integer equality for bytes, words and dwords, low and high unpacking through qwords, UNPCKLPD/UNPCKHPD, PSHUFD/PSHUFLW, SHUFPD, MOVHLPS/MOVHPS, PMOVMSKB, packed bitwise operations, wrapping packed addition and subtraction through qwords, immediate word and dword shifts, logical qword shifts and PSRLDQ. Scalar MOVSS and MOVSD copy bits.
@@ -215,7 +509,14 @@ The optimizer keeps each occurrence and its address dependencies in order, inclu
 - **Relocation.** The selector emits a five-byte JMP with an image-relative target and signed rel32 fixup, including when the source used rel8. The [decoder and replay path](../crates/codegen/src/framed/replay.rs) verifies the emitted destination and field before classifying the edge as external. Source labels use the original instruction span. The link client must bind the original RVA to the intended destination within reach.
 - **Evidence.** Each `Independent.tails` record includes original site and target RVAs, the generated jump offset, exit stack delta and half-open required byte intervals. The IR stops immediately before transfer. A matched boundary checks the machine state and memory effects up to that jump. Execution of the destination needs separate evidence. The [fixture](../tests/independent/tails.rs) relinks a bare jump and an offset-frame wrapper, verifies the replacement bytes, and exercises actual argument forwarding and Windows virtual unwinding.
 
+</details>
+
 ## Whole integer leaves from native binaries
+
+A leaf function makes no calls. [`scalar::recompile_leaf`](../crates/codegen/src/scalar/leaf.rs) can rebuild one with up to four unsigned 64-bit arguments and a single integer result in RAX. Verify that the caller needs no other outputs.
+
+<details>
+<summary>Selection rules and native comparisons for leaf functions</summary>
 
 [`scalar::recompile_leaf`](../crates/codegen/src/scalar/leaf.rs) takes one decoded function graph and a declared argument count. It accepts a Win64 signature with up to four unsigned 64-bit arguments and one unsigned 64-bit return in RAX. The caller must establish the signature, position independence of constants and absence of extra live outputs. A successful compilation alone establishes none of those facts.
 
@@ -229,7 +530,14 @@ The optimizer keeps each occurrence and its address dependencies in order, inclu
 
 Run `cargo test --release --locked --test leaf_recompile -- --nocapture` for the fixture.
 
+</details>
+
 ## Standalone scalar backend
+
+For a [standalone formula](language.md#compile-a-scalar-formula), the compiler starts at the returned integer and works back through the operations needed to compute it. The caller can rely on the value in RAX. Arithmetic flags may change.
+
+<details>
+<summary>Register allocation, instruction selection and checks</summary>
 
 [Scalar compilation](language.md#compile-a-scalar-formula) is a separate path from fixed-layout fixture validation. The [selector](../crates/codegen/src/scalar/select.rs) takes a verified, single-block SSA function and follows live dependencies of its RAX return. It never reads an image, original instruction patterns or register hints. The only accepted non-result outputs are pass-through SSA flag placeholders required by the verifier. The scalar ABI observes **only the returned integer**. The generated instructions may change arithmetic flags. A caller requiring preserved arithmetic flags or additional outputs must use a different contract.
 
@@ -239,13 +547,33 @@ Run `cargo test --release --locked --test leaf_recompile -- --nocapture` for the
 - When allocation fails, it retries with higher-demand subexpressions first. For at most 96 selected steps, a final bounded search works backwards from the return and visits up to 4,096 distinct sets of scheduled definitions. It schedules a value only after placing every consumer. The allocator rechecks the resulting order. The report records `rescheduled` and `searched_states`. The latter counts states in a successful bounded search. `SpillRequired` describes failure within these schedules and budgets. Another legal order might still exist.
 - The [compiler](../crates/codegen/src/scalar/mod.rs) round-trips each instruction through the typed decoder. The CLI additionally checks re-lifted return values. The [native integration test](../tests/scalar.rs) links four fixed arithmetic bodies into a local test executable and compares them with [unsigned C++ calculations](../tests/native/scalar.cpp). It accepts no scripts or images from the command line.
 
+</details>
+
 ### Optional scalar spills
+
+Suppose a calculation needs a register that still holds a value called A. The next operation needs the register for B. Where can A go?
+
+<p align="center">
+  <img src="figures/register-spill.svg" width="515" alt="The compiler saves A in an eight-byte stack slot, uses the register for B and reloads A once B is no longer needed.">
+</p>
+
+With `--allow-spills` the compiler can save A to a stack slot and reload it later. The slot becomes available again after the reload. This option applies to source compilation. Fixed-layout image compilation cannot add spills.
+
+<details>
+<summary>Spill limits and verification</summary>
 
 [Bounded spilling](language.md#allow-bounded-spills) applies to source compilation only. After the register-only schedules fail, the allocator pins the current inputs and saves the resident value whose next use is farthest away. A store saves the full parent register. A reload frees its slot for reuse. A separate check replays SSA identities through registers and slots, checks operand order and destructive updates, and requires the result to be resident with no occupied slots left.
 
 A standalone formula reserves at most 32 eight-byte slots starting at adjusted RSP. The frame size includes padding to make it 8 modulo 16 when nonempty. One stack subtraction precedes the body and one matching addition precedes RET. A formula with no spills remains frameless. The [spill tests](../tests/spills.rs) include independent [C++ comparisons](../tests/native/spills.cpp) for a leaf and a program with multiple active frames. The fixed-layout image backend retains its strict no-spill contract.
 
+</details>
+
 ## Local procedures
+
+Use [`compile --program`](language.md#compile-a-program) for functions with loops, branches or local calls. The compiler checks the generated code against the source program on the supplied inputs.
+
+<details>
+<summary>Local arrays, optimization, call specialization and Windows object files</summary>
 
 The [program compiler](../crates/sdk/src/program/mod.rs) composes scalar expressions into branches, loop back edges and direct calls between source functions. The [language guide](language.md#compile-a-program) describes the supported syntax. The default output is a self-contained listing. Optional Windows x64 object export gives the entry function external linkage. The [internal COFF writer](../src/object/coff.rs) preserves the checked bytes and describes each fixed allocation in `.xdata`. The `.pdata` records use section-relative addends and AMD64 `ADDR32NB` relocations. Specialized frameless leaves use local `REL32` references to `.rdata` when a lookup table is needed. The [Windows test](../tests/native/build.cpp) asks the OS to unwind both small and large checked allocations. The tuned object uses the GNU compiler’s own frames and unwind metadata. Neither mode installs a PE, emits source-level exception handlers or supports dynamic calls.
 
@@ -282,13 +610,25 @@ One expansion allows at most 64 statement visits, eight loop back edges across a
 
 The [checker](../crates/sdk/src/program/verify.rs) reconstructs each recorded expansion from the original source and checks the actual emitted call targets. For every physical visit to an inlined statement it adds the expansion's complete nested visit trace once. Physical and reconstructed visits together must match every original statement count, call count and branch count. Array guards remain separate. The [native tests](../tests/inline.rs) compare fixed call-free entry bodies with [C++ reference arithmetic](../tests/native/inline.cpp).
 
+</details>
+
 ## Where the contract applies
+
+The remaining sections are a reference for the x64 backend. Start with the operation or the boundary where verification stopped.
+
+<details>
+<summary>Input types and lift status</summary>
 
 The inputs are [typed IR](../crates/ir/src/ir.rs) and a verified entry with its bounded, separately numbered callees. RVAs are relative to the identified image. A location is a 64-bit GPR, one of CF/PF/AF/ZF/SF/OF/DF, an image or segment base, or a 64-bit lane of a vector register. Parameters at each block are simultaneous assignments. Preserve distinct incoming values through cycles, including backedges. Check all operand types, exit bindings and source RVAs before accepting the function.
 
 A complete lift accounts for every analyzed path, which can include a trap. A partial lift contains at least one unknown transfer, unsupported float or unsupported memory loop in the expanded tree. Neither status proves that execution reaches a specific site. Discovery failures, missing file bytes, unrecognized encodings and verification failures remain separate errors. Only lifted entries enter pressure statistics.
 
+</details>
+
 ## Operation contract
+
+<details>
+<summary>Instruction results and observable effects</summary>
 
 The table specifies observable results for a future x64 implementation. Widths are 1, 8, 16, 32 or 64 bits. Truncate to the declared result width. Flags are independent SSA bits. Preserve their known masks and keep hardware flags from silently replacing explicit SSA results. Check feature prerequisites against the intended target. The [Intel instruction reference, volume 2](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html) describes the machine operations.
 
@@ -316,7 +656,12 @@ The table specifies observable results for a future x64 implementation. Widths a
 
 For `ProgramVisible`, preserve program and snapshot accesses in their original order. For `VectorStart`, check the entire 16-byte span and its alignment before either 64-bit part. For `Atomic`, keep the matched load and store at one RVA indivisible. The permitted tags are Xchg, Xadd, Cmpxchg, Add, Sub, And, Or, Xor, Inc and Dec. Require the corresponding atomic memory semantics, including implicit atomicity for memory XCHG. Reject a pair that cannot be represented faithfully. The current interpreter checks only single-threaded effects. Aliasing proofs, unused results and register pressure never authorize deleting a reachable load, reordering effects or forwarding across an atomic operation or unknown call.
 
+</details>
+
 ## Exits and live state
+
+<details>
+<summary>Values that must survive each exit</summary>
 
 | Exit | Live at the boundary | Required future behavior |
 | --- | --- | --- |
@@ -332,7 +677,12 @@ A future native harness must reserve a distinct **stop boundary**. Use a harness
 
 Unknown transfers distinguish IndirectCall, IndirectJump, InferredEntry, CrossRange, DepthLimit and Gap. An import annotation describes a declared slot. No slot read, runtime target lookup, speculative jump or inferred call is permitted. INT, INT3 and UD2 produce Trap markers. The INT vector is descriptive only. FLD, FNINIT, CVTDQ2PD, SUBSD, DIVSD, MULSD and ADDSD mean “float, unsupported by integer IR”. REP STOS and MOVS retain their RCX expression and input DF, RSI and RDI. No memory access is inferred from a stop.
 
+</details>
+
 ## ABI and failure policy
+
+<details>
+<summary>Calling convention and reasons for rejection</summary>
 
 Use the [Windows x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170). Integer and pointer arguments in positions one through four use RCX, RDX, R8 and R9. Other arguments use their ABI stack positions. The caller reserves 32 bytes of home space even for a callee using fewer registers. RSP is aligned to 16 bytes immediately before a call. The call stores the return address at caller RSP minus eight. Require the correct return address and a balanced stack. Model the integer result in RAX. Do not infer a prototype from the argument registers. Reject unsupported signatures, including floating-point calls that require semantics outside this IR.
 
@@ -340,7 +690,12 @@ Treat RAX, RCX, RDX, R8–R11, status flags, XMM0–5 and all upper YMM halves a
 
 **No spill** means no additional temporary store, reload, push, pop, scratch slot or borrowing of an argument home, caller stack, snapshot or program byte to make values fit. Original memory operations, required return slots, shadow space and ABI-mandated nonvolatile saves and restores retain their own purposes. If constraints, fixed operands, edge copies or call preservation cannot be satisfied within the register budget, fail the whole function and identify the site and resource. Discard any partial result. A pressure candidate still needs all semantic, ABI, metadata and placement checks.
 
+</details>
+
 ## Pressure inventory
+
+<details>
+<summary>Reading register demand and spill risk</summary>
 
 `volcanica backend-contract <image> --entry <hex-rva-or-export>` always emits JSON with schema `volcanica.backend.x64.v1`. The root identifies the image digest, entry name, budget, partial status, frontiers, IR findings and `function`. Each frame includes its entry RVA, `blocks`, `calls`, per-resource peaks and spill flags. `callees` is keyed by call-site RVA when present. The caller's peak excludes the callee's private frame. The inventory counts each selected entry once, including partial lifts.
 
@@ -356,7 +711,12 @@ The [measurement](../crates/ir/src/pressure.rs) uses verified, as-lifted SSA bef
 
 These are estimates. Scalarizing computed lanes and flags can overstate demand. Rematerialization, fixed context homes, grouping lanes, ignoring temporary copy space and omitting instruction-specific constraints can understate it. The structural graph can include unexecuted continuations. The inventory itself performs no placement. The separate checkpoint measures actual assignments. A candidate with a partial lift still has a semantic boundary.
 
+</details>
+
 ## Identity lowering checkpoint
+
+<details>
+<summary>Selection, placement and boundary markers</summary>
 
 ### Selection and placement choices
 
@@ -376,13 +736,23 @@ The [encoder](../crates/x64/src/encode.rs) builds prefixes, REX, opcode, ModR/M,
 
 An unverified transfer becomes an INT3 with a `Frontier` descriptor. A guest INT, INT3 or UD2 retains its own opcode and a separate `Trap` descriptor. A final NOP at a range boundary can be replaced with the frontier marker. If a range falls through immediately after a real effect, preserve that effect and use an `EndOfFragment` marker at the exclusive end PC. This marker has no opcode. The future harness must stop **before fetching** at that PC. `check_end_boundary` rejects an absent or incorrect binding. The bytes alone cannot enforce that stop. The checkpoint validates the metadata and byte stream only. It does not test a native harness.
 
+</details>
+
 ## Frame and unwind contract
+
+<details>
+<summary>Stack allocation and unwind metadata</summary>
 
 Allow a true leaf with unchanged stack and nonvolatile state, or one fixed, unwindable frame. Save nonvolatile GPRs before reuse, allocate the fixed frame with one stack adjustment, save any required nonvolatile XMM values in aligned frame locations and optionally establish RBP at an encodable fixed offset. Reject dynamic realignment, probing requirements outside the supported shape and unrepresentable frames. Restore saved vectors before the epilogue. Restore RSP by a fixed addition or the permitted frame-pointer-relative LEA, pop saved GPRs in reverse order and return. Allow no interleaved work in that epilogue. Follow the [Windows x64 prolog and epilog restrictions](https://learn.microsoft.com/en-us/cpp/build/prolog-and-epilog?view=msvc-170).
 
 For every emitted frame requiring unwind metadata, regenerate aligned `UNWIND_INFO` from the final layout, including prologue length, operation end offsets, save locations, stack size and frame-register information. Publish sorted, nonoverlapping, image-relative `RUNTIME_FUNCTION` ranges in `.pdata` pointing at the corresponding unwind data in `.xdata`. Validate recovery at each prologue step, in the body and through every epilogue. Preserve existing exception ranges and handler relationships. Reject a change that would move a protected scope, invalidate chained records or require rewriting language-specific metadata. See [x64 exception handling](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64?view=msvc-170).
 
+</details>
+
 ## Debug map and provenance
+
+<details>
+<summary>Mapping native addresses to original definitions</summary>
 
 The fixture sidecar schema is `volcanica.backend.debug.x64.v1`. It binds a native address to one or more original definitions. All ranges are half-open. All RVAs and byte offsets are unsigned 32-bit integers.
 
@@ -395,11 +765,18 @@ The fixture sidecar schema is `volcanica.backend.debug.x64.v1`. It binds a nativ
 
 Subtract the loaded native image base from the PC, check the image identity and locate the containing range. Return each original function and byte offset. Never attribute a gap to a neighbor. Fused operations retain all contributors. Synthetic edges, stops and frame code use the owning exit or entry and an explicit role. Require complete span coverage and valid source ownership before publishing any map.
 
+</details>
+
 ## Identity backend exclusions
 
 The identity backend targets Windows x64. It does not regenerate CET or Control Flow Guard metadata or rewrite exception scopes. An unsupported metadata change stops compilation.
 
 ## Automatic memory equivalence in indexed independent compilation
+
+A compiler can sometimes show that two versions read the same bytes in the same order even when it cannot determine their values. That proof depends on both versions starting with the same memory.
+
+<details>
+<summary>How the compiler chooses and relocates a range</summary>
 
 `CallerIndex::compile_with_boundaries` first attempts the existing initialization
 and incoming-argument checks. If a complete analysis leaves unresolved fixed
@@ -531,6 +908,11 @@ the relocated outer call. The callee chain must remain unchanged. These
 certificates supply no initialization facts. Count both `paired_reads`
 and `paired_call_reads` as conditional coverage.
 
+</details>
+
+<details>
+<summary>Memory assumptions and evidence for external targets</summary>
+
 ### Guarantee and assumptions
 
 This is conditional equivalence of two fragments under a common execution
@@ -652,6 +1034,11 @@ instruction starts, resume points, bounds and targets. Interleaved
 operations must leave the dispatch slice isolated. Inline relocation
 uses the exact base producer identified by the proof.
 
+</details>
+
+<details>
+<summary>Switches, memory provenance and failure reports</summary>
+
 ### Inline image-relative switches
 
 An unsigned image RVA table requires a RIP-relative LEA that computes
@@ -730,6 +1117,11 @@ whole-block selection, stack safety, reachability or equivalence.
 Each range contributes its length once to the group totals. Source bytes
 contribute to compilation coverage only after all applicable gates pass.
 
+</details>
+
+<details>
+<summary>Dispatch handlers, register selection and caller evidence</summary>
+
 ### Dispatch-only context handlers
 
 Fixed-slot exception SSA also accepts a verified Win64 context forwarder.
@@ -774,6 +1166,11 @@ retain RSP and RBP evidence for decoded operations with proven write
 sets. A possible memory write discards affected outgoing evidence.
 Neither an address in a data table nor an indirect dispatch slot
 establishes an incoming argument contract.
+
+</details>
+
+<details>
+<summary>Pointer origins, object addresses and indexed reads</summary>
 
 ### Pointer origins and call effects
 
@@ -828,6 +1225,11 @@ Budget exhaustion leaves the access unproved. Require the full access
 width to stay inside the usable frame. A bounded indexed store alone
 does not prove initialization of a particular byte. The existing
 paired-read and emission checks still apply.
+
+</details>
+
+<details>
+<summary>Partitions, switch coverage and fixed layouts</summary>
 
 ### Stable partition retries
 
@@ -937,6 +1339,11 @@ no returning path to a callee summary. Debugger resumption is outside this
 model. A terminal UD1 with no outgoing edges can likewise leave its
 frame active when the typed trap matches the decoded site and length.
 
+</details>
+
+<details>
+<summary>Frame validation and status flags</summary>
+
 ### Frame and control-flow evidence for independent compilation
 
 * A restore from the exact XMM save location recorded by the frame decoder
@@ -995,7 +1402,14 @@ general analysis lifter retains the expanded representation for symbolic
 consumers and differential testing. The bit-level path solver treats
 an unfamiliar packed word as opaque.
 
+</details>
+
 ## Restore obligations at external boundaries
+
+A function that returns or transfers control to a sibling must restore the stack and saved registers. A cleanup block can instead inherit the current frame.
+
+<details>
+<summary>Restoring a frame across shared exits and switches</summary>
 
 Returns and ordinary sibling calls must release the allocation, pop
 saved GPRs in reverse push order and restore saved XMM registers on
@@ -1164,6 +1578,11 @@ The offline `ssa_scale --diagnostics <file>` option writes JSON lines of
 attempt pairs a stage with its error chain. Only attempted alternatives are
 reported. The ordinary fragment ledger remains the coverage authority.
 
+</details>
+
+<details>
+<summary>Home slots, derived addresses and unwind records</summary>
+
 ### Fixed-layout saves in the caller home area
 
 The [frame analysis](../crates/codegen/src/framed/homes.rs) checks stores
@@ -1260,6 +1679,11 @@ states and emitted fixture bytes to RtlVirtualUnwind at seven instruction
 boundaries for two descriptor forms and two emitters. It checks RIP, RSP
 and RBX. The fixture does not execute the fragments or test kernel code.
 
+</details>
+
+<details>
+<summary>Breakpoints, region boundaries and initialized stack bytes</summary>
+
 ### Preserving unvisited breakpoints
 
 At final layout validation, fixed-slot emission can retain a span of 1 to
@@ -1325,6 +1749,11 @@ Report such ranges separately from those with every read proved initialized.
 For multi-entry code, retain an independently verified fixed layout in
 preference to this fallback.
 
+</details>
+
+<details>
+<summary>Instruction coverage, reloaded indices and call padding</summary>
+
 ### Independent instruction coverage
 
 The independent compiler represents REP MOVS and STOS as one ordered
@@ -1383,6 +1812,11 @@ It gives no runtime target guarantee. Exception propagation still uses
 the original unwind metadata. The independent cleanup-resume check remains
 specific to the GNU unwinder.
 
+</details>
+
+<details>
+<summary>Exceptional calls, joined ranges and C++ handlers</summary>
+
 ### Outgoing arguments on exceptional paths
 
 The caller index can use an exception-bearing Windows x64 frame when the
@@ -1416,12 +1850,16 @@ A Joined result is one placement unit. Emit the contiguous code, aligned xdata a
 
 A fragment with pending_unwind requires bind_unwind at an aligned location beyond the code before publishing a runtime row. For recognized C scope tables, relocate the checked protected intervals and local landing addresses. Keep referenced external routines mapped at their original addresses. This path does not translate arbitrary C++ personality data. A successful fragment compilation alone establishes neither image placement nor OS unwinder acceptance.
 
-
 ### Single-owner C++ exception handling
 
 The append-only FH4 path accepts one verified owner with a function-relative IP map. The new runtime row points to the original unwind record. Each selected instruction keeps its offset from the start of the function, so decoding the same IP deltas at the new start gives the same state at every corresponding boundary. The image, personality, external cleanup and catch routines and their metadata must stay mapped.
 
 Each catch must supply an explicit list of function-relative continuation offsets. The graph verifier checks each continuation as an instruction boundary with a valid frame state. Reject separated contributions, cleanup targets inside the owner, absolute continuations and addresses returned directly by a catch routine. Source-only compilation remains available under its existing identity checks.
+
+</details>
+
+<details>
+<summary>Returned pointers, register saves and breakpoint resumes</summary>
 
 ### Returned stack pointers
 
@@ -1451,7 +1889,14 @@ An INT3 ends normal control flow. The chained decoder can use the following PC a
 
 The verifier checks the stack depth for a resume with unchanged machine state. The breakpoint retains its trap exit and has no ordinary fallthrough edge. Only the resumed block can fall through into the existing CFG. The resulting fragment must pass the same SSA, relocation and encoding checks as the rest of the group. This analysis makes no prediction about debugger behavior.
 
+</details>
+
 ## Address-stable return-PC observers
+
+Some callees read the return address itself. Moving the caller changes that address even when every instruction keeps its relative offset.
+
+<details>
+<summary>Return addresses, cleanup ranges and shared frames</summary>
 
 A return-address observer can consume the actual bits of its caller's continuation. Preserving relative offsets alone cannot prove that this input is unchanged.
 
@@ -1491,7 +1936,14 @@ A reached, one-byte INT3 may immediately precede the final inline table area. Th
 
 When an open jump blocks disconnected-region verification, the diagnostic identifies up to 32 sites by original RVA and reports missing address, selector, predecessor or table evidence. It is diagnostic only and does not establish an edge.
 
+</details>
+
 ## Shared Win64 setup and call contracts
+
+The compiler checks where each register was saved and how the callee can affect the bytes that hold it.
+
+<details>
+<summary>Saved registers, nested calls and memory effects</summary>
 
 A register store can precede the allocation whose unwind offset records it. For straight-line version 1 setup, the compiler matches each store to an entry-relative slot and checks the final depth, saved register, effective offset and unwind order. A volatile copy of entry RSP may address the store. Re-entry into setup, an unaccounted instruction or a conflict with a saved slot invalidates the proof.
 
@@ -1616,7 +2068,12 @@ needs the independent no-stack-access check. The proof does not propagate
 the original pointer value or grant an alias exemption. Indirect calls
 cannot use it. No target is inferred from the shape of a call operand.
 
+</details>
+
 ## Win64 handler and probe variants
+
+<details>
+<summary>Handler recognition, probe variants and fixed-layout checks</summary>
 
 The handler verifier recognizes two sequences for computing the address of unwind data. They either add the image base into RCX or use an indexed load. Both must read the same frame fields, apply the recorded adjustment, restore RBX and transfer to a checked cookie comparison. The comparison and stack-limit probe may use the supported BND-prefixed branches and return. Each form requires an exact match including its branch displacements, with relative references checked against the mapped image.
 
@@ -1649,3 +2106,5 @@ For a recognized cleanup-only caller, the verifier can replay outgoing writes on
 For a bounded inline image-RVA switch, the verifier rebuilds the graph from the runtime entry with explicit case edges. The instruction partition must agree with the original layout. The audit checks the table load, any byte remap, every relocated case word including duplicates, and the preserved gap bytes. Each arm must discard the relocated jump register and overwrite the arithmetic flags before observing either difference. Detached roots and unbounded dispatches remain ineligible.
 
 The opaque-call retry first tries the original origin analysis. A failed walk can restart with fresh evidence and join individually checked local and unsaved home addresses. Multiple possible offsets cannot supply a memory address. When the alternatives are one known stack offset and a non-stack value, a pure read may record the possible stack interval in `paired_reads`. The original operand stays in SSA. This proof requires an opaque call barrier, excludes outstanding pointer spills at that read, and grants no definite write credit. A scalar MOVQ or MOVD from XMM can replace a stale integer pointer fact only if the walk has no vector load of a tracked pointer spill.
+
+</details>
