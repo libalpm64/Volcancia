@@ -1,10 +1,11 @@
 # Volcanica
 
-Volcanica is a Rust toolkit for analyzing and recompiling Windows x64 binaries. Its command-line tools and Rust SDK read PE files offline, so you can inspect a function, trace what it computes, and check whether it can move without running the binary.
+Volcanica is a binary analysis and IR framework for inspecting and recompiling Windows x64 binaries. It reads PE files offline through a CLI or SDK to inspect functions, trace computed values, and check whether code can be moved without running the binary.
 
-Volcanica is a research project. The code and its interfaces may change substantially.
+> [!WARNING]
+> Volcanica is a research project. The code and its interfaces may change substantially.
 
-## How it works
+## Demonstration 
 
 The [test program](tests/native/branch.S) exits a loop when a two-byte value reaches 256 or more. The counter supplies only the low byte.
 
@@ -14,15 +15,10 @@ The [test program](tests/native/branch.S) exits a loop when a two-byte value rea
 
 Volcanica traces each byte back to the instruction that wrote it. On the fourth pass a second instruction sets the high byte to 1. The counter is still 3, but the processor reads 259 and exits the loop.
 
-The [analysis guide](docs/analysis.md) follows the branch through the loop. The [backend guide](docs/backend-contract.md) explains how Volcanica checks whether the code can move or be recompiled.
+See the [analysis guide](docs/analysis.md) for the full loop trace and the [backend guide](docs/backend-contract.md) for details on code relocation and recompilation checks.
 
 ## Benchmarks
-
-Across 455 Windows x64 binaries, average SSA recompilation coverage rose from 53.78% at baseline to 71.64% in the previous run and 72.48% in the latest run. Each binary counts equally. The number that met the 90% goal grew from 18 to 49 to 54.
-
-Coverage measures how much eligible code the compiler accepted. Some ranges require [assumptions about callers or memory](docs/backend-contract.md). Counting bytes across the whole corpus gives larger binaries more weight. By that measure coverage rose from 67.39% to 76.64% to 76.93%.
-
-In the latest run, 230 binaries improved and 225 held steady. All previously accepted ranges kept the same output hash and classification.
+Volcanica has been evaluated across 455 Windows x64 binaries. Average SSA recompilation coverage is around 72%, with 54 binaries over 90%. This percentage measures the actual eligible code accepted by the compiler, including ranges that rely on assumptions about callers or memory.
 
 ## Language (in progress)
 
