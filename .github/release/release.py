@@ -130,12 +130,15 @@ def publish(version, archive, repo):
     require(run("git", "rev-parse", "HEAD") == os.environ["GITHUB_SHA"], "Checkout changed")
     require(set(run("git", "diff", "--name-only", "HEAD").splitlines()) == set(VERSION_FILES),
             "Unexpected changes to tracked files")
-    previous = run("git", "describe", "--tags", "--match", "v[0-9]*", "--abbrev=0")
-    changes = run("git", "log", "--no-merges", "--format=- %s (%h)", f"{previous}..HEAD")
-    notes = archive.parent / "notes.md"
+    tags = run("git", "tag", "--merged", "HEAD", "--list", "v*").splitlines()
+    previous = max((t for t in tags if FORMAT.fullmatch(t)), key=numbers, default=None)
+    history = f"{previous}..HEAD" if previous else "HEAD"
+    link = f"compare/{previous}...{tag}" if previous else f"commits/{tag}/"
     summary = HERE / f"{tag}.md"
-    notes.write_text((summary.read_text("utf-8").strip() if summary.exists() else changes) +
-                     f"\n\n[Full changelog](https://github.com/{repo}/compare/{previous}...{tag})\n",
+    changes = (summary.read_text("utf-8").strip() if summary.exists() else
+               run("git", "log", "-50", "--no-merges", "--format=- %s (%h)", history))
+    notes = archive.parent / "notes.md"
+    notes.write_text(changes + f"\n\n[Full changelog](https://github.com/{repo}/{link})\n",
                      encoding="utf-8")
     run("git", "config", "user.name", "github-actions[bot]")
     run("git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
