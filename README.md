@@ -18,7 +18,7 @@ Volcanica traces each byte back to the instruction that wrote it. On the fourth 
 See the [analysis guide](docs/analysis.md) for the full loop trace and the [backend guide](docs/backend-contract.md) for details on code relocation and recompilation checks.
 
 ## Benchmarks
-Volcanica has been evaluated across 455 Windows x64 binaries. Average SSA recompilation coverage is around 72%, with 54 binaries over 90%. This percentage measures the actual eligible code accepted by the compiler, including ranges that rely on assumptions about callers or memory.
+Volcanica has been evaluated across 455 Windows x64 binaries. Average SSA recompilation coverage is around 75%, with 54 binaries over 90%. This percentage measures the actual eligible code accepted by the compiler, including ranges that rely on assumptions about callers or memory.
 
 ## Language (in progress)
 
