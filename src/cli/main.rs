@@ -15,7 +15,9 @@ mod lift_cli;
 mod pass;
 mod query;
 mod recovery;
+mod script;
 mod stack;
+mod strict;
 mod structural;
 mod survey;
 
@@ -53,6 +55,8 @@ enum Command {
     Eval(eval::Options),
     /// Compile a scalar formula to an offline x64 listing and verify its return.
     Compile(compile::Options),
+    /// Verify a typed source model against its re-lifted x64 listing without writing an object.
+    Verify(compile::Verify),
     /// Build standalone program files in parallel and reuse verified objects.
     Build(build::Options),
     /// Explain a register or write offline, optionally with saved checkout evidence.
@@ -90,13 +94,56 @@ fn label(map: &ImageMap, start: u32) -> String {
     }
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().command {
+fn main() -> Result<std::process::ExitCode> {
+    let command = Cli::parse().command;
+    let diagnostics = match &command {
+        Command::Eval(options) => options.json,
+        Command::Compile(options) => options.json,
+        Command::Verify(options) => options.json,
+        _ => false,
+    };
+    match run(command) {
+        Ok(()) => Ok(std::process::ExitCode::SUCCESS),
+        Err(error) if error.is::<volcanica::ir::BudgetExceeded>() => {
+            if diagnostics {
+                let stop = error
+                    .downcast_ref::<volcanica::ir::BudgetExceeded>()
+                    .unwrap();
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "schema":"volcanica.diagnostic.v1","status":"incomplete",
+                        "reason":"budget_exceeded","budget":stop,
+                        "errors":error.chain().map(ToString::to_string).collect::<Vec<_>>(),
+                    })
+                );
+            } else {
+                eprintln!("{error:#}");
+            }
+            Ok(std::process::ExitCode::from(3))
+        }
+        Err(error) if diagnostics => {
+            let errors: Vec<_> = error.chain().map(ToString::to_string).collect();
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "schema": "volcanica.diagnostic.v1", "status": "failed", "errors": errors
+                })
+            );
+            Ok(std::process::ExitCode::FAILURE)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn run(command: Command) -> Result<()> {
+    match command {
         Command::Ir(options) => lift_cli::run(options),
         Command::Query(options) => query::run(options),
         Command::Pass(options) => pass::run(options),
         Command::Eval(options) => eval::run(options),
         Command::Compile(options) => compile::run(options),
+        Command::Verify(options) => compile::verify(options),
         Command::Build(options) => build::run(options),
         Command::Investigate(options) => investigate_cli::run(options),
         Command::Recovery(options) => recovery::run(options),

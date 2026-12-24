@@ -926,6 +926,11 @@ impl<'a> Analyzer<'a> {
                 self.walk_from(candidate.range, candidate.origin, None, &roots, budget)
             }
         };
+        self.classify_edges(&mut graph, index);
+        Ok(graph)
+    }
+
+    fn classify_edges(&self, graph: &mut Graph, index: &Discovery) {
         for edge in graph.blocks.iter_mut().flat_map(|b| &mut b.edges) {
             if matches!(
                 edge.resolution,
@@ -937,6 +942,41 @@ impl<'a> Analyzer<'a> {
                 edge.target_owner_rva = owner;
             }
         }
+    }
+
+    /// Retry a single runtime entry with exact-slot effects. Newly decoded
+    /// calls never become witnesses for a different function or a sibling.
+    pub fn relocation_graph(&self, entry: u32) -> Result<Graph> {
+        let row = self
+            .map
+            .lookup(entry)
+            .filter(|r| r.range.begin_rva == entry)
+            .context("missing relocation entry")?;
+        anyhow::ensure!(
+            row.unwind
+                .as_ref()
+                .is_some_and(|u| u.chain.is_none() && u.handler_rva.is_none()),
+            "open relocation owner"
+        );
+        let index = self.discovery()?;
+        let mut graph = Graph {
+            range: row.range.into(),
+            origin: Origin::Runtime,
+            exception: None,
+            blocks: vec![],
+            issues: vec![],
+            unvisited: vec![],
+        };
+        let bytes = self.pe.code(entry, row.range.end_rva)?;
+        graph.walk(
+            bytes,
+            &self.map,
+            Some(index),
+            &BTreeSet::new(),
+            SURVEY_INSTRUCTIONS,
+            x64::decode_slot,
+        );
+        self.classify_edges(&mut graph, index);
         Ok(graph)
     }
 
@@ -962,7 +1002,7 @@ impl<'a> Analyzer<'a> {
             unvisited: vec![],
         };
         match self.pe.code(range.begin_rva, range.end_rva) {
-            Ok(bytes) => graph.walk(bytes, &self.map, index, targets, budget),
+            Ok(bytes) => graph.walk(bytes, &self.map, index, targets, budget, x64::decode_typed),
             Err(e) => {
                 graph.issues.push(Issue {
                     at_rva: range.begin_rva,
@@ -1179,6 +1219,7 @@ impl Graph {
         index: Option<&Discovery>,
         targets: &BTreeSet<u32>,
         budget: usize,
+        decode: fn(&[u8], u32) -> Result<Decoded>,
     ) {
         let start = self.range.begin_rva;
         let end = self.range.end_rva;
@@ -1209,7 +1250,7 @@ impl Graph {
                 continue;
             }
             let offset = (at - start) as usize;
-            let inst = match x64::decode_typed(&bytes[offset..], at) {
+            let inst = match decode(&bytes[offset..], at) {
                 Ok(inst) => inst,
                 Err(error) => {
                     self.issues.push(Issue {

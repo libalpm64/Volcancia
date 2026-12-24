@@ -302,10 +302,8 @@ fn lower(
     let stub = independent && graph.origin == cfg::Origin::ImportThunk;
     let mut inherited = false;
     let mut setup = None;
-    let leaf = independent
-        && !stub
-        && graph.origin != cfg::Origin::Runtime
-        && independent::frameless(a, graph, true);
+    // compile_bound checks discovery and the empty frame before lowering.
+    let leaf = independent && !stub && graph.origin != cfg::Origin::Runtime;
     let frame = if leaf {
         Frame::decode(std::iter::empty(), 0)?
     } else if stub {

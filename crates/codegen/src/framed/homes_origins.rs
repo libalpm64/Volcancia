@@ -491,6 +491,29 @@ fn transfer(
     if i.mnemonic == "nop" {
         return Ok(());
     }
+    if i.mnemonic == "out" {
+        ensure!(
+            state[0] == Origin::Other && state[2] == Origin::Other,
+            "stack pointer in port write"
+        );
+        return Ok(());
+    }
+    if i.reads_processor_pair() || i.mnemonic == "wrmsr" {
+        ensure!(
+            i.mnemonic == "rdtsc" || state[1] == Origin::Other,
+            "stack selector in processor operation"
+        );
+        if i.reads_processor_pair() {
+            state[0] = Origin::Other;
+            state[2] = Origin::Other;
+        } else {
+            ensure!(
+                state[0] == Origin::Other && state[2] == Origin::Other,
+                "stack pointer in processor write"
+            );
+        }
+        return Ok(());
+    }
     let mut derived = None;
     for (n, &op) in i.operands.iter().enumerate() {
         let at = if vectors.extended

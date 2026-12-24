@@ -404,6 +404,16 @@ fn interior_gap(start: u32, end: u32, gap: &cfg::Span) -> bool {
     start < gap.begin_rva && gap.begin_rva < gap.end_rva && gap.end_rva < end
 }
 
+fn recursive_call(i: &Decoded, entry: u32) -> bool {
+    i.flow == Flow::Call
+        && i.mnemonic == "call"
+        && i.len == 5
+        && i.modifier.is_none()
+        && matches!(i.operands.as_slice(),
+            [Operand::Relative { encoded_bits: 32, target_rva, .. }]
+                if *target_rva == i64::from(entry))
+}
+
 // Verify the inverse mapping independently of the slot encoder. This only
 // certifies instruction and control correspondence. The caller still has
 // to establish every stack, alias, ABI and call obligation.
@@ -524,7 +534,7 @@ pub(super) fn verify_relocation(
         let next = offset + usize::from(i.len);
         let bytes = out.bytes.get(offset..next).context("short relocation")?;
         let original = &raw[offset..next];
-        let moved = volcanica_x64::decode_typed(bytes, pc + delta)?;
+        let moved = volcanica_x64::decode_slot(bytes, pc + delta)?;
         let mut expected = i.clone();
         let mut fixup = None;
         if let Some(table) = loads.remove(&pc) {
@@ -543,7 +553,11 @@ pub(super) fn verify_relocation(
                     encoded_bits,
                 } => {
                     let target = u32::try_from(*target_rva)?;
-                    if i.flow == Flow::Call
+                    if recursive_call(i, start) {
+                        // verify_links checked the fresh call frame and continuation.
+                        // Moving both ends leaves the entire rel32 instruction unchanged.
+                        *target_rva = i64::from(out.begin_rva);
+                    } else if i.flow == Flow::Call
                         || (i.flow == Flow::Jump && !ssa.blocks.contains_key(&target))
                     {
                         ensure!(
@@ -635,6 +649,8 @@ impl RangeCompiler<'_, '_> {
         let layout = image.fixed_layout(row.begin_rva).or_else(|err| {
             if err.to_string().contains("unverified landing call") {
                 image.relocated_calls(row.begin_rva)
+            } else if err.to_string() == "incomplete decode" {
+                image.relocated_slots(row.begin_rva)
             } else {
                 Err(err)
             }
@@ -679,10 +695,16 @@ impl RangeCompiler<'_, '_> {
             "grouped relocation"
         );
         let mut layout = self.relocation_layout(row.range)?;
-        layout.relocated_word_repeat = true;
+        layout.relocated_forms = true;
         let g = layout.graph();
         let u = row.unwind.as_ref().context("missing unwind")?;
         let f = super::fixed::lift_relocated(g)?;
+        let setup = if layout.has_region_roots() {
+            None
+        } else {
+            homes::physical_setup(g, u)
+        };
+        let u = setup.as_ref().unwrap_or(u);
         let (_, _, frame) = self.emit_regions(
             &layout,
             &f.blocks,

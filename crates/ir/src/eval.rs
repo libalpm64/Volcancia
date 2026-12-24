@@ -216,6 +216,10 @@ pub(super) fn eval(d: &Definition, slots: &[(Type, Bits)]) -> Bits {
         | Op::Store { .. }
         | Op::Prefetch { .. }
         | Op::LFence
+        | Op::SystemBarrier { .. }
+        | Op::ProcessorRead { .. }
+        | Op::ProcessorWrite { .. }
+        | Op::PortIo { .. }
         | Op::ProcessorQuery { .. } => Bits::default(),
         Op::Constant { bits } => exact(bits),
         Op::Undefined => Bits::default(),
@@ -634,7 +638,12 @@ impl Runner<'_, '_> {
                 if let Some(trace) = self.root.as_deref_mut() {
                     trace.incomplete = Some((at, "step_limit"));
                 }
-                bail!("step limit {} exhausted at block {at:#x}", self.limit);
+                return Err(super::BudgetExceeded {
+                    resource: "IR step limit",
+                    limit: self.limit,
+                    location: format!("block {at:#x}"),
+                }
+                .into());
             }
             self.steps += cost;
             *self.visits.entry(at).or_insert(0) += 1;
@@ -668,7 +677,14 @@ impl Runner<'_, '_> {
                                     .context("unknown active vector address")?
                                     .checked_add(u64::from(lane * 8 + k))
                                     .context("vector access wraps")?;
-                                ensure!(self.steps < self.limit, "masked vector step limit");
+                                if self.steps >= self.limit {
+                                    return Err(super::BudgetExceeded {
+                                        resource: "IR step limit",
+                                        limit: self.limit,
+                                        location: format!("masked vector at address {at:#x}"),
+                                    }
+                                    .into());
+                                }
                                 self.steps += 1;
                                 self.access(d.rva, at, Type::I8, store.then(|| get(data).byte(k)))?
                             } else {
@@ -693,7 +709,14 @@ impl Runner<'_, '_> {
                         let cost = n
                             .checked_mul(if copy { 2 } else { 1 })
                             .context("REP step overflow")?;
-                        ensure!(cost <= self.limit - self.steps, "REP step limit");
+                        if cost > self.limit - self.steps {
+                            return Err(super::BudgetExceeded {
+                                resource: "IR step limit",
+                                limit: self.limit,
+                                location: format!("REP at block {at:#x}"),
+                            }
+                            .into());
+                        }
                         self.steps += cost;
                         if n != 0 {
                             let stride = u64::from(element.bits() / 8);
@@ -746,6 +769,33 @@ impl Runner<'_, '_> {
                         }
                         Bits::default()
                     }
+                    Op::ProcessorRead { source, selector } => {
+                        if let Some(h) = self.trace.as_deref_mut() {
+                            h.update([11, source as u8]);
+                            h.update(d.rva.to_le_bytes());
+                            if let Some(id) = selector {
+                                let bits = slots[id.0 as usize].1;
+                                h.update((bits.value & bits.known).to_le_bytes());
+                                h.update(bits.known.to_le_bytes());
+                            }
+                        }
+                        Bits::default()
+                    }
+                    Op::ProcessorWrite { .. } => {
+                        bail!("external processor state required at {:#x}", d.rva)
+                    }
+                    Op::PortIo { port, output } => {
+                        if let Some(h) = self.trace.as_deref_mut() {
+                            h.update([9, d.ty.bits(), u8::from(output.is_some())]);
+                            h.update(d.rva.to_le_bytes());
+                            for id in [port].into_iter().chain(output) {
+                                let bits = slots[id.0 as usize].1;
+                                h.update((bits.value & bits.known).to_le_bytes());
+                                h.update(bits.known.to_le_bytes());
+                            }
+                        }
+                        Bits::default()
+                    }
                     Op::ProcessorQuery {
                         leaf,
                         selector,
@@ -759,6 +809,21 @@ impl Runner<'_, '_> {
                                 h.update((bits.value & bits.known).to_le_bytes());
                                 h.update(bits.known.to_le_bytes());
                             }
+                        }
+                        Bits::default()
+                    }
+                    Op::SystemBarrier { kind } => {
+                        ensure!(
+                            matches!(
+                                kind,
+                                super::SystemBarrier::StoreFence | super::SystemBarrier::FullFence
+                            ),
+                            "external processor state required at {:#x}",
+                            d.rva
+                        );
+                        if let Some(h) = self.trace.as_deref_mut() {
+                            h.update([10, kind as u8]);
+                            h.update(d.rva.to_le_bytes());
                         }
                         Bits::default()
                     }
@@ -797,7 +862,8 @@ impl Runner<'_, '_> {
                             _ => None,
                         };
                         let span = match range {
-                            super::RangeTag::VectorStart => 16u8,
+                            super::RangeTag::VectorStart
+                            | super::RangeTag::StreamingVectorStart => 16u8,
                             super::RangeTag::Vector256Start => 32,
                             super::RangeTag::Vector512Start => 64,
                             _ => 0,
@@ -817,6 +883,16 @@ impl Runner<'_, '_> {
                                     .require_writable(address, span)
                                     .with_context(context)?;
                             }
+                        }
+                        if matches!(
+                            range,
+                            super::RangeTag::Streaming | super::RangeTag::StreamingVectorStart
+                        ) && let Some(h) = self.trace.as_deref_mut()
+                        {
+                            h.update([
+                                12,
+                                u8::from(range == super::RangeTag::StreamingVectorStart),
+                            ]);
                         }
                         if let super::RangeTag::Atomic(kind) = range
                             && let Some(h) = self.trace.as_deref_mut()

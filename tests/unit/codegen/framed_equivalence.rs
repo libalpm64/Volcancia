@@ -46,6 +46,137 @@ fn query_patterns_read_selectors_before_zero_extending_outputs() {
 }
 
 #[test]
+fn processor_reads_split_one_sample_and_preserve_order() {
+    use volcanica_ir::{Location, Op, Type, lowering};
+    use volcanica_x64::{decode_slot, encode::encode};
+    for opcode in [0x31, 0x32, 0x33] {
+        let bytes = [0x0f, opcode];
+        let i = decode_slot(&bytes, 0).unwrap();
+        assert_eq!(encode(&i).unwrap().bytes, bytes);
+        let p = lowering::pattern(0, &i, false).unwrap();
+        let mut effects = p.definitions.iter().filter(|d| d.op.is_memory_effect());
+        let sample = effects.next().unwrap();
+        assert!(effects.next().is_none());
+        assert_eq!(sample.ty, Type::I64);
+        assert!(
+            matches!(sample.op,Op::ProcessorRead{source,selector} if source.mnemonic()==i.mnemonic && selector.is_some()==(opcode!=0x31))
+        );
+        for (loc, shift) in [(Location::Rax, 0), (Location::Rdx, 32)] {
+            let result = p.results[&loc];
+            let d = p.definitions.iter().find(|d| d.value == result).unwrap();
+            let Op::Extend {
+                source: part,
+                signed: false,
+            } = d.op
+            else {
+                panic!("missing zero extension")
+            };
+            assert!(p.definitions.iter().any(|d| d.value==part && matches!(d.op,Op::Extract{source,offset} if offset==shift && source==sample.value)));
+        }
+    }
+    let write = decode_slot(&[0x0f, 0x30], 0).unwrap();
+    let p = lowering::pattern(0, &write, false).unwrap();
+    assert!(p.results.is_empty());
+    assert!(
+        p.definitions
+            .iter()
+            .any(|d| matches!(d.op, Op::ProcessorWrite { .. }) && d.op.is_memory_effect())
+    );
+    assert_eq!(p.params.len(), 3);
+    for bytes in [[0x66, 0x0f, 0x32], [0xf0, 0x0f, 0x30], [0x48, 0x0f, 0x33]] {
+        assert!(decode_slot(&bytes, 0).is_err());
+    }
+}
+
+#[test]
+fn slot_effects_round_trip_without_seeding_discovery() {
+    use volcanica_ir::{Op, RangeTag, Type, lowering};
+    use volcanica_x64::{decode_slot, decode_typed, encode::encode};
+
+    for (bytes, width) in [
+        (&[0xec][..], Type::I8),
+        (&[0x66, 0xed], Type::I16),
+        (&[0xed], Type::I32),
+        (&[0xee], Type::I8),
+        (&[0x66, 0xef], Type::I16),
+        (&[0xef], Type::I32),
+    ] {
+        assert!(decode_typed(bytes, 0).is_err());
+        let i = decode_slot(bytes, 0).unwrap();
+        assert_eq!(encode(&i).unwrap().bytes, bytes);
+        let p = lowering::pattern(0, &i, false).unwrap();
+        let mut effects = p.definitions.iter().filter(|d| d.op.is_memory_effect());
+        let d = effects.next().unwrap();
+        assert_eq!(d.ty, width);
+        assert!(
+            matches!(d.op,Op::PortIo {output,..} if output.is_some()==(bytes.last().unwrap() >= &0xee))
+        );
+        assert!(effects.next().is_none());
+        assert_eq!(p.results.is_empty(), i.mnemonic == "out");
+    }
+    for bytes in [
+        &[0x0f, 0xc3, 0x11][..],
+        &[0x4c, 0x0f, 0xc3, 0x49, 8],
+        &[0x66, 0x0f, 0xe7, 0x01],
+        &[0x0f, 0x2b, 0x01],
+        &[0x66, 0x0f, 0x2b, 0x01],
+    ] {
+        assert!(decode_typed(bytes, 0).is_err());
+        let i = decode_slot(bytes, 0).unwrap();
+        assert_eq!(encode(&i).unwrap().bytes, bytes);
+        let p = lowering::pattern(0, &i, false).unwrap();
+        let stores: Vec<_> = p
+            .definitions
+            .iter()
+            .filter_map(|d| match d.op {
+                Op::Store {
+                    alignment, range, ..
+                } => Some((alignment, range)),
+                _ => None,
+            })
+            .collect();
+        if i.mnemonic == "movnti" {
+            assert_eq!(stores, [(1, RangeTag::Streaming)]);
+        } else {
+            assert_eq!(
+                stores,
+                [
+                    (16, RangeTag::StreamingVectorStart),
+                    (1, RangeTag::Streaming)
+                ]
+            );
+        }
+    }
+    for bytes in [
+        &[0x0f, 0xae, 0xf8][..],
+        &[0x0f, 0xae, 0xf0],
+        &[0xf4],
+        &[0xfa],
+        &[0xfb],
+    ] {
+        let i = decode_slot(bytes, 0).unwrap();
+        assert_eq!(encode(&i).unwrap().bytes, bytes);
+        let p = lowering::pattern(0, &i, false).unwrap();
+        assert!(
+            p.definitions
+                .iter()
+                .any(|d| matches!(d.op,Op::SystemBarrier {kind} if kind.mnemonic()==i.mnemonic))
+        );
+    }
+    for bytes in [
+        &[0x0f, 0xc3, 0xc1][..],
+        &[0x66, 0x0f, 0xe7, 0xc1],
+        &[0x0f, 0x2b, 0xc1],
+        &[0x66, 0xec],
+        &[0x48, 0xef],
+        &[0xf0, 0xed],
+        &[0xf3, 0xf4],
+    ] {
+        assert!(decode_slot(bytes, 0).is_err(), "{bytes:x?}");
+    }
+}
+
+#[test]
 fn only_relocated_traces_can_end_in_exact_ud2() {
     let decode = |b: &[u8]| volcanica_x64::decode_typed(b, 0x1000).unwrap();
     let fault = decode(&[0x0f, 0x0b]);
@@ -54,11 +185,40 @@ fn only_relocated_traces_can_end_in_exact_ud2() {
         Some(&[0x0f, 0x0b][..])
     );
     assert_eq!(fixed::terminal_encoding(&fault, false), None);
-    assert_eq!(fixed::terminal_encoding(&decode(&[0xcd, 0x29]), true), None);
+    assert_eq!(
+        fixed::terminal_encoding(&decode(&[0xcd, 0x29]), false),
+        None
+    );
     assert_eq!(
         fixed::terminal_encoding(&decode(&[0xcc]), false),
         Some(&[0xcc][..])
     );
+}
+
+#[test]
+fn relocated_fast_fail_requires_an_exact_vector_and_encoding() {
+    for vector in 0..=u8::MAX {
+        let instruction = volcanica_x64::decode_typed(&[0xcd, vector], 0x1000).unwrap();
+        assert_eq!(
+            fixed::terminal_encoding(&instruction, true),
+            (vector == 0x29).then_some(&[0xcd, 0x29][..])
+        );
+        assert_eq!(fixed::terminal_encoding(&instruction, false), None);
+    }
+    let mut malformed = volcanica_x64::decode_typed(&[0xcd, 0x29], 0x1000).unwrap();
+    malformed.len = 3;
+    assert_eq!(fixed::terminal_encoding(&malformed, true), None);
+}
+
+#[test]
+fn recursion_rebases_only_an_exact_call_to_the_entry() {
+    let call = volcanica_x64::decode_typed(&[0xe8, 0xeb, 0xff, 0xff, 0xff], 0x1010).unwrap();
+    assert!(recursive_call(&call, 0x1000));
+    assert!(!recursive_call(&call, 0x0fff));
+    let jump = volcanica_x64::decode_typed(&[0xe9, 0xeb, 0xff, 0xff, 0xff], 0x1010).unwrap();
+    assert!(!recursive_call(&jump, 0x1000));
+    let indirect = volcanica_x64::decode_typed(&[0xff, 0xd0], 0x1010).unwrap();
+    assert!(!recursive_call(&indirect, 0x1000));
 }
 
 #[test]

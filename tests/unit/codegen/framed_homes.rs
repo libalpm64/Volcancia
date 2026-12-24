@@ -2,6 +2,37 @@ use super::*;
 use volcanica_x64::decode_typed;
 
 #[test]
+fn cleanup_state_uses_the_completed_frame_coordinates() {
+    let frame = Frame {
+        allocation: 56,
+        saved: vec![],
+        frame_pointer: Some(-16),
+        frame_offset: 0,
+        prologue: vec![],
+    };
+    let state = |address: &[u8], value: u8| {
+        let mut bytes = address.to_vec();
+        bytes.extend([value, 0xff, 0xff, 0xff]);
+        decode_typed(&bytes, 0).unwrap()
+    };
+    let rsp = state(&[0x48, 0xc7, 0x44, 0x24, 40], 0xfe);
+    let rbp = state(&[0x48, 0xc7, 0x45, 0], 0xfe);
+    let alias = state(&[0x48, 0xc7, 0x40, 0xf0], 0xfe);
+    for i in [&rsp, &rbp] {
+        assert!(cleanup_state(i, &frame, 40, None));
+        assert!(!cleanup_state(i, &frame, 48, None));
+    }
+    assert!(cleanup_state(&alias, &frame, 40, Some("rax")));
+    assert!(!cleanup_state(&alias, &frame, 40, None));
+    assert!(!cleanup_state(
+        &state(&[0x48, 0xc7, 0x45, 0], 0xff),
+        &frame,
+        40,
+        None
+    ));
+}
+
+#[test]
 fn c_dispatch_cannot_protect_or_resume_inside_setup() {
     let range = cfg::ProtectedRange {
         start_offset: 12,
@@ -182,6 +213,18 @@ fn processor_queries_have_distinct_implicit_writes() {
     assert_eq!(writes(&decode_typed(&[0x0f, 0x01, 0xd0], 0).unwrap()), 0x5);
     assert_eq!(writes(&decode_typed(&[0x90], 0).unwrap()), 0);
 }
+#[test]
+fn trailing_initialization_stays_within_the_allocated_frame() {
+    let store = decode_typed(&[0x48, 0x89, 0x44, 0x24, 0x18], 0).unwrap();
+    assert!(initialization(&store, 32, false));
+    assert!(!initialization(&store, 31, false));
+    let base = decode_typed(&[0x48, 0x8d, 0x6a, 0x10], 0).unwrap();
+    assert!(initialization(&base, 32, true));
+    assert!(!initialization(&base, 32, false));
+    let adjust = decode_typed(&[0x48, 0x83, 0xec, 8], 0).unwrap();
+    assert!(!initialization(&adjust, 32, true));
+}
+
 #[test]
 fn working_base_requires_full_width_stack_copy() {
     assert!(copies_stack_base(

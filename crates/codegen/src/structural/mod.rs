@@ -191,9 +191,36 @@ fn liveness(g: &Graph) -> Result<Vec<Live>> {
     Ok(live)
 }
 
+// A relocated slot can preserve redundant prefixes only when the
+// independent encoding and the final decode agree with the source.
+fn relocated_form(d: &Decoded) -> Option<Vec<u8>> {
+    let bytes = match d.mnemonic {
+        "nop" if (3..=4).contains(&d.len) => {
+            let mut bytes = vec![0x66; usize::from(d.len) - 1];
+            bytes.push(0x90);
+            bytes
+        }
+        "push" | "pop" => {
+            let mut bytes = encode::prefixed_stack_register(d).ok()?.bytes;
+            bytes[0] = 0x48;
+            bytes
+        }
+        _ if d.repeat_width() == Some(2) => {
+            let mut bytes = encode::encode(d).ok()?.bytes;
+            if !bytes.starts_with(&[0xf3, 0x66]) {
+                return None;
+            }
+            bytes.swap(0, 1);
+            bytes
+        }
+        _ => return None,
+    };
+    (decode_typed(&bytes, 0).ok()? == *d).then_some(bytes)
+}
+
 // Keep landing-only imports out of ordinary discovery. Require an exact
 // RIP-relative import thunk, not a name near the target or an arbitrary jump.
-fn thunk(a: &Analyzer<'_>, rva: u32) -> Option<u32> {
+pub(crate) fn thunk(a: &Analyzer<'_>, rva: u32) -> Option<u32> {
     let end = rva.checked_add(6)?;
     let bytes = a.code_bytes(rva, end).ok()?;
     if !bytes.starts_with(&[0xff, 0x25]) {
@@ -289,7 +316,7 @@ pub struct LandingEvidence {
 #[derive(Serialize, Debug)]
 pub struct StructuralIr<'data> {
     #[serde(skip)]
-    pub(crate) relocated_word_repeat: bool,
+    pub(crate) relocated_forms: bool,
     #[serde(skip)]
     unwind_spans: Vec<std::ops::Range<usize>>,
     graph: Graph,
@@ -884,7 +911,7 @@ impl<'a, 'data> Image<'a, 'data> {
             None,
             BTreeMap::new(),
         )?;
-        layout.relocated_word_repeat = true;
+        layout.relocated_forms = true;
         Ok((layout, resumes))
     }
 
@@ -1078,6 +1105,48 @@ impl<'a, 'data> Image<'a, 'data> {
         self.finish_with_cookie(entry, walk, mode, None, None, &[])
     }
 
+    pub(crate) fn slot_layout(&self, entry: u32) -> Result<StructuralIr<'data>> {
+        self.slot_graph(entry, Landings::Fixed)
+    }
+
+    pub(crate) fn relocated_slots(&self, entry: u32) -> Result<StructuralIr<'data>> {
+        self.slot_graph(entry, Landings::Relocated)
+    }
+
+    fn slot_graph(&self, entry: u32, mode: Landings) -> Result<StructuralIr<'data>> {
+        let graph = self.analyzer.relocation_graph(entry)?;
+        let end = graph.range.end_rva;
+        ensure!(
+            graph.issues.is_empty()
+                && !graph.blocks.is_empty()
+                && graph
+                    .instructions()
+                    .any(|l| l.instruction.is_system_effect() || l.instruction.is_streaming_store())
+                && !self.findings.contains(&entry)
+                && !self
+                    .fields
+                    .range(entry.saturating_sub(7)..end)
+                    .any(|(&r, &w)| r + w > entry),
+            "incomplete slot layout"
+        );
+        ensure!(
+            self.handlers.table(&graph)?.is_none(),
+            "unexpected slot handler"
+        );
+        let walk = Walk {
+            graph,
+            exception_table: None,
+            roots: Default::default(),
+            protected_calls: Default::default(),
+            disconnected: Default::default(),
+            table_roots: Default::default(),
+            open_tables: Default::default(),
+            bounded_sites: Default::default(),
+            dispatch_proofs: Default::default(),
+        };
+        self.finish_with_cookie(entry, walk, mode, None, None, &[])
+    }
+
     pub(crate) fn relocated_calls(&self, entry: u32) -> Result<StructuralIr<'data>> {
         let walk = self.walk(entry, false)?;
         ensure!(
@@ -1158,11 +1227,12 @@ impl<'a, 'data> Image<'a, 'data> {
                             .or_else(|| self.forwarded_landing(entry, pc))
                             .or_else(|| {
                                 if mode == Landings::Relocated && edge.kind == EdgeKind::Call {
-                                    if handler.is_some() {
+                                    let packed = if handler.is_some() {
                                         self.isolated_call(entry, pc)
                                     } else {
                                         self.packed_call(entry, pc)
-                                    }
+                                    };
+                                    packed.or_else(|| self.padded_call(entry, pc))
                                 } else {
                                     None
                                 }
@@ -1255,7 +1325,7 @@ impl<'a, 'data> Image<'a, 'data> {
         let original = a.code_bytes(entry, end)?;
         let live = liveness(&graph)?;
         Ok(StructuralIr {
-            relocated_word_repeat: false,
+            relocated_forms: false,
             unwind_spans,
             exception_table,
             landing_import_slots,
@@ -1658,20 +1728,10 @@ impl StructuralIr<'_> {
                     Some(moved.bytes)
                 });
             let encoded = encoded.or_else(|| {
-                if !self.relocated_word_repeat
-                    || selected.is_none()
-                    || delta == 0
-                    || d.repeat_width() != Some(2)
-                {
+                if !self.relocated_forms || selected.is_none() || delta == 0 || desired != *d {
                     return None;
                 }
-                // The assembler can place operand-size before REP. Verify the
-                // independent encoding with only that prefix permutation.
-                let mut bytes = encode::encode(d).ok()?.bytes;
-                if !bytes.starts_with(&[0xf3, 0x66]) {
-                    return None;
-                }
-                bytes.swap(0, 1);
+                let bytes = relocated_form(d)?;
                 (bytes == self.original[offset..offset + len as usize]).then_some(bytes)
             });
             if let Some((value, bits)) = fixup {
@@ -1695,7 +1755,7 @@ impl StructuralIr<'_> {
                 out.retained += 1;
             }
             ensure!(
-                decode_typed(dst, new_pc)? == desired,
+                volcanica_x64::decode_slot(dst, new_pc)? == desired,
                 "relocated instruction mismatch at {pc:#x}"
             );
             covered += len;

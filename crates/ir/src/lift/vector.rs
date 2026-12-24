@@ -441,7 +441,10 @@ impl Builder {
 
     pub(super) fn packed(&mut self, name: &str, dst: Operand, src: Operand) -> Result<()> {
         let xor = matches!(name, "pxor" | "xorps" | "xorpd");
-        let alignment = if xor || matches!(name, "movdqa" | "movaps" | "movapd" | "paddd" | "paddq")
+        let streaming = matches!(name, "movntps" | "movntpd" | "movntdq");
+        let alignment = if streaming
+            || xor
+            || matches!(name, "movdqa" | "movaps" | "movapd" | "paddd" | "paddq")
         {
             16
         } else {
@@ -499,16 +502,26 @@ impl Builder {
                     address,
                     source: lo,
                     alignment,
-                    range: RangeTag::VectorStart,
+                    range: if streaming {
+                        RangeTag::StreamingVectorStart
+                    } else {
+                        RangeTag::VectorStart
+                    },
                 },
             );
-            self.write_place(
-                Place::Memory {
+            self.emit(
+                I64,
+                Op::Store {
                     address: upper,
-                    ty: I64,
+                    source: hi,
+                    alignment: 1,
+                    range: if streaming {
+                        RangeTag::Streaming
+                    } else {
+                        RangeTag::ProgramVisible
+                    },
                 },
-                hi,
-            )?;
+            );
         }
         Ok(())
     }

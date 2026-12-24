@@ -81,7 +81,7 @@ pub(super) fn analyze(p: &Procedure) -> Result<Vec<Plan>> {
     let mut edges = vec![];
     for (i, s) in p.statements.iter().enumerate() {
         edges.push(match s {
-            Statement::Return(_) => vec![],
+            Statement::Return(_) | Statement::Trap { .. } => vec![],
             Statement::Branch { otherwise, .. } => vec![i + 1, *otherwise],
             Statement::Jump(to) => vec![*to],
             Statement::Map { .. }

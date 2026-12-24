@@ -73,7 +73,7 @@ impl<'a> Parser<'a> {
         if let Expr::Literal(n) = &self.nodes[id].expr {
             let index = n.as_u64().context("array index must be unsigned")?;
             ensure!(
-                index < a.length as u64,
+                a.buffer.is_some() || index < a.length as u64,
                 "index {index} out of bounds for {} (length {})",
                 a.name,
                 a.length
@@ -154,6 +154,7 @@ impl<'a> Parser<'a> {
         self.arrays.flush(f);
         let array = f.arrays.len();
         let info = Array {
+            buffer: None,
             vector,
             name: key.to_owned(),
             ty,
@@ -250,6 +251,14 @@ impl<'a> Parser<'a> {
                 ),
                 expr => expr,
             };
+            // Byte loads are zero-extended into a word slot by the backend.
+            if node.ty == Type::U8 {
+                ensure!(
+                    matches!(node.expr, Expr::Symbol(_)),
+                    "extend a loaded byte before arithmetic"
+                );
+                node.ty = Type::U32;
+            }
             node.ty = node.ty.word_bits();
             map.insert(id, nodes.len());
             nodes.push(node);
@@ -309,7 +318,36 @@ impl<'a> Parser<'a> {
                 Ok((n, y))
             }
             _ => {
-                let (ty, test, left, right) = self.comparison(id)?;
+                // Materialize composite scalar operands at the branch, preserving
+                // short circuit order. Pending reads are already in source order.
+                let (ty, test, left, right) = match self.comparison(id) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let Expr::Binary(op, l, r) = self.nodes[id].expr else {
+                            return Err(err);
+                        };
+                        let test = match op {
+                            Binary::Equal => Test::Eq,
+                            Binary::Different => Test::Ne,
+                            Binary::Less => Test::Lt,
+                            Binary::AtMost => Test::Le,
+                            Binary::Greater => Test::Gt,
+                            Binary::AtLeast => Test::Ge,
+                            _ => return Err(err),
+                        };
+                        ensure!(
+                            self.arrays.pending.is_empty(),
+                            "bind the computed array value before comparing it"
+                        );
+                        self.arrays.base = f.slots.len();
+                        (
+                            word(self.nodes[l].ty)?,
+                            test,
+                            self.materialize(l)?,
+                            self.materialize(r)?,
+                        )
+                    }
+                };
                 let needed = [left, right]
                     .iter()
                     .filter_map(|a| match a {
@@ -420,7 +458,7 @@ impl<'a> Parser<'a> {
         if let Some(ty) = expected {
             id = self.coerce(id, ty)?;
         }
-        let ty = word(self.nodes[id].ty)?;
+        let ty = self.nodes[id].ty;
         // A whole right-hand-side load can go directly to the destination.
         if let Expr::Param(slot) = self.nodes[id].expr
             && slot >= self.arrays.base
@@ -429,7 +467,7 @@ impl<'a> Parser<'a> {
         {
             return Ok((value, ty));
         }
-        Ok((self.project(id)?, ty))
+        Ok((self.project(id)?, word(ty)?))
     }
 
     fn set_target(f: &mut Procedure, at: usize) {
@@ -457,6 +495,60 @@ impl<'a> Parser<'a> {
                 "function too large"
             );
             self.arrays.base = f.slots.len();
+            if self.take("__vc_buffer") {
+                let key = self.ident()?;
+                identifier(key)?;
+                let pointer = self.ident()?;
+                let length = self.ident()?;
+                self.expect(";")?;
+                let param = |name: &str| {
+                    f.slots[..f.parameters]
+                        .iter()
+                        .position(|s| s.name == name && s.ty == Type::U64)
+                        .context("buffer requires a u64 length parameter")
+                };
+                let buffer = crate::program::Buffer {
+                    pointer: param(pointer)?,
+                    length: param(length)?,
+                };
+                ensure!(
+                    !self.bindings.contains_key(key)
+                        && !self.arrays.names.contains_key(key)
+                        && pointer.starts_with("__vc_ptr_")
+                        && depth == 0,
+                    "invalid buffer declaration"
+                );
+                let info = Array {
+                    buffer: Some(buffer),
+                    vector: false,
+                    name: key.to_owned(),
+                    ty: Type::U8,
+                    length: 0, // external extent comes from the length parameter
+                    mutable: true,
+                };
+                self.arrays
+                    .names
+                    .insert(key, (f.arrays.len(), info.clone()));
+                f.arrays.push(info);
+                continue;
+            }
+            if self.take("__vc_stop") {
+                let reason = match self.peek() {
+                    "assert" => "assertion",
+                    "require" => "precondition",
+                    "ensure" => "postcondition",
+                    "trap" => "trap",
+                    _ => bail!("unknown guard"),
+                };
+                let label = self.peek();
+                self.expect(label)?;
+                let token = self.peek();
+                let line = token.parse()?;
+                self.expect(token)?;
+                self.expect(";")?;
+                f.statements.push(Statement::Trap { reason, line });
+                continue;
+            }
             if self.take("return") {
                 ensure!(depth == 0, "use one final return outside nested blocks");
                 let (value, _) = self.rhs(functions, Some(f.result))?;
@@ -504,6 +596,7 @@ impl<'a> Parser<'a> {
                 ensure!(!declare, "duplicate local {key}");
                 ensure!(a.mutable, "cannot assign to {key}, declare a var");
                 if self.take("=") {
+                    ensure!(a.buffer.is_none(), "buffers require indexed access");
                     let l = self.ident()?;
                     let xor = if self.take("^") {
                         true
@@ -556,7 +649,11 @@ impl<'a> Parser<'a> {
                 (
                     f.slots.len(),
                     if typed {
-                        Some(word(self.type_name()?)?)
+                        if !mutable && self.take("u8") {
+                            Some(Type::U8)
+                        } else {
+                            Some(word(self.type_name()?)?)
+                        }
                     } else {
                         None
                     },
@@ -574,6 +671,12 @@ impl<'a> Parser<'a> {
             };
             self.expect("=")?;
             let (value, ty) = self.rhs(functions, ty)?;
+            if ty == Type::U8 {
+                ensure!(
+                    matches!(value, Rhs::Load { .. }),
+                    "a byte local requires a buffer load"
+                );
+            }
             self.arrays.flush(f);
             if declare {
                 ensure!(f.slots.len() < 64, "too many slots");
@@ -595,7 +698,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn procedures(&mut self) -> Result<Program> {
+    pub(super) fn procedures(&mut self, named_entry: bool) -> Result<Program> {
         let mut functions = Vec::<Procedure>::new();
         let mut depths = Vec::new();
         self.in_helper = true;
@@ -663,11 +766,18 @@ impl<'a> Parser<'a> {
                 .unwrap_or(0usize);
             ensure!(depth <= 4, "more than four nested calls");
             depths.push(depth);
+            ensure!(
+                f.arrays.iter().all(|a| a.buffer.is_none())
+                    || (named_entry && self.peek().is_empty()),
+                "buffer parameters require the final entry"
+            );
             functions.push(f);
         }
         ensure!(self.peek().is_empty(), "expected fn declaration");
         ensure!(
-            functions.last().is_some_and(|f| f.name == "main"),
+            functions
+                .last()
+                .is_some_and(|f| named_entry || f.name == "main"),
             "end the program with fn main"
         );
         Ok(Program(functions))
@@ -677,6 +787,18 @@ impl<'a> Parser<'a> {
 /// Compile a closed group of local integer functions in declaration order.
 pub fn compile_program(source: &str) -> Result<Program> {
     let mut p = parser(source);
-    p.procedures()
+    if super::script::kind(source) == Some(super::script::Kind::Program) {
+        let module = super::script::program(source)?;
+        ensure!(
+            module.target.is_none(),
+            "image binding requires the verify or compile command"
+        );
+        return Ok(module.program);
+    }
+    ensure!(
+        !source.contains("__vc_stop") && !source.contains("__vc_buffer"),
+        "reserved internal statement"
+    );
+    p.procedures(false)
         .map_err(|e| anyhow::anyhow!("{}: {e}", p.location()))
 }

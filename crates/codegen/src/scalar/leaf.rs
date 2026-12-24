@@ -51,6 +51,7 @@ pub fn recompile_leaf(graph: &cfg::Graph, arguments: usize) -> Result<Body> {
                             | "add"
                             | "sub"
                             | "and"
+                            | "andn"
                             | "or"
                             | "xor"
                             | "shl"

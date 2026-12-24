@@ -85,7 +85,9 @@ impl CleanupMap {
                 .is_some_and(|end| end <= i32::MAX as u32),
             "FH3 RVA overflow"
         );
-        out[offset - 4..].copy_from_slice(&header.to_le_bytes());
+        // A GS wrapper keeps its descriptor immediately after the FuncInfo RVA.
+        let field = crate::unwind::trailer_offset(self.prefix[2]) + 4;
+        out[field..field + 4].copy_from_slice(&header.to_le_bytes());
         out.extend(self.info);
         out[offset + 24..offset + 28].copy_from_slice(&map.to_le_bytes());
         for pair in self.ips.as_chunks::<8>().0 {

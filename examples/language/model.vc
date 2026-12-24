@@ -1,0 +1,14 @@
+# BZHI uses the low byte of index and keeps at most 64 low bits.
+# entry() checks the model independently, without asserting equivalence.
+img = Image("../../target/vc-lab/flags.dll")
+
+def low_bits(value: u64, index: u64) -> u64:
+    count: u64 = index & 255
+    mask: u64 = 0
+    i: u64 = 0
+    while i < count and i < 64:
+        mask = (mask << 1) | 1
+        i = i + 1
+    return value & mask
+
+verify(img.entry("partial_example"), low_bits)

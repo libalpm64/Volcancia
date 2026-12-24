@@ -94,6 +94,12 @@ impl<'a> Aliases<'a> {
             && residual
                 .iter()
                 .all(|r| r.start >= 0 && r.end <= i64::from(frame.usable()));
+        // An external caller can supply a pointer into the future frame.
+        // A lack of local escapes cannot establish separation at a public entry.
+        let entry = g.range.begin_rva;
+        let private_entry = entry != a.map().headers.entry_rva
+            && !a.map().exports.contains_key(&entry);
+        let all_private = all_private && private_entry;
         let no_stack_escape = relocated && all_private && !has_stack_escape(g, frame);
         Self {
             g,

@@ -948,14 +948,23 @@ datum: .long 5
     );
     let open = entry("open_table");
     let scheduled = entry("scheduled_mask");
-    let recovered = image.lift(scheduled).unwrap();
-    assert_eq!(
-        serde_json::to_value(recovered).unwrap()["open_tables"]
-            .as_object()
-            .unwrap()
-            .len(),
-        1
-    );
+    let recovered = serde_json::to_value(image.lift(scheduled).unwrap()).unwrap();
+    let proofs = recovered["dispatch_proofs"].as_object().unwrap();
+    assert_eq!(proofs.len(), 1);
+    let proof = proofs.values().next().unwrap();
+    assert_eq!(proof["slots"], 2);
+    assert!(recovered["open_tables"].is_null());
+
+    // Replacing the constant bound with a register keeps the table but loses its extent.
+    let cmp = proof["producer"].as_u64().unwrap() as u32;
+    let section = a.map().headers.section(cmp).unwrap();
+    let pos = (section.file_offset + cmp - section.rva) as usize;
+    let mut variable = bytes.clone();
+    assert_eq!(&variable[pos..pos + 3], &[0x83, 0xf8, 1]);
+    variable[pos..pos + 3].copy_from_slice(&[0x44, 0x39, 0xc8]);
+    let changed = Analyzer::new(&variable).unwrap();
+    assert!(Image::new(&changed).unwrap().lift(scheduled).is_err());
+
     let terminal = entry("terminal_outer");
     let wrapper = image.lift(terminal).unwrap();
     let moved = wrapper.relocate(terminal + 0x1000000).unwrap();

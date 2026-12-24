@@ -124,7 +124,7 @@ fn working_base(bias: i32, size: u64) -> bool {
         .is_some_and(|offset| offset >= 0)
 }
 
-fn copies_stack_base(i: &Decoded) -> bool {
+pub(super) fn copies_stack_base(i: &Decoded) -> bool {
     i.mnemonic == "mov"
         && i.modifier.is_none()
         && matches!(
@@ -145,6 +145,97 @@ fn copies_stack_base(i: &Decoded) -> bool {
 fn entry_capture(prefix: &[cfg::Located]) -> Option<&'static str> {
     let first = prefix.iter().find(|l| argument(l, None).is_none())?;
     capture(&first.instruction)
+}
+
+// SizeOfProlog may include initialization after the last unwind operation.
+// Keep that code in the verified body. The emitted range still references
+// the original record, including its full prologue length.
+pub(super) fn physical_setup(g: &cfg::Graph, u: &UnwindInfo) -> Option<UnwindInfo> {
+    let last = u.codes.first()?;
+    let Operation::Allocate { bytes } = last.op else {
+        return None;
+    };
+    if u.version != 1
+        || u.handler_rva.is_some()
+        || u.chain.is_some()
+        || u.frame_register.is_some()
+        || last.end_offset == 0
+        || last.end_offset >= u.prologue_size
+        || !u.codes[1..]
+            .iter()
+            .all(|c| matches!(c.op, Operation::Push { .. }))
+    {
+        return None;
+    }
+    let first = g.blocks.first()?;
+    let begin = g.range.begin_rva.checked_add(last.end_offset.into())?;
+    let end = g.range.begin_rva.checked_add(u.prologue_size.into())?;
+    if first.begin_rva != g.range.begin_rva || first.end_rva < end {
+        return None;
+    }
+    let saved_rbp = u
+        .codes
+        .iter()
+        .any(|c| matches!(c.op, Operation::Push { register: 5 }));
+    let mut next = begin;
+    for l in first
+        .instructions
+        .iter()
+        .filter(|l| (begin..end).contains(&l.rva))
+    {
+        if l.rva != next || !initialization(&l.instruction, bytes, saved_rbp) {
+            return None;
+        }
+        next = next.checked_add(l.instruction.len.into())?;
+    }
+    if next != end {
+        return None;
+    }
+    let mut setup = u.clone();
+    setup.prologue_size = last.end_offset;
+    Some(setup)
+}
+
+fn initialization(i: &Decoded, allocation: u32, saved_rbp: bool) -> bool {
+    if i.flow != Flow::Next || i.modifier.is_some() {
+        return false;
+    }
+    match (i.mnemonic, i.operands.as_slice()) {
+        (
+            "mov",
+            [
+                Register {
+                    name: "rax",
+                    bits: 64,
+                },
+                base_mem!("rip", _, 64),
+            ],
+        ) => true,
+        (
+            "mov",
+            [
+                base_mem!("rsp", disp, 64),
+                Register {
+                    name: "rax",
+                    bits: 64,
+                },
+            ],
+        ) => u32::try_from(*disp)
+            .ok()
+            .and_then(|n| n.checked_add(8))
+            .is_some_and(|end| end <= allocation),
+        (
+            "lea",
+            [
+                Register {
+                    name: "rbp",
+                    bits: 64,
+                },
+                base_mem!("rcx" | "rdx" | "r8" | "r9", _, _),
+            ],
+        ) => saved_rbp,
+        _ => false,
+    }
 }
 
 pub(super) fn relocated_frame(
@@ -515,6 +606,53 @@ pub(super) fn decode(
     probe: Option<allocate::Probe>,
     region: bool,
 ) -> Result<Frame> {
+    decode_setup(g, u, probe, region, None)
+}
+
+pub(super) fn cleanup_setup(
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    probe: Option<allocate::Probe>,
+    slot: u32,
+) -> Result<Frame> {
+    let frame = decode_setup(g, u, probe, true, Some(slot))?;
+    ensure!(frame.cookie_slot_available(slot), "overlapping FH3 state");
+    Ok(frame)
+}
+
+pub(super) fn cleanup_state(i: &Decoded, frame: &Frame, slot: u32, alias: Option<&str>) -> bool {
+    let [
+        base_mem!(base, disp, 64),
+        Operand::Immediate {
+            raw: 0xffff_fffe,
+            encoded_bits: 32,
+            sign_extended: true,
+        },
+    ] = i.operands.as_slice()
+    else {
+        return false;
+    };
+    let bias = match *base {
+        "rsp" => 0,
+        name if Some(name) == alias => frame.size(),
+        "rbp" => match frame.frame_pointer {
+            Some(off) => off + frame.size(),
+            None => return false,
+        },
+        _ => return false,
+    };
+    i.mnemonic == "mov"
+        && i.modifier.is_none()
+        && i64::from(bias) + i64::from(*disp) == i64::from(slot)
+}
+
+fn decode_setup(
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    probe: Option<allocate::Probe>,
+    region: bool,
+    mut cleanup: Option<u32>,
+) -> Result<Frame> {
     ensure!(
         u.frame_register.is_none()
             && u.chain.is_none()
@@ -683,6 +821,12 @@ pub(super) fn decode(
                     && u.codes.iter().any(|c| {
                         c.end_offset > end_offset && matches!(c.op, Operation::SaveXmm { .. })
                     })));
+        // The unwind state can be initialized between the allocation and
+        // delayed saves. It is neither a saved register nor an argument home.
+        if scheduled && cleanup.is_some_and(|slot| cleanup_state(i, &frame, slot, alias)) {
+            cleanup = None;
+            continue;
+        }
         let op = match (i.mnemonic, i.operands.as_slice()) {
             (
                 "mov",
@@ -827,6 +971,7 @@ pub(super) fn decode(
         "missing probe subtraction"
     );
     ensure!(u.stack_bytes == depth as u64, "home frame depth mismatch");
+    ensure!(cleanup.is_none(), "missing FH3 state initialization");
     // A save may be recorded at the allocation boundary rather than the
     // store PC. Until then the source register must still have its entry value.
     // A working RBP must already have been pushed and cannot also have a slot save.
@@ -1135,10 +1280,13 @@ impl Frame {
 }
 
 fn writes(i: &Decoded) -> u16 {
+    if i.mnemonic == "out" {
+        return 0;
+    }
     if i.mnemonic == "cpuid" {
         return 0xf;
     }
-    if i.mnemonic == "xgetbv" {
+    if i.mnemonic == "xgetbv" || i.reads_processor_pair() {
         return 0x5;
     }
     if i.flow != Flow::Next
@@ -1196,6 +1344,18 @@ pub(super) fn verify_guarded(
     active: &BTreeSet<u32>,
     guard: Option<frame::EntrySplit>,
 ) -> Result<bool> {
+    verify_entries(frame, g, &f.blocks, events, active, guard, None)
+}
+
+pub(super) fn verify_entries(
+    frame: &Frame,
+    g: &cfg::Graph,
+    blocks: &BTreeMap<u32, ir::Block>,
+    events: &BTreeMap<u32, Vec<Access>>,
+    active: &BTreeSet<u32>,
+    guard: Option<frame::EntrySplit>,
+    entries: Option<&BTreeSet<u32>>,
+) -> Result<bool> {
     let required = frame.homes().fold(0u16, |m, (r, _)| m | (1 << r));
     let b = &g.blocks[0];
     let alias = entry_capture(&b.instructions[..frame.body_start(b).max(1)]);
@@ -1214,6 +1374,18 @@ pub(super) fn verify_guarded(
         old.1 |= new.1;
         *old != before
     });
+    // An exceptional entry inherits the active frame, but no restore
+    // or register alias from the path that raised the exception.
+    if let Some(entries) = entries {
+        ensure!(
+            alias.is_none() && guard.is_none(),
+            "ambiguous landing frame"
+        );
+        for &pc in entries {
+            ensure!(blocks.contains_key(&pc), "missing landing block");
+            flow.seed(pc, (0, false));
+        }
+    }
     while let Some(pc) = flow.pop() {
         let (mut restored, mut captured) = flow.state(pc);
         let block = &g.blocks[g
@@ -1317,7 +1489,7 @@ pub(super) fn verify_guarded(
                 restored &= !writes(i);
             }
         }
-        let mut edges = f.blocks[&pc].exit.edges(None).peekable();
+        let mut edges = blocks[&pc].exit.edges(None).peekable();
         if edges.peek().is_none()
             && !active.contains(&pc)
             && block.instructions.last().unwrap().instruction.flow != Flow::Trap

@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn mixed_padding_requires_a_safe_decode_at_every_byte() {
+    let mut bytes = [0xcc; 15];
+    bytes[9..].copy_from_slice(&[0x66, 0x66, 0x66, 0x90, 0x66, 0x90]);
+    assert!(synchronized_padding(&bytes, 0x1001));
+    assert!(!synchronized_padding(&bytes[1..], 0x1002));
+    bytes[12] = 0x91;
+    assert!(!synchronized_padding(&bytes, 0x1001));
+    // The suffix starting at 0x1f is not a NOP.
+    bytes[9..].copy_from_slice(&[0x0f, 0x1f, 0x40, 0, 0x66, 0x90]);
+    assert!(!synchronized_padding(&bytes, 0x1001));
+}
+
+#[test]
 fn isolated_tail_must_skip_to_a_separate_interval() {
     let jump = decode_typed(&[0xe9, 0x30, 0, 0, 0], 0x1000).unwrap();
     let pending = BTreeSet::from([0x1005]);

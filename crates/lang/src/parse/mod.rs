@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod program;
+pub mod script;
 pub use program::compile_program;
 
 struct Helper {
@@ -266,6 +267,26 @@ impl<'a> Parser<'a> {
 
     fn call(&mut self, name: &'a str, level: usize) -> Result<Id> {
         self.expect("(")?;
+        if matches!(name, "zext" | "sext" | "trunc") && !self.helpers.contains_key(name) {
+            let value = self.expression(1, level + 1)?;
+            self.expect(",")?;
+            let ty = self.type_name()?;
+            self.expect(")")?;
+            let from = self.nodes[value].ty;
+            let (Some(a), Some(b)) = (from.bits(), ty.bits()) else {
+                bail!("integer conversion required")
+            };
+            let signed = matches!(from, Type::I8 | Type::I16 | Type::I32 | Type::I64);
+            ensure!(
+                match name {
+                    "zext" => !signed && a < b,
+                    "sext" => signed && a < b,
+                    _ => a > b,
+                },
+                "invalid {name} from {from} to {ty}"
+            );
+            return self.push(Expr::Cast(value), ty);
+        }
         if let Some(ty) = Type::parse(name).filter(|t| t.integer()) {
             let n = self.expression(1, level + 1)?;
             self.expect(")")?;
@@ -721,6 +742,9 @@ pub fn compile(source: &str) -> Result<Program> {
 
 /// Compile a standalone formula. It has no dependency on a lifted image.
 pub fn compile_formula(source: &str) -> Result<super::Formula> {
+    if script::kind(source) == Some(script::Kind::Query) {
+        return script::formula(source);
+    }
     let mut parser = parser(source);
     parser
         .formula()

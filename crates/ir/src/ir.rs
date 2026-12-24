@@ -59,14 +59,14 @@ pub use eval::{Bits, Differential, Execution};
 pub use gadget::{FlagGadget, flag_gadgets};
 pub use lift::{
     ExceptionSsa, LockedOperation, RegionSsa, lift_exception_regions, lift_independent,
-    lift_processor_leaf, lift_regions,
+    lift_processor_leaf, lift_regions, lift_slot_effects,
 };
 pub use lift::{
     FlagEffect, FlagFlow, FlagOrigin, FlagWrite, LiftOptions, MemoryRoutine, Phase, PointValue,
     StatePoint, lift, lift_at, lift_at_point, lift_at_with_flags, lift_at_with_flags_and_options,
     lift_at_with_options, lift_module, lift_module_with_contracts,
 };
-pub use memory::Snapshot;
+pub use memory::{BudgetExceeded, BytePattern, Snapshot};
 
 const MAX_CALL_DEPTH: usize = 4;
 const MAX_RECURSION: usize = 8;
@@ -286,6 +286,10 @@ pub enum Binary {
 #[serde(rename_all = "snake_case")]
 pub enum RangeTag {
     ProgramVisible,
+    /// Scalar non-temporal store, or the upper half of a streaming XMM store.
+    Streaming,
+    /// Check the complete aligned destination before writing either lane.
+    StreamingVectorStart,
     /// Low 64 bits of a 16-byte access. Check the full span before use.
     VectorStart,
     Vector256Start,
@@ -344,6 +348,48 @@ pub enum PrefetchHint {
     T1 = 2,
     T2 = 3,
     Write = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ProcessorSource {
+    Timestamp,
+    Counter,
+    ModelRegister,
+}
+
+impl ProcessorSource {
+    pub fn mnemonic(self) -> &'static str {
+        match self {
+            Self::Timestamp => "rdtsc",
+            Self::Counter => "rdpmc",
+            Self::ModelRegister => "rdmsr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum SystemBarrier {
+    StoreFence,
+    FullFence,
+    Halt,
+    DisableInterrupts,
+    EnableInterrupts,
+}
+
+impl SystemBarrier {
+    pub fn mnemonic(self) -> &'static str {
+        match self {
+            Self::StoreFence => "sfence",
+            Self::FullFence => "mfence",
+            Self::Halt => "hlt",
+            Self::DisableInterrupts => "cli",
+            Self::EnableInterrupts => "sti",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -423,6 +469,25 @@ pub enum Op {
         selector: Value,
         /// Index into Location::GPRS.
         output: u8,
+    },
+    /// A single opaque read supplies both halves of EDX:EAX.
+    ProcessorRead {
+        source: ProcessorSource,
+        selector: Option<Value>,
+    },
+    ProcessorWrite {
+        selector: Value,
+        low: Value,
+        high: Value,
+    },
+    /// Ordered interaction with an external device. A read has no known result.
+    PortIo {
+        port: Value,
+        output: Option<Value>,
+    },
+    /// Execution can continue past HLT only after an external wakeup.
+    SystemBarrier {
+        kind: SystemBarrier,
     },
     /// Ordered load fence. Its result is an unused effect token.
     LFence,
@@ -561,7 +626,14 @@ impl Op {
             } => MemoryEffect::MaskedBytes { store, lane },
             Self::RepeatString { copy, element, .. } => MemoryEffect::Repeat { copy, element },
             Self::Prefetch { hint, .. } => MemoryEffect::Prefetch(hint),
-            Self::ProcessorQuery { .. } => MemoryEffect::ProcessorQuery,
+            Self::ProcessorWrite { .. } => MemoryEffect::ProcessorWrite,
+            Self::PortIo { output, .. } => MemoryEffect::PortIo {
+                write: output.is_some(),
+            },
+            Self::ProcessorQuery { .. } | Self::ProcessorRead { .. } => {
+                MemoryEffect::ProcessorQuery
+            }
+            Self::SystemBarrier { kind } => MemoryEffect::SystemBarrier(kind),
             Self::LFence => MemoryEffect::Fence,
             _ => return None,
         })
@@ -591,6 +663,11 @@ pub enum MemoryEffect {
     },
     Prefetch(PrefetchHint),
     ProcessorQuery,
+    ProcessorWrite,
+    PortIo {
+        write: bool,
+    },
+    SystemBarrier(SystemBarrier),
     Fence,
     /// Full may-read / may-write barrier. The continuation starts a new
     /// memory version even when the external destination has a known RVA.
@@ -1042,6 +1119,22 @@ impl Display for Op {
                     PrefetchHint::Write => "w",
                 }
             ),
+            Self::ProcessorRead { source, selector } => {
+                f.write_str(source.mnemonic())?;
+                if let Some(v) = selector {
+                    write!(f, " {v}")?;
+                }
+                Ok(())
+            }
+            Self::ProcessorWrite {
+                selector,
+                low,
+                high,
+            } => write!(f, "wrmsr {selector}, {high}:{low}"),
+            Self::PortIo { port, output } => match output {
+                Some(value) => write!(f, "out {port}, {value}"),
+                None => write!(f, "in {port}"),
+            },
             Self::ProcessorQuery {
                 leaf,
                 selector,
@@ -1050,6 +1143,7 @@ impl Display for Op {
                 Some(value) => write!(f, "cpuid.{output:?} {value}, {selector}"),
                 None => write!(f, "xgetbv.{output:?} {selector}"),
             },
+            Self::SystemBarrier { kind } => f.write_str(kind.mnemonic()),
             Self::LFence => f.write_str("lfence"),
             Self::Divide {
                 signed,

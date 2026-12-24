@@ -874,16 +874,29 @@ fn walk_footprint_relocated(
             );
             continue;
         }
-        let handler = a
-            .map()
-            .lookup(entry)
-            .and_then(|r| r.unwind.as_ref())
-            .and_then(|u| u.handler_rva);
+        let unwind = a.map().lookup(entry).and_then(|r| r.unwind.as_ref());
+        let handler = unwind.and_then(|u| u.handler_rva);
+        let mut landing = None;
+        let mut terminal = None;
         let (mut g, bounded, tables) = if external && handler.is_some() {
-            index
+            let layout = index
                 .context("unverified tail target")?
-                .tail_layout(entry)?
-                .into_tail_graph()
+                .tail_layout(entry)?;
+            if relocated
+                && !layout.has_region_roots()
+                && layout.open_tables.is_empty()
+                && unwind.is_some_and(|u| {
+                    u.exception_handler
+                        && !u.termination_handler
+                        && u.codes
+                            .iter()
+                            .any(|c| matches!(c.op, Operation::Save { .. }))
+                })
+            {
+                landing = layout.lift_exception_ssa().ok();
+                terminal = layout.terminal_site();
+            }
+            layout.into_tail_graph()
         } else {
             let ordinary = arguments::switches::extend(a, a.at(entry)?);
             if (external || closed_stack)
@@ -939,6 +952,7 @@ fn walk_footprint_relocated(
         let first = g.blocks.first().context("empty target")?;
         ensure!(first.begin_rva == entry, "tail target entry");
         let mut body_pc = entry;
+        let mut probe_continuation = None;
         let frame = if let Some(candidate) = inferred {
             // Discovery verifies frameless leaves and single-hop thunks.
             // Their stack arguments still belong to the original caller.
@@ -962,20 +976,34 @@ fn walk_footprint_relocated(
                 .filter(|r| r.range.begin_rva == entry && g.origin == cfg::Origin::Runtime)
                 .context("unrecorded tail target")?;
             let unwind = record.unwind.as_ref().context("tail target unwind")?;
-            let (f, start) =
-                homes::call_frame(&g, unwind, handler, false).context("tail target frame")?;
+            let (f, start) = homes::call_frame(&g, unwind, handler, false)
+                .or_else(|err| {
+                    if relocated
+                        && handler.is_none()
+                        && g.unvisited.is_empty()
+                        && let Some((frame, next, end)) = probed_target(a, &g, unwind)
+                    {
+                        probe_continuation = Some(next);
+                        extended_frames.insert(entry);
+                        return Ok((frame, end));
+                    }
+                    Err(err)
+                })
+                .context("tail target frame")?;
             if f.homes().next().is_some()
                 || homes::captures_entry(&g)
                 || f.frame_pointer.map(|_| 5) != unwind.frame_register
             {
                 ensure!(
-                    handler.is_none()
+                    (handler.is_none() || landing.is_some())
                         && start - entry == u32::from(unwind.prologue_size)
                         && f.homes().next().is_some(),
                     "tail requires incoming save proof"
                 );
-                verify_saved_target(a, &g, &f, start)?;
+                verify_saved_target(a, &g, &f, start, landing.as_ref(), terminal)?;
                 extended_frames.insert(entry);
+            } else {
+                terminal = None;
             }
             body_pc = start;
             if start - entry != u32::from(unwind.prologue_size)
@@ -1118,6 +1146,9 @@ fn walk_footprint_relocated(
                 // As for a root, retain the active frame and precise
                 // continuation. A return from the final call is possible.
                 if external && continuation::is_end(edge) && continuation::eligible(a, &g, b) {
+                    if landing.is_some() && terminal == Some(edge.from_rva) {
+                        continue;
+                    }
                     resumes.push(TailContinuation {
                         owner_rva: entry,
                         site_rva: b.begin_rva,
@@ -1181,7 +1212,7 @@ fn walk_footprint_relocated(
                 .iter()
                 .map(|i| &i.instruction)
                 .collect::<Vec<_>>();
-            let start = if b.begin_rva == entry {
+            let start = if b.begin_rva == entry || probe_continuation == Some(b.begin_rva) {
                 b.instructions.partition_point(|l| l.rva < body_pc)
             } else {
                 0
@@ -1261,21 +1292,202 @@ fn walk_footprint_relocated(
     })
 }
 
+// The probe returns to the allocation instruction with RAX unchanged.
+// Skip that one continuation only after matching the whole unwind prefix.
+fn probed_target(a: &Analyzer<'_>, g: &cfg::Graph, u: &UnwindInfo) -> Option<(Frame, u32, u32)> {
+    if u.version != 1
+        || !u
+            .codes
+            .iter()
+            .all(|c| matches!(c.op, Operation::Push { .. } | Operation::Allocate { .. }))
+    {
+        return None;
+    }
+    let bytes = arguments::probe_size(a, g).ok()?;
+    let sub = g.blocks.get(1)?.instructions.first()?;
+    let end = sub.rva.checked_add(sub.instruction.len.into())?;
+    if g.range.begin_rva.checked_add(u.prologue_size.into())? != end {
+        return None;
+    }
+    let frame = Frame::decode_frame(
+        g.instructions().map(|l| &l.instruction),
+        u.codes.len(),
+        Some(bytes),
+    )
+    .ok()?;
+    frame.check_fixed_record(u, None).ok()?;
+    Some((frame, sub.rva, end))
+}
+
+// The CRT filter saves the establisher frame in RBP but never dereferences
+// it. Its two arguments come from the exception record in RCX.
+fn independent_filter(a: &Analyzer<'_>, entry: u32) -> Option<()> {
+    let row = a.map().lookup(entry)?;
+    let u = row.unwind.as_ref()?;
+    let g = a.at(entry).ok()?;
+    if row.range.begin_rva != entry
+        || g.exception.is_some()
+        || !g.issues.is_empty()
+        || g.blocks.len() != 2
+        || g.unvisited.iter().any(|gap| {
+            gap.end_rva != row.range.end_rva
+                || gap.end_rva - gap.begin_rva != 1
+                || a.code_bytes(gap.begin_rva, gap.end_rva).ok() != Some(&[0xcc][..])
+        })
+    {
+        return None;
+    }
+    let frame = Frame::checked_prefix(g.blocks[0].instructions.iter(), u, None).ok()?;
+    let code: Vec<_> = g.instructions().map(|l| &l.instruction).collect();
+    let end = frame.epilogue(&code).ok()?;
+    let [base, record, context, status, call, nop] =
+        code.get(frame.body_start(&g.blocks[0])..end)?
+    else {
+        return None;
+    };
+    if !frame.valid_call_frame()
+        || frame.saved != [5]
+        || frame.size() != 40
+        || frame.prologue.len() != 2
+        || frame.frame_pointer.is_some()
+        || ![base, record, context, status]
+            .iter()
+            .all(|i| i.mnemonic == "mov" && i.modifier.is_none())
+        || !matches!(
+            base.operands.as_slice(),
+            [
+                Operand::Register {
+                    name: "rbp",
+                    bits: 64
+                },
+                Operand::Register {
+                    name: "rdx",
+                    bits: 64
+                }
+            ]
+        )
+        || !matches!(
+            record.operands.as_slice(),
+            [
+                Operand::Register {
+                    name: "rax",
+                    bits: 64
+                },
+                base_mem!("rcx", 0, 64)
+            ]
+        )
+        || !matches!(
+            context.operands.as_slice(),
+            [
+                Operand::Register {
+                    name: "rdx",
+                    bits: 64
+                },
+                Operand::Register {
+                    name: "rcx",
+                    bits: 64
+                }
+            ]
+        )
+        || !matches!(
+            status.operands.as_slice(),
+            [
+                Operand::Register {
+                    name: "ecx",
+                    bits: 32
+                },
+                base_mem!("rax", 0, 32)
+            ]
+        )
+        || call.flow != Flow::Call
+        || call.modifier.is_some()
+        || nop.mnemonic != "nop"
+        || nop.len != 1
+    {
+        return None;
+    }
+    let target = u32::try_from(call.direct_target()?).ok()?;
+    let slot = crate::structural::thunk(a, target)?;
+    let (dll, symbol) = a.imports().get(&slot)?.split_once('!')?;
+    (matches!(
+        dll.to_ascii_lowercase().as_str(),
+        "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll"
+    ) && symbol == "_seh_filter_exe")
+        .then_some(())
+}
+
 // A tail inherits the caller's home area. Before treating a restore
 // as private, check every overlapping access and every path to an exit.
 // Incoming argument ownership is still checked by walk_footprint.
-fn verify_saved_target(a: &Analyzer<'_>, g: &cfg::Graph, frame: &Frame, start: u32) -> Result<()> {
-    let ssa = ir::lift_independent(g)?;
-    ensure!(
-        ssa.blocks.len() == g.blocks.len(),
-        "incomplete saved target"
-    );
+fn verify_saved_target(
+    a: &Analyzer<'_>,
+    g: &cfg::Graph,
+    frame: &Frame,
+    start: u32,
+    landing: Option<&ir::ExceptionSsa>,
+    terminal: Option<u32>,
+) -> Result<()> {
+    let ordinary = landing
+        .is_none()
+        .then(|| ir::lift_independent(g))
+        .transpose()?;
+    let blocks = if let Some(ssa) = landing {
+        let h = g
+            .exception
+            .as_ref()
+            .and_then(|e| e.handler.as_ref())
+            .context("missing saved target handler")?;
+        let table = ssa.table();
+        let entry = g.range.begin_rva;
+        ensure!(
+            table.matches_c_handler(h)
+                && h.dispatch
+                && !h.unwind
+                && !table.ranges.is_empty()
+                && table.ranges.iter().all(|r| {
+                    r.start_offset >= start - entry
+                        && r.landing_offset.is_some_and(|p| p >= start - entry)
+                }),
+            "unverified saved target scopes"
+        );
+        for action in table
+            .ranges
+            .iter()
+            .map(|r| r.action)
+            .collect::<BTreeSet<_>>()
+        {
+            ensure!(
+                action == 1 || independent_filter(a, action).is_some(),
+                "unverified saved target filter"
+            );
+        }
+        ensure!(
+            ssa.entries().iter().all(|&pc| pc == entry || pc >= start)
+                && !homes::captures_entry(g)
+                && frame.frame_pointer.is_none()
+                && g.edges().all(|e| e.kind == EdgeKind::Call
+                    || (e.resolution == Resolution::Block
+                        && e.target_rva.is_some_and(|to| to >= i64::from(start)))
+                    || (continuation::is_end(e) && terminal == Some(e.from_rva))),
+            "unsupported saved target handler"
+        );
+        ssa.blocks()
+    } else {
+        &ordinary.as_ref().context("missing ordinary tail")?.blocks
+    };
+    ensure!(blocks.len() == g.blocks.len(), "incomplete saved target");
     let mut events = BTreeMap::new();
     let mut bodies = BTreeMap::new();
     for b in &g.blocks {
         let first = b.instructions.partition_point(|l| l.rva < start);
         let code: Vec<_> = b.instructions.iter().map(|l| &l.instruction).collect();
-        let end = match &ssa.blocks[&b.begin_rva].exit {
+        let end = match &blocks[&b.begin_rva].exit {
+            _ if landing.is_some()
+                && terminal == Some(b.begin_rva)
+                && continuation::eligible(a, g, b) =>
+            {
+                code.len()
+            }
             Exit::Return { .. } => frame.epilogue(&code)?,
             Exit::Branch { .. } | Exit::Jump { .. } => code.len(),
             Exit::UnknownTarget { site }
@@ -1310,9 +1522,25 @@ fn verify_saved_target(a: &Analyzer<'_>, g: &cfg::Graph, frame: &Frame, start: u
         events.insert(b.begin_rva, accesses);
         bodies.insert(b.begin_rva, first..end);
     }
-    if homes::verify(frame, g, &ssa, &events, &BTreeSet::new())? {
+    if let Some(ssa) = landing {
+        let active = terminal.into_iter().collect();
         ensure!(
-            homes::resolve(a, frame, g, &ssa, &bodies, None)?.is_empty(),
+            !homes::verify_entries(
+                frame,
+                g,
+                blocks,
+                &events,
+                &active,
+                None,
+                Some(ssa.entries())
+            )?,
+            "alias in landing frame"
+        );
+    } else if let Some(ordinary) = ordinary
+        && homes::verify(frame, g, &ordinary, &events, &BTreeSet::new())?
+    {
+        ensure!(
+            homes::resolve(a, frame, g, &ordinary, &bodies, None)?.is_empty(),
             "alias in saved target"
         );
     }

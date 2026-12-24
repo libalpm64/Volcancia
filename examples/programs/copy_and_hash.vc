@@ -1,0 +1,13 @@
+const MAX_LEN: u64 = 4096
+
+@require(n <= MAX_LEN, n > 0, disjoint(dst, src))
+@ensure(result == n)
+def copy_and_hash(dst: buf[u8, n], src: buf[u8, n], n: u64) -> u64:
+    acc: u64 = 0
+    for i in range(0, n):
+        b: u8 = src[i]
+        dst[i] = b
+        acc = acc + zext(b, u64)
+    if acc == 0:
+        trap()
+    return n

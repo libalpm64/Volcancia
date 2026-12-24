@@ -71,6 +71,23 @@ impl Decoded {
         }
     }
 
+    pub fn is_system_effect(&self) -> bool {
+        self.reads_processor_pair()
+            || matches!(
+                self.mnemonic,
+                "in" | "out" | "hlt" | "sfence" | "mfence" | "cli" | "sti" | "wrmsr"
+            )
+    }
+
+    /// One sample overwrites both halves of EDX:EAX.
+    pub fn reads_processor_pair(&self) -> bool {
+        matches!(self.mnemonic, "rdtsc" | "rdmsr" | "rdpmc")
+    }
+
+    pub fn is_streaming_store(&self) -> bool {
+        matches!(self.mnemonic, "movnti" | "movntps" | "movntpd" | "movntdq")
+    }
+
     pub fn is_prefetch(&self) -> bool {
         matches!(
             self.mnemonic,

@@ -1,5 +1,7 @@
 # Volcanica analysis language
 
+For typed, indented functions, instruction inspection, verification modes and a runnable Windows example, see [Verified scripts](verified-scripts.md).
+
 Volcanica scripts use the .vc extension. You can work with a formula on its own or inspect one function in a Windows x64 binary. Volcanica never runs or modifies the binary.
 
 Start with [a formula](#evaluate-a-formula) and run `volcanica eval`. To [inspect a function](#find-loads-with-unknown-writers), use `volcanica query`. You can [test a rewrite](#prove-and-apply-a-pass) on a copy with `volcanica pass`.

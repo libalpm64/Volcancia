@@ -1,0 +1,4 @@
+# A decoded view can report an unsupported operation without claiming a lift.
+img = Image("../../target/vc-lab/flags.dll")
+partial = img.decode("partial_example")
+inspect(partial.ops())

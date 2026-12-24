@@ -260,7 +260,11 @@ impl Builder {
                     _ => {}
                 }
                 match d.op {
-                    Op::LFence => tail.clear(Stop::Fence, d.rva),
+                    Op::LFence
+                    | Op::SystemBarrier { .. }
+                    | Op::ProcessorRead { .. }
+                    | Op::ProcessorWrite { .. }
+                    | Op::PortIo { .. } => tail.clear(Stop::Fence, d.rva),
                     atomic_access!() => {
                         tail.clear(Stop::Atomic, d.rva);
                         if matches!(d.op, Op::Load { .. }) {

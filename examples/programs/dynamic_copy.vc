@@ -1,0 +1,7 @@
+# Runtime length n is supplied by the caller.
+@require(disjoint(dst, src))
+@ensure(result == n)
+def dynamic_copy(dst: buf[u8, n], src: buf[u8, n], n: u64) -> u64:
+    for i in range(n):
+        dst[i] = src[i]
+    return n

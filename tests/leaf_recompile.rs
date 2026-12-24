@@ -361,3 +361,30 @@ fn replace_all_exports_in_freshly_linked_dll() {
         expected.len() / 8
     );
 }
+
+#[test]
+fn andn_alias_width_and_flags() {
+    use std::collections::BTreeMap;
+    use volcanica::ir::{self, Location::*, Type};
+    for (vex, mask, sign) in [(0xf0, u64::MAX, 63), (0x70, u32::MAX as u64, 31)] {
+        // andn rcx, rcx, rdx (or its 32-bit form), mov rax, rcx, ret
+        let g = graph(&[0xc4, 0xe2, vex, 0xf2, 0xca, 0x48, 0x89, 0xc8, 0xc3]);
+        let f = ir::lift(&g).unwrap();
+        for (a, b) in [(0, u64::MAX), (u64::MAX, 1), (10, 15), (0, 1u64 << 63)] {
+            let state = BTreeMap::from([(Rcx, a), (Rdx, b), (Cf, 1), (Of, 1), (Pf, 1), (Af, 1)]);
+            let run = f.run(&state, 100).unwrap();
+            let result = !a & b & mask;
+            assert_eq!(run.outputs[&Rax].concrete(Type::I64), Some(result));
+            for (flag, value) in [
+                (Sf, Some(result >> sign)),
+                (Zf, Some(u64::from(result == 0))),
+                (Cf, Some(0)),
+                (Of, Some(0)),
+                (Af, None),
+                (Pf, None),
+            ] {
+                assert_eq!(run.outputs[&flag].concrete(Type::I1), value, "{flag:?}");
+            }
+        }
+    }
+}

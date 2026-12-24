@@ -1,4 +1,23 @@
 use super::*;
+
+#[test]
+fn cleanup_wrapper_has_exactly_two_relative_calls() {
+    let base = 0x1000_0000;
+    assert_eq!(
+        gs_fh3_calls(base, &GS_FH3).unwrap(),
+        (base + 56, base + 110)
+    );
+    for i in 0..GS_FH3.len() {
+        let mut bytes = GS_FH3;
+        bytes[i] ^= 1;
+        assert_eq!(
+            gs_fh3_calls(base, &bytes).is_ok(),
+            (52..56).contains(&i) || (106..110).contains(&i),
+            "{i}"
+        );
+    }
+}
+
 #[test]
 fn region_checkers_only_allow_the_transfer_displacement_to_change() {
     for (code, end) in [

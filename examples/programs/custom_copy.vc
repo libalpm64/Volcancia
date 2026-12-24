@@ -1,0 +1,11 @@
+# The verifier allocates separate guest buffers for the two parameters.
+const MAX_LEN: u64 = 4096
+
+@require(n <= MAX_LEN, disjoint(dst, src))
+@ensure(result == n)
+def custom_copy(dst: buf[u8, n], src: buf[u8, n], n: u64) -> u64:
+    i: u64 = 0
+    while i < n:
+        dst[i] = src[i]
+        i = i + 1
+    return n

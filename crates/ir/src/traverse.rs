@@ -142,13 +142,34 @@ impl Op {
                 visit(address);
                 visit(source);
             }
+            Self::ProcessorRead { selector, .. } => {
+                if let Some(value) = selector {
+                    visit(value);
+                }
+            }
+            Self::ProcessorWrite {
+                selector,
+                low,
+                high,
+            } => {
+                visit(selector);
+                visit(low);
+                visit(high);
+            }
+            Self::PortIo { port, output } => {
+                visit(port);
+                if let Some(value) = output {
+                    visit(value);
+                }
+            }
             Self::ProcessorQuery { leaf, selector, .. } => {
                 if let Some(value) = leaf {
                     visit(value);
                 }
                 visit(selector);
             }
-            Self::Constant { .. } | Self::Undefined | Self::LFence => {}
+            Self::Constant { .. } | Self::Undefined | Self::LFence | Self::SystemBarrier { .. } => {
+            }
             Self::FlagPreserve {
                 input,
                 prior,

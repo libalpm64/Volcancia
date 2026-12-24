@@ -611,6 +611,47 @@ impl Image<'_, '_> {
         pc == end
     }
 
+    // A 15-byte window covers every possible instruction overlapping the
+    // call target. Check all possible starts, including the middle of a NOP.
+    pub(super) fn padded_call(&self, owner: u32, pc: u32) -> Option<LandingEvidence> {
+        if !pc.is_multiple_of(16) {
+            return None;
+        }
+        let first = pc.checked_sub(15)?;
+        let a = self.analyzer;
+        let window = a.code_bytes(first, pc).ok()?;
+        if !synchronized_padding(window, first) {
+            return None;
+        }
+        let inst = self.external_instruction(pc, pc).ok()?;
+        let end = pc.checked_add(inst.len.into())?;
+        let d = a.discovery().ok()?;
+        let transfers = self.transfers.get_or_init(|| self.transfer_index());
+        if !matches!(inst.flow, Flow::Next)
+            || inst.mnemonic == "nop"
+            || (first..end).any(|p| a.map().lookup(p).is_some() || d.lookup(p).is_some())
+            || self.symbols.range(first..end).next().is_some()
+            || self
+                .fields
+                .range(first.saturating_sub(7)..end)
+                .any(|(&p, &n)| p + n > first)
+            || transfers.conflicts(first, pc, end)
+            || d.gap_edge_in(first, pc)
+            || d.gap_edge_in(pc + 1, end)
+            || a.referenced_span(first, pc).ok()?
+            || (end > pc + 1 && a.referenced_span(pc + 1, end).ok()?)
+        {
+            return None;
+        }
+        Some(LandingEvidence {
+            target: pc,
+            length: inst.len,
+            padding_start: first,
+            corroborating_edge: d.other_landing(owner, pc),
+            forwarding_end: None,
+        })
+    }
+
     // A terminal trap sequence may precede a short INT3 run. Every
     // possible instruction overlapping the destination must start in
     // its preceding 14 bytes. Reject even one undecodable suffix.
@@ -815,6 +856,19 @@ impl Image<'_, '_> {
             })
     }
 }
+
+fn synchronized_padding(bytes: &[u8], start: u32) -> bool {
+    bytes.len() == 15
+        && bytes[0] == 0xcc
+        && bytes[14] == 0x90
+        && (0..15).all(|offset| {
+            volcanica_x64::decode_slot(&bytes[offset..], start + offset as u32).is_ok_and(|i| {
+                i.mnemonic == "int3" && i.len == 1
+                    || i.mnemonic == "nop" && i.flow == Flow::Next && i.modifier.is_none()
+            })
+        })
+}
+
 #[cfg(test)]
 #[path = "../../../../tests/unit/codegen/structural_evidence.rs"]
 mod tests;

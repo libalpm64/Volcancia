@@ -91,6 +91,7 @@ struct Linker<'a, 'pe> {
     survey: bool,
     independent: bool,
     processor: bool,
+    slot_effects: bool,
     // Oversized analysis roots get only independently verified leaves.
     // Cache within one image and charge every attachment, even on a hit.
     leaf_budget: Option<usize>,
@@ -251,6 +252,7 @@ fn fresh(next: &mut u32) -> Value {
 #[derive(Default)]
 struct Builder {
     independent: bool,
+    slot_effects: bool,
     processor: bool,
     demand: Option<FlagDemand>,
     next: u32,
@@ -857,6 +859,29 @@ impl Builder {
                 }
                 Ok(())
             }
+            ("andn", [dst, lhs @ Operand::Register { .. }, rhs]) => {
+                // BMI1 ANDN complements its first source. Read both sources before
+                // defining the destination, including when the registers alias.
+                let dst = register(*dst)?;
+                let ty = dst.ty;
+                ensure!(matches!(ty, Type::I32 | Type::I64), "invalid ANDN width");
+                let a = self.source(*lhs, ty)?;
+                let b = self.source(*rhs, ty)?;
+                let inv = self.emit(ty, Op::Not { source: a });
+                let value = self.binary(ty, Binary::And, inv, b);
+                let zero = self.constant(ty, 0);
+                let zf = self.binary(Type::I1, Binary::Eq, value, zero);
+                self.state.insert(Zf, zf);
+                self.flag_bit(Sf, value, ty.bits() - 1);
+                let clear = self.constant(Type::I1, 0);
+                self.state.insert(Cf, clear);
+                self.state.insert(Of, clear);
+                for loc in [Af, Pf] {
+                    let v = self.emit(Type::I1, Op::Undefined);
+                    self.state.insert(loc, v);
+                }
+                self.write(dst, value)
+            }
             ("bswap", [dst]) => {
                 let r = register(*dst)?;
                 ensure!(
@@ -923,6 +948,59 @@ impl Builder {
                     _ => super::PrefetchHint::T2,
                 };
                 self.emit(Type::I1, Op::Prefetch { address, hint });
+                Ok(())
+            }
+            ("rdtsc" | "rdpmc" | "rdmsr" | "wrmsr", []) if self.slot_effects => {
+                use super::ProcessorSource;
+                let dword = |loc| Register {
+                    loc,
+                    ty: Type::I32,
+                    offset: 0,
+                };
+                if name == "wrmsr" {
+                    let selector = self.get(dword(Rcx));
+                    let low = self.get(dword(Rax));
+                    let high = self.get(dword(Rdx));
+                    self.emit(
+                        Type::I1,
+                        Op::ProcessorWrite {
+                            selector,
+                            low,
+                            high,
+                        },
+                    );
+                } else {
+                    let source = match name {
+                        "rdpmc" => ProcessorSource::Counter,
+                        "rdmsr" => ProcessorSource::ModelRegister,
+                        _ => ProcessorSource::Timestamp,
+                    };
+                    let selector =
+                        (source != ProcessorSource::Timestamp).then(|| self.get(dword(Rcx)));
+                    let sample = self.emit(Type::I64, Op::ProcessorRead { source, selector });
+                    for (loc, offset) in [(Rax, 0), (Rdx, 32)] {
+                        let part = self.emit(
+                            Type::I32,
+                            Op::Extract {
+                                source: sample,
+                                offset,
+                            },
+                        );
+                        self.write(dword(loc), part)?;
+                    }
+                }
+                Ok(())
+            }
+            ("sfence" | "mfence" | "hlt" | "cli" | "sti", []) if self.slot_effects => {
+                use super::SystemBarrier;
+                let kind = match name {
+                    "cli" => SystemBarrier::DisableInterrupts,
+                    "sti" => SystemBarrier::EnableInterrupts,
+                    "sfence" => SystemBarrier::StoreFence,
+                    "mfence" => SystemBarrier::FullFence,
+                    _ => SystemBarrier::Halt,
+                };
+                self.emit(Type::I1, Op::SystemBarrier { kind });
                 Ok(())
             }
             ("lfence", []) => {
@@ -1141,6 +1219,35 @@ impl Builder {
             ("rol" | "ror" | "rcl" | "rcr", [dst, count]) => self.rotate(name, *dst, *count),
             ("mul" | "imul", args) => self.multiply(name == "imul", args),
             ("div" | "idiv", [src]) => self.divide(name == "idiv", *src),
+            ("in", [acc, port]) | ("out", [port, acc]) if self.slot_effects => {
+                let acc = register(*acc)?;
+                let port = self.source(*port, Type::I16)?;
+                let output = (name == "out").then(|| self.get(acc));
+                let value = self.emit(acc.ty, Op::PortIo { port, output });
+                if output.is_none() {
+                    self.write(acc, value)?;
+                }
+                Ok(())
+            }
+            ("movnti", [dst, src]) if self.slot_effects => {
+                let Place::Memory { address, ty } = self.place(*dst)? else {
+                    bail!("expected streaming store");
+                };
+                let source = self.source(*src, ty)?;
+                self.emit(
+                    ty,
+                    Op::Store {
+                        address,
+                        source,
+                        alignment: 1,
+                        range: RangeTag::Streaming,
+                    },
+                );
+                Ok(())
+            }
+            ("movntps" | "movntpd" | "movntdq", [dst, src]) if self.slot_effects => {
+                self.packed(name, *dst, *src)
+            }
             ("mov", [dst, src]) => {
                 let dst = self.place(*dst)?;
                 let v = self.source(*src, dst.ty())?;
@@ -1850,7 +1957,7 @@ pub fn lift(graph: &Graph) -> Result<Function> {
 /// an observation before the transfer. Continuations are structural edges
 /// only. Never substitute pre-call values for the state returned by a callee.
 pub fn lift_independent(graph: &Graph) -> Result<Function> {
-    isolated(graph, false)
+    isolated(graph, false, false)
 }
 
 /// For exact-slot leaf selection only. Ordinary analysis still stops
@@ -1862,15 +1969,21 @@ pub fn lift_processor_leaf(graph: &Graph) -> Result<Function> {
             .all(|i| i.instruction.flow != Flow::Call),
         "processor query with calls"
     );
-    isolated(graph, true)
+    isolated(graph, true, false)
 }
 
-fn isolated(graph: &Graph, processor: bool) -> Result<Function> {
+/// Only for fixed slots whose instruction and effect order will be verified.
+pub fn lift_slot_effects(graph: &Graph) -> Result<Function> {
+    isolated(graph, false, true)
+}
+
+fn isolated(graph: &Graph, processor: bool, slot_effects: bool) -> Result<Function> {
     lift_inner(
         graph,
         &mut Linker {
             survey: true,
             processor,
+            slot_effects,
             // Independent roots cannot expand a call tree.
             large_root: true,
             independent: true,
@@ -2230,6 +2343,7 @@ fn lift_roots(
     let mut builder = Builder {
         independent: linker.independent,
         processor: linker.processor,
+        slot_effects: linker.slot_effects,
         flags: linker.flags.take(),
         point: linker.point.take(),
         ..Builder::default()
@@ -2394,6 +2508,7 @@ pub fn pattern_with_flags(
     let mut b = Builder {
         independent: true,
         processor: true,
+        slot_effects: true,
         rva: at,
         next_rva: at.checked_add(i.len.into()).context("source wraps")?,
         ..Default::default()

@@ -1,5 +1,7 @@
 //! Structured local procedures. Branches use statement indices and
 //! every variable has a typed, function-local slot.
+mod bounds;
+pub use bounds::{Access, BoundsReport, LoopProof};
 mod inline;
 pub mod reduce;
 mod tuned;
@@ -30,27 +32,93 @@ pub struct Slot {
     pub mutable: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct Buffer {
+    pub pointer: usize,
+    pub length: usize,
+}
+
+impl Buffer {
+    pub fn pattern(self) -> volcanica_ir::BytePattern {
+        volcanica_ir::BytePattern {
+            seed: (self.pointer * 73 + 13) as u8,
+            stride: 37,
+        }
+    }
+}
+
+/// Per input tuple. Memory is measured in distinct external bytes accessed
+/// by each interpreter, independent of the guest address space reserved.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct VerificationBudget {
+    pub memory_bytes: u64,
+    pub model_steps: usize,
+    pub ir_steps: u64,
+}
+impl Default for VerificationBudget {
+    fn default() -> Self {
+        Self {
+            memory_bytes: 1 << 20,
+            model_steps: 1_000_000,
+            ir_steps: 32_000_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Array {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<Buffer>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub vector: bool,
     pub name: String,
     pub ty: Type,
+    /// Fixed local element count. Dynamic buffers use the parameter in Buffer.
+    #[serde(skip_serializing_if = "is_dynamic")]
     pub length: usize,
     pub mutable: bool,
 }
 
+fn is_dynamic(length: &usize) -> bool {
+    *length == 0
+}
+
 impl Array {
     pub fn stride(&self) -> usize {
-        if self.ty == Type::U32 { 4 } else { 8 }
+        if self.buffer.is_some() {
+            1
+        } else if self.ty == Type::U32 {
+            4
+        } else {
+            8
+        }
     }
     pub fn storage_bytes(&self) -> usize {
-        (self.length * self.stride()).next_multiple_of(8)
+        if self.buffer.is_some() {
+            0
+        } else {
+            (self.length * self.stride()).next_multiple_of(8)
+        }
     }
 }
 
+/// Only unsatisfied caller preconditions at the entry may exclude generated tuples.
+#[derive(Debug)]
+pub struct OutsideDomain(pub usize);
+impl std::fmt::Display for OutsideDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "precondition failed at line {}", self.0)
+    }
+}
+impl std::error::Error for OutsideDomain {}
+
 #[derive(Debug, Clone)]
 pub enum Statement {
+    /// A terminal source guard. Kept distinct from implicit array traps.
+    Trap {
+        reason: &'static str,
+        line: usize,
+    },
     Map {
         dst: usize,
         left: usize,
@@ -105,7 +173,7 @@ pub enum Rhs {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Atom {
     Local(usize),
     Constant(u64),
@@ -179,6 +247,8 @@ pub struct Execution {
     pub result: u64,
     pub locals: Vec<Option<u64>>,
     pub arrays: Vec<Vec<u64>>,
+    /// Final values of all accessed external offsets, indexed by array number.
+    pub buffers: Vec<BTreeMap<u64, u8>>,
     pub bounds_checks: usize,
     pub calls: usize,
     pub branches: usize,
@@ -188,6 +258,9 @@ pub struct Execution {
 
 struct Budget {
     remaining: usize,
+    limits: VerificationBudget,
+    touched: u64,
+    buffers: Vec<BTreeMap<u64, u8>>,
     visits: Vec<Vec<u64>>,
     fallthrough: Vec<Vec<u64>>,
     calls: usize,
@@ -202,20 +275,60 @@ struct FrameResult {
 }
 
 impl Budget {
-    fn index(&mut self, array: &Array, index: Atom, slots: &[u64]) -> Result<usize> {
-        self.bounds_checks += usize::from(matches!(index, Atom::Local(_)));
+    fn index(&mut self, array: &Array, id: usize, index: Atom, slots: &[u64]) -> Result<u64> {
+        self.bounds_checks +=
+            usize::from(array.buffer.is_some() || matches!(index, Atom::Local(_)));
+        let length = array
+            .buffer
+            .map_or(array.length as u64, |b| slots[b.length]);
         let raw = index.read(slots);
         ensure!(
-            raw < array.length as u64,
-            "index {raw} out of bounds for {} (length {})",
-            array.name,
-            array.length
+            raw < length,
+            "index {raw} out of bounds for {} (length {length})",
+            array.name
         );
-        Ok(raw as usize)
+        if let Some(b) = array.buffer
+            && let std::collections::btree_map::Entry::Vacant(cell) = self.buffers[id].entry(raw)
+        {
+            if self.touched >= self.limits.memory_bytes {
+                return Err(volcanica_ir::BudgetExceeded {
+                    resource: "buffer bytes",
+                    limit: self.limits.memory_bytes,
+                    location: format!("{}[{raw}]", array.name),
+                }
+                .into());
+            }
+            self.touched += 1;
+            cell.insert(b.pattern().at(raw));
+        }
+        Ok(raw)
     }
 }
 
 impl Program {
+    /// A closed fragment in which each bit is independent of the other positions.
+    pub fn is_bitwise_return(&self) -> bool {
+        use crate::expr::{Binary, Expr, Unary};
+        let f = self.entry();
+        let [Statement::Return(Rhs::Expression { formula, slots })] = f.statements.as_slice()
+        else {
+            return false;
+        };
+        f.result == Type::U64
+            && slots
+                .iter()
+                .all(|&i| i < f.parameters && f.slots[i].ty == Type::U64)
+            && formula.nodes.iter().all(|n| {
+                n.ty == Type::U64
+                    && matches!(
+                        n.expr,
+                        Expr::Literal(_)
+                            | Expr::Symbol(_)
+                            | Expr::Unary(Unary::Complement, _)
+                            | Expr::Binary(Binary::BitAnd | Binary::BitOr | Binary::BitXor, _, _)
+                    )
+            })
+    }
     pub fn functions(&self) -> &[Procedure] {
         &self.0
     }
@@ -224,6 +337,16 @@ impl Program {
     }
 
     pub fn run(&self, inputs: &[u64], limit: usize) -> Result<Execution> {
+        self.run_with_budget(
+            inputs,
+            VerificationBudget {
+                model_steps: limit,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn run_with_budget(&self, inputs: &[u64], limits: VerificationBudget) -> Result<Execution> {
         ensure!(
             inputs.len() == self.entry().parameters,
             "wrong number of arguments"
@@ -236,7 +359,10 @@ impl Program {
             );
         }
         let mut budget = Budget {
-            remaining: limit,
+            remaining: limits.model_steps,
+            limits,
+            touched: 0,
+            buffers: vec![BTreeMap::new(); self.entry().arrays.len()],
             fallthrough: self.0.iter().map(|f| vec![0; f.statements.len()]).collect(),
             visits: self.0.iter().map(|f| vec![0; f.statements.len()]).collect(),
             calls: 0,
@@ -252,6 +378,7 @@ impl Program {
             result,
             locals,
             arrays,
+            buffers: budget.buffers,
             bounds_checks: budget.bounds_checks,
             calls: budget.calls,
             branches: budget.branches,
@@ -269,11 +396,14 @@ impl Program {
         initialized[..args.len()].fill(true);
         let mut ip = 0;
         loop {
-            ensure!(
-                budget.remaining > 0,
-                "statement budget exhausted in {} at {ip}",
-                f.name
-            );
+            if budget.remaining == 0 {
+                return Err(volcanica_ir::BudgetExceeded {
+                    resource: "statement budget",
+                    limit: budget.limits.model_steps as u64,
+                    location: format!("{} statement {ip}", f.name),
+                }
+                .into());
+            }
             budget.remaining -= 1;
             budget.visits[index][ip] += 1;
             let eval = |value: &Rhs, budget: &mut Budget| -> Result<u64> {
@@ -293,9 +423,12 @@ impl Program {
                         },
                     ),
                     Rhs::Load { array, index } => {
-                        let at = budget.index(&f.arrays[*array], *index, &slots)?;
+                        let at = budget.index(&f.arrays[*array], *array, *index, &slots)?;
+                        if f.arrays[*array].buffer.is_some() {
+                            return Ok(u64::from(budget.buffers[*array][&at]));
+                        }
                         arrays[*array]
-                            .get(at)
+                            .get(at as usize)
                             .copied()
                             .context("read before array initialization")
                     }
@@ -326,6 +459,13 @@ impl Program {
                 }
             };
             match &f.statements[ip] {
+                Statement::Trap {
+                    reason: "precondition",
+                    line,
+                } if index + 1 == self.0.len() => return Err(OutsideDomain(*line).into()),
+                Statement::Trap { reason, line } => {
+                    anyhow::bail!("{reason} failed in {} at line {line}", f.name)
+                }
                 Statement::Map {
                     dst,
                     left,
@@ -351,10 +491,14 @@ impl Program {
                     index,
                     value,
                 } => {
-                    let at = budget.index(&f.arrays[*array], *index, &slots)?;
-                    *arrays[*array]
-                        .get_mut(at)
-                        .context("write before array initialization")? = value.read(&slots);
+                    let at = budget.index(&f.arrays[*array], *array, *index, &slots)?;
+                    if f.arrays[*array].buffer.is_some() {
+                        budget.buffers[*array].insert(at, value.read(&slots) as u8);
+                    } else {
+                        *arrays[*array]
+                            .get_mut(at as usize)
+                            .context("write before array initialization")? = value.read(&slots);
+                    }
                 }
                 Statement::Set { slot, value } => {
                     slots[*slot] = eval(value, budget)?;

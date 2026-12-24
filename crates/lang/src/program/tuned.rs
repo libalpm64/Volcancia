@@ -198,6 +198,7 @@ impl Output<'_> {
     fn statement(&mut self, p: &Procedure, f: usize, i: usize) -> Result<()> {
         self.source.push_str("{\n");
         match &p.statements[i] {
+            Statement::Trap { .. } => writeln!(self.source, "__builtin_trap();")?,
             Statement::Set { slot, value } => {
                 let v = self.value(p, value)?;
                 writeln!(self.source, "s{slot}={v};")?;
@@ -368,6 +369,10 @@ impl Program {
         profile: &Profile,
         prefetch: bool,
     ) -> Result<(String, Tuning)> {
+        ensure!(
+            self.entry().arrays.iter().all(|a| a.buffer.is_none()),
+            "buffer programs require the checked backend"
+        );
         ensure!(
             !symbol.is_empty()
                 && symbol.bytes().enumerate().all(|(i, b)| b == b'_'

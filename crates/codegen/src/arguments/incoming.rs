@@ -9,6 +9,27 @@ fn replayed_branch(edge: &cfg::Edge, pc: u32, kind: EdgeKind, target: u32) -> bo
         && edge.target_rva == Some(i64::from(target))
 }
 
+fn direct_sites_match(
+    calls: &BTreeSet<(u32, Option<i64>)>,
+    owner: u32,
+    callee: u32,
+    indexed: &[Site],
+) -> bool {
+    let mut expected = BTreeSet::new();
+    for site in indexed.iter().filter(|s| s.owner == owner) {
+        if site.definition.is_some() {
+            return false;
+        }
+        expected.insert(site.pc);
+    }
+    !expected.is_empty()
+        && expected
+            == calls
+                .iter()
+                .filter_map(|&(pc, target)| (target == Some(i64::from(callee))).then_some(pc))
+                .collect()
+}
+
 struct ReplayedCaller {
     handler: Option<u32>,
     capacity: u32,
@@ -29,7 +50,98 @@ fn covers(have: &[std::ops::Range<u32>], need: &[std::ops::Range<u32>]) -> bool 
             .all(|r| !r.is_empty() && r.clone().all(|b| have.iter().any(|s| s.contains(&b))))
 }
 
+fn volatile_copy(i: &Decoded) -> bool {
+    i.flow == Flow::Next
+        && i.mnemonic == "mov"
+        && i.modifier.is_none()
+        && matches!(i.operands.as_slice(), [dst, src] if [dst, src].iter().all(|op|
+            matches!(op, Operand::Register { bits: 64, name: "rax" | "rcx" | "rdx" | "r8" | "r9" | "r10" | "r11" })))
+}
+
 impl CallerIndex<'_, '_> {
+    // A sibling jump inherits the caller's home area only after a complete
+    // restore. This witness gives no initialization or stack-argument credit.
+    pub(in crate::framed) fn restored_home(&self, entry: u32) -> bool {
+        let Some(&[(owner, site)]) = self.transfers.get(&entry).map(Vec::as_slice) else {
+            return false;
+        };
+        let map = self.image.map();
+        if owner == entry
+            || !(owner == map.headers.entry_rva || map.exports.contains_key(&owner))
+            || self.relays.contains_key(&entry)
+            || self.sites.contains_key(&entry)
+            || self.alternate.contains(&owner)
+        {
+            return false;
+        }
+        self.home_wrapper(owner, site, entry).is_some()
+    }
+
+    fn home_wrapper(&self, owner: u32, site: u32, entry: u32) -> Option<()> {
+        let map = self.image.map();
+        let row = map.lookup(owner)?;
+        let g = self.image.at(owner).ok()?;
+        let [before, after] = g.blocks.as_slice() else {
+            return None;
+        };
+        if row.range.begin_rva != owner
+            || g.origin != cfg::Origin::Runtime
+            || g.range.begin_rva != owner
+            || g.range.end_rva != row.range.end_rva
+            || !g.issues.is_empty()
+            || !g.unvisited.is_empty()
+            || before.begin_rva != owner
+            || before.end_rva != after.begin_rva
+            || after.end_rva != row.range.end_rva
+            || map
+                .lookup(row.range.end_rva)
+                .and_then(|r| r.unwind.as_ref())
+                .is_some_and(|u| u.chain == Some(row.range))
+        {
+            return None;
+        }
+        let frame =
+            Frame::checked_prefix(before.instructions.iter(), row.unwind.as_ref()?, None).ok()?;
+        let (call, setup) = before.instructions.split_last()?;
+        let (jump, restore) = after.instructions.split_last()?;
+        let (release, copies) = restore.split_last()?;
+        let target = u32::try_from(call.instruction.direct_target()?).ok()?;
+        if !frame.valid_call_frame()
+            || !matches!(frame.prologue.as_slice(), [code] if matches!(code.op, Operation::Allocate { .. }))
+            || !setup
+                .get(1..)?
+                .iter()
+                .chain(copies)
+                .all(|l| volatile_copy(&l.instruction))
+            || call.instruction.flow != Flow::Call
+            || call.instruction.len != 5
+            || target == entry
+            || target == owner
+            || !before.edges.iter().any(|e| {
+                e.kind == EdgeKind::Call
+                    && e.from_rva == call.rva
+                    && e.target_rva == Some(i64::from(target))
+                    && matches!(
+                        e.resolution,
+                        Resolution::OtherRange | Resolution::InferredEntry
+                    )
+            })
+            || !before
+                .edges
+                .iter()
+                .any(|e| replayed_branch(e, call.rva, EdgeKind::Continuation, after.begin_rva))
+            || jump.rva != site
+            || jump.instruction.direct_target() != Some(i64::from(entry))
+            || frame
+                .tail_epilogue(&[&release.instruction, &jump.instruction])
+                .ok()?
+                != 0
+        {
+            return None;
+        }
+        Some(())
+    }
+
     /// A declaration can ground a leaf with no discovered callers. It cannot
     /// override a single contradictory direct site or an unverified jump.
     pub fn compile_with_tail_declarations(
@@ -126,6 +238,7 @@ impl CallerIndex<'_, '_> {
                 .or_insert_with(|| {
                     self.cleanup_sites(s.caller_rva)
                         .or_else(|| self.inherited_sites(index, s.caller_rva, entry))
+                        .or_else(|| self.slot_sites(index, s.caller_rva, entry))
                 })
                 .as_ref()
             else {
@@ -197,6 +310,60 @@ impl CallerIndex<'_, '_> {
             sites.iter().all(|&(owner, pc)| {
                 (g.range.begin_rva..end).contains(&owner) && matches(pc, None, target)
             })
+        })
+    }
+
+    // Slot decoding may complete a different arm of the caller. Replay
+    // all paths, but never use it to add an incoming edge behind the index.
+    fn slot_sites(
+        &self,
+        index: &RangeCompiler<'_, '_>,
+        owner: u32,
+        callee: u32,
+    ) -> Option<ReplayedCaller> {
+        let row = self.image.map().lookup(owner)?;
+        let u = row.unwind.as_ref()?;
+        if row.range.begin_rva != owner
+            || u.chain.is_some()
+            || u.handler_rva.is_some()
+            || (owner..row.range.end_rva).contains(&callee)
+            || self.relays.contains_key(&callee)
+        {
+            return None;
+        }
+        let old = self.image.at(owner).ok()?;
+        if old.issues.is_empty() {
+            return None;
+        }
+        let layout = index.structural_image().slot_layout(owner).ok()?;
+        let g = layout.graph();
+        if g.range.begin_rva != owner
+            || g.range.end_rva != row.range.end_rva
+            || g.exception.is_some()
+            || !g.unvisited.is_empty()
+            || g.edges()
+                .any(|e| e.kind != EdgeKind::Call && e.resolution != Resolution::Block)
+        {
+            return None;
+        }
+        let calls = |graph: &cfg::Graph| {
+            graph
+                .edges()
+                .filter(|e| e.kind == EdgeKind::Call)
+                .map(|e| (e.from_rva, e.target_rva))
+                .collect::<BTreeSet<_>>()
+        };
+        let current = calls(g);
+        if current != calls(&old)
+            || !direct_sites_match(&current, owner, callee, self.sites.get(&callee)?)
+        {
+            return None;
+        }
+        let (capacity, sites) = analyze_outgoing(self.image, g, None, false).ok()?;
+        Some(ReplayedCaller {
+            handler: None,
+            capacity,
+            sites,
         })
     }
 

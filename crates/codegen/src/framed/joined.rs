@@ -299,12 +299,10 @@ impl RangeCompiler<'_, '_> {
         let rows = self.adjacent_rows(primary)?;
         let end = rows.last().context("empty chain")?.end_rva;
         ensure!(rows.contains(&f.range), "not contiguous");
-        let (layout, resumes) = if let fixed::ReadCheck::Relocated(disputed) = check {
+        let retry = matches!(check, fixed::ReadCheck::Relocated(disputed) if disputed.is_empty());
+        let (mut layout, resumes) = if retry && rows.len() == 1 {
             ensure!(
-                rows.len() == 1
-                    && cookie.is_some()
-                    && disputed.is_empty()
-                    && entry == primary.begin_rva,
+                cookie.is_some() && entry == primary.begin_rva,
                 "invalid cookie retry"
             );
             self.structural_image().relocated_cookie(primary)?
@@ -322,6 +320,9 @@ impl RangeCompiler<'_, '_> {
                     }
                 })?
         };
+        if retry {
+            layout.relocated_forms = true;
+        }
         let g = layout.graph();
         // chained_layout already proves reachability from the primary.
         // A conditional branch can enter the first child too.
@@ -448,8 +449,15 @@ impl RangeCompiler<'_, '_> {
     pub(super) fn compile_eh_regions(
         &self,
         entry: u32,
-        destination: u32,
+        check: fixed::ReadCheck<'_>,
     ) -> Result<FixedBody<ir::RegionSsa>> {
+        let destination = match check {
+            fixed::ReadCheck::Normal => entry,
+            fixed::ReadCheck::Relocated(_) => entry
+                .checked_add(self.placement_delta()?)
+                .context("placement overflow")?,
+            _ => bail!("unsupported EH placement"),
+        };
         let a = self.image_analyzer();
         let owner = a.map().lookup(entry).context("missing EH owner")?;
         let row = owner.range;
@@ -911,6 +919,66 @@ fn verify_cookie_setup(
     } else {
         (start, end)
     };
+    check_cookie_store(a, g, &frame, c, start, end)?;
+    Ok(frame)
+}
+
+pub(super) fn gs_cleanup_frame(
+    a: &Analyzer<'_>,
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    probe: Option<allocate::Probe>,
+    c: cfg::CookieHandler,
+    slot: u32,
+) -> Result<Frame> {
+    let mut prefix = u.clone();
+    prefix.prologue_size = u.codes.first().context("missing GS frame")?.end_offset;
+    let mut start = g
+        .range
+        .begin_rva
+        .checked_add(prefix.prologue_size.into())
+        .context("GS setup overflow")?;
+    let end = g
+        .range
+        .begin_rva
+        .checked_add(u.prologue_size.into())
+        .context("GS setup overflow")?;
+    ensure!(start < end && end <= g.range.end_rva, "invalid GS setup");
+    // With no delayed saves the state store follows the final unwind
+    // operation. Otherwise its address must be proven inside the prefix.
+    let frame = if let Ok(f) = homes::cleanup_setup(g, &prefix, probe, slot) {
+        f
+    } else {
+        let f = homes::decode(g, &prefix, probe, true)?;
+        let loc = g
+            .instructions()
+            .find(|l| l.rva == start)
+            .context("missing FH3 initialization")?;
+        ensure!(
+            homes::cleanup_state(&loc.instruction, &f, slot, None),
+            "invalid FH3 state initialization"
+        );
+        start = start
+            .checked_add(loc.instruction.len.into())
+            .context("GS setup overflow")?;
+        f
+    };
+    ensure!(
+        c.slot != slot && frame.cookie_slot_available(slot) && frame.cookie_slot_available(c.slot),
+        "invalid GS FH3 slot"
+    );
+    check_cookie_store(a, g, &frame, c, start, end)?;
+    Ok(frame)
+}
+
+fn check_cookie_store(
+    a: &Analyzer<'_>,
+    g: &cfg::Graph,
+    frame: &Frame,
+    c: cfg::CookieHandler,
+    start: u32,
+    end: u32,
+) -> Result<()> {
     let code = a.code_bytes(start, end)?;
     let [
         0x48,
@@ -957,7 +1025,7 @@ fn verify_cookie_setup(
         .map(|l| l.rva)
         .collect();
     ensure!(pcs == [start, start + 7, start + 10], "split cookie setup");
-    Ok(frame)
+    Ok(())
 }
 
 pub(super) fn region_probe(a: &Analyzer<'_>, g: &cfg::Graph) -> Option<allocate::Probe> {

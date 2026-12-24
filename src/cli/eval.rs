@@ -13,7 +13,7 @@ pub(super) struct Options {
     set: Vec<String>,
     /// Print the typed residual graph and output values as JSON.
     #[arg(long)]
-    json: bool,
+    pub(super) json: bool,
     /// Check types without evaluating the formula.
     #[arg(long,conflicts_with_all=["set","json"])]
     check: bool,
@@ -22,6 +22,13 @@ pub(super) struct Options {
 pub(super) fn run(options: Options) -> Result<()> {
     let path = &options.script;
     let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    if lang::script::kind(&source) == Some(lang::script::Kind::Analysis) {
+        ensure!(
+            options.set.is_empty(),
+            "inspection scripts have no symbolic inputs"
+        );
+        return super::script::inspect(path, &source, options.check, None);
+    }
     let formula = lang::compile_formula(source.trim_start_matches('\u{feff}'))
         .map_err(|e| anyhow::anyhow!("{}:{e}", path.display()))?;
     if options.check {

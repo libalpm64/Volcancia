@@ -476,6 +476,7 @@ impl Builder {
                 "specialization budget"
             );
             match &f.statements[ip] {
+                Statement::Trap { .. } => bail!("guarded return"),
                 Statement::Branch {
                     ty,
                     left,
@@ -665,6 +666,10 @@ impl Frame {
 
 impl Program {
     pub fn return_plan(&self) -> Result<Plan> {
+        ensure!(
+            self.entry().arrays.iter().all(|a| a.buffer.is_none()),
+            "buffer programs require the checked backend"
+        );
         let mut plan = Builder::default();
         let f = self.entry();
         let mut state = Frame::new(f);

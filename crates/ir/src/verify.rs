@@ -24,6 +24,14 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
     let memory = |range, alignment| match range {
         super::RangeTag::Vector512Start => ty == Type::I64 && matches!(alignment, 1 | 64),
         super::RangeTag::Vector256Start => ty == Type::I64 && matches!(alignment, 1 | 32),
+        super::RangeTag::StreamingVectorStart => {
+            matches!(d.op, Op::Store { .. }) && ty == Type::I64 && alignment == 16
+        }
+        super::RangeTag::Streaming => {
+            matches!(d.op, Op::Store { .. })
+                && matches!(ty, Type::I32 | Type::I64)
+                && alignment == 1
+        }
         super::RangeTag::VectorStart => ty == Type::I64 && matches!(alignment, 1 | 16),
         _ => ty != Type::I1 && alignment == 1,
     };
@@ -70,6 +78,28 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
                 && get(backwards)? == Type::I1
         }
         Op::Prefetch { address, .. } => ty == Type::I1 && get(address)? == Type::I64,
+        Op::ProcessorRead { source, selector } => {
+            ty == Type::I64
+                && match source {
+                    super::ProcessorSource::Timestamp => selector.is_none(),
+                    _ => selector.map(&get).transpose()? == Some(Type::I32),
+                }
+        }
+        Op::ProcessorWrite {
+            selector,
+            low,
+            high,
+        } => {
+            ty == Type::I1
+                && get(selector)? == Type::I32
+                && get(low)? == Type::I32
+                && get(high)? == Type::I32
+        }
+        Op::PortIo { port, output } => {
+            get(port)? == Type::I16
+                && matches!(ty, Type::I8 | Type::I16 | Type::I32)
+                && output.map(&get).transpose()?.is_none_or(|t| t == ty)
+        }
         Op::ProcessorQuery {
             leaf,
             selector,
@@ -82,7 +112,7 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
                     None => matches!(output, 0 | 2),
                 }
         }
-        Op::LFence => ty == Type::I1,
+        Op::LFence | Op::SystemBarrier { .. } => ty == Type::I1,
         Op::KnownPrefix { source } => ty == get(source)?,
         Op::ByteSwap { source } => matches!(ty, Type::I32 | Type::I64) && get(source)? == ty,
         Op::FlagPreserve {

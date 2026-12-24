@@ -8,57 +8,81 @@ pub(super) fn lift_relocated(g: &cfg::Graph) -> Result<Function> {
         .instructions()
         .any(|l| matches!(l.instruction.mnemonic, "cpuid" | "xgetbv"))
     {
+        if g.instructions().any(|l| l.instruction.is_streaming_store()) {
+            ensure!(
+                g.exception.is_none()
+                    && g.edges().all(|e| e.resolution == Resolution::Block)
+                    && g.instructions()
+                        .all(|l| external_repeat_frame(&l.instruction)),
+                "open streaming frame"
+            );
+            return ir::lift_slot_effects(g);
+        }
+        if g.instructions().any(|l| l.instruction.is_system_effect()) {
+            return ir::lift_slot_effects(g);
+        }
         return ir::lift_independent(g);
     }
+    let frame_base = g
+        .instructions()
+        .any(|l| homes::copies_stack_base(&l.instruction));
     // No address or bounds fact may survive an unmodeled implicit register
     // write. Limit queries to closed leaves with direct stack and image slots.
     ensure!(
         g.exception.is_none()
             && g.edges().all(|e| e.resolution == Resolution::Block)
-            && g.instructions().all(|l| {
-                let i = &l.instruction;
-                i.flow != Flow::Call
-                    && i.modifier.is_none()
-                    && i.operands.iter().all(|op| match op {
-                        Operand::Memory {
-                            base,
-                            index,
-                            segment,
-                            address_bits,
-                            ..
-                        } => {
-                            *address_bits == 64
-                                && segment.is_none()
-                                && if i.mnemonic == "lea" {
-                                    ![base, index]
-                                        .into_iter()
-                                        .any(|r| matches!(r, Some("rsp" | "esp")))
-                                } else {
-                                    index.is_none() && matches!(base, Some("rsp" | "rip"))
-                                }
-                        }
-                        Operand::Register {
-                            name: "rsp" | "esp" | "sp" | "spl",
-                            ..
-                        } => {
-                            matches!(i.mnemonic, "add" | "sub")
-                                && matches!(
-                                    i.operands.as_slice(),
-                                    [
-                                        Operand::Register {
-                                            name: "rsp",
-                                            bits: 64
-                                        },
-                                        Operand::Immediate { .. }
-                                    ]
-                                )
-                        }
-                        _ => true,
-                    })
-            }),
+            && g.instructions()
+                .all(|l| query_instruction(&l.instruction, frame_base)),
         "open processor query"
     );
     ir::lift_processor_leaf(g)
+}
+
+fn query_instruction(i: &Decoded, frame_base: bool) -> bool {
+    if homes::copies_stack_base(i) {
+        return frame_base;
+    }
+    i.flow != Flow::Call
+        && i.modifier.is_none()
+        && i.operands.iter().all(|op| match op {
+            Operand::Memory {
+                base,
+                index,
+                segment,
+                address_bits,
+                ..
+            } => {
+                *address_bits == 64
+                    && segment.is_none()
+                    && if i.mnemonic == "lea" {
+                        ![base, index].into_iter().any(|r| {
+                            matches!(r, Some("rsp" | "esp"))
+                                || (frame_base && matches!(r, Some("rbp" | "ebp")))
+                        })
+                    } else {
+                        index.is_none()
+                            && (matches!(base, Some("rsp" | "rip"))
+                                || (frame_base && *base == Some("rbp")))
+                    }
+            }
+            Operand::Register {
+                name: "rsp" | "esp" | "sp" | "spl",
+                ..
+            } => {
+                matches!(i.mnemonic, "add" | "sub")
+                    && matches!(
+                        i.operands.as_slice(),
+                        [
+                            Operand::Register {
+                                name: "rsp",
+                                bits: 64
+                            },
+                            Operand::Immediate { .. }
+                        ]
+                    )
+            }
+            _ => true,
+        })
 }
 
 // A repeated memory effect has implicit operands and can advance both
@@ -329,12 +353,24 @@ fn bounded_access(
 }
 
 pub(super) fn terminal_encoding(i: &Decoded, relocated: bool) -> Option<&'static [u8]> {
-    if i.flow != Flow::Trap || i.modifier.is_some() || !i.operands.is_empty() {
+    if i.flow != Flow::Trap || i.modifier.is_some() {
         return None;
     }
-    match (i.mnemonic, i.len) {
-        ("int3", 1) => Some(&[0xcc]),
-        ("ud2", 2) if relocated => Some(&[0x0f, 0x0b]),
+    match (i.mnemonic, i.len, i.operands.as_slice()) {
+        ("int3", 1, []) => Some(&[0xcc]),
+        ("ud2", 2, []) if relocated => Some(&[0x0f, 0x0b]),
+        // Win64 fast fail is a terminal finding, unlike an arbitrary software interrupt.
+        (
+            "int",
+            2,
+            [
+                Operand::Immediate {
+                    raw: 0x29,
+                    encoded_bits: 8,
+                    sign_extended: false,
+                },
+            ],
+        ) if relocated => Some(&[0xcd, 0x29]),
         _ => None,
     }
 }
@@ -343,13 +379,19 @@ pub(super) fn verified_fault(f: &Function, b: &cfg::Block) -> bool {
     let Some(last) = b.instructions.last() else {
         return false;
     };
-    last.instruction.mnemonic == "ud2"
-        && terminal_encoding(&last.instruction, true).is_some()
+    let vector = match last.instruction.mnemonic {
+        "ud2" => None,
+        "int" => Some(0x29),
+        _ => return false,
+    };
+    terminal_encoding(&last.instruction, true).is_some()
         && last.rva.checked_add(2) == Some(b.end_rva)
         && b.edges.is_empty()
         && matches!(f.blocks.get(&b.begin_rva).map(|block| &block.exit),
             Some(Exit::Finding {site}) if site.finding.kind == ir::FindingKind::Trap
-                && site.finding.site_rva == last.rva && site.finding.mnemonic == "ud2"
+                && site.finding.site_rva == last.rva
+                && site.finding.mnemonic == last.instruction.mnemonic
+                && site.finding.vector == vector
                 && site.finding.instruction_len == 2)
 }
 
@@ -551,12 +593,38 @@ pub(super) fn verify(
         ensure!(
             g.exception.is_none()
                 && frame.frame_pointer.is_none()
-                && g.instructions()
-                    .all(|l| external_repeat_frame(&l.instruction)),
+                && g.instructions().all(|l| {
+                    // The origin walk seeds the captured register at entry and
+                    // rejects any stack value reaching a string operand.
+                    external_repeat_frame(&l.instruction)
+                        || (l.rva == g.range.begin_rva
+                            && homes::captures_entry(g)
+                            && frame.body_start(&g.blocks[0]) > 0
+                            && frame.homes().next().is_some())
+                }),
             "stack address in repeat frame"
         );
     }
-    let mut check_origins = repeat;
+    if slot_proof
+        && g.instructions()
+            .any(|l| matches!(l.instruction.mnemonic, "cpuid" | "xgetbv"))
+    {
+        let first = &g.blocks[0];
+        let prefix = &first.instructions[..frame.body_start(first)];
+        for l in g
+            .instructions()
+            .filter(|l| homes::copies_stack_base(&l.instruction))
+        {
+            ensure!(
+                frame.frame_pointer.is_some() && prefix.iter().any(|loc| loc.rva == l.rva),
+                "unverified processor frame base"
+            );
+        }
+    }
+    let processor = slot_proof
+        && g.instructions()
+            .any(|l| l.instruction.reads_processor_pair() || l.instruction.mnemonic == "wrmsr");
+    let mut check_origins = repeat || processor;
     let a = index.image_analyzer();
     let entry = g.range.begin_rva;
     let relocated = return_input.is_none();
@@ -888,6 +956,11 @@ pub(super) fn verify(
             "unverified repeat frame"
         );
     }
+    // An implicit EDX:EAX overwrite invalidates register bounds established earlier.
+    ensure!(
+        !processor || indexed.is_empty(),
+        "indexed slot across processor access"
+    );
     ensure!(pending_input.is_none(), "missing source return input");
     ensure!(exits > 0, "no verified fixed exit");
     active_exits.extend(&breakpoints);
@@ -1495,7 +1568,11 @@ pub(super) fn verify(
         && {
             let c0 = index.callers.contract_for_extent(entry, 0, 0);
             c0.blocker != Some("public entry")
-                && (!c0.callers.is_empty() || index.callers.address_taken(entry))
+                && (!c0.callers.is_empty()
+                    || index.callers.address_taken(entry)
+                    || (mask == 0
+                        && reads.iter().any(|op| op.entry_offset >= 8)
+                        && index.callers.restored_home(entry)))
         };
     ensure!(
         reads.iter().all(|op| op.entry_offset < 0
@@ -1553,3 +1630,7 @@ fn incoming_reads(
     }
     (flow.len() == events.len() && events.keys().all(|pc| flow.reached(*pc))).then_some(need)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/codegen/framed_fixed.rs"]
+mod tests;

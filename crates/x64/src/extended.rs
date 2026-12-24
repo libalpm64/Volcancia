@@ -40,6 +40,23 @@ impl Reader<'_> {
             }
             return Ok((form.name, args, next));
         }
+        let streaming = match (prefix, op) {
+            (0, 0xc3) => Some(("movnti", width)),
+            (0, 0x2b) => Some(("movntps", 128)),
+            (0x66, 0x2b) => Some(("movntpd", 128)),
+            (0x66, 0xe7) => Some(("movntdq", 128)),
+            _ => None,
+        };
+        if self.slot_effects
+            && let Some((name, bits)) = streaming
+        {
+            let operands = self.two_operands(bits, bits, false)?;
+            ensure!(
+                matches!(operands[0], Operand::Memory { .. }),
+                "expected streaming destination"
+            );
+            return Ok((name, operands, next));
+        }
         if op == 0x38 && matches!(prefix, 0x66 | 0xf3) && self.data.get(self.at) == Some(&0xf6) {
             self.byte()?;
             let width = if self.rex & 8 != 0 { 64 } else { 32 };
@@ -186,6 +203,14 @@ impl Reader<'_> {
                         vec![self.reg_field(m, 32), self.rm(m, 128)?],
                         next,
                     ));
+                }
+                0x30 | 0x32 | 0x33 if self.slot_effects && prefix == 0 && self.rex == 0 => {
+                    let name = match op {
+                        0x30 => "wrmsr",
+                        0x32 => "rdmsr",
+                        _ => "rdpmc",
+                    };
+                    return Ok((name, vec![], next));
                 }
                 0x31 if prefix == 0 => return Ok(("rdtsc", vec![], next)),
                 0xa2 if prefix == 0 => return Ok(("cpuid", vec![], next)),

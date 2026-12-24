@@ -83,6 +83,7 @@ const SET: [&str; 16] = [
 ];
 
 struct Reader<'a> {
+    slot_effects: bool,
     pc_field: Option<usize>,
     data: &'a [u8],
     at: usize,
@@ -307,6 +308,7 @@ impl Reader<'_> {
                 || op == 0x0f
                 || (self.prefix == 0xf3 && matches!(op, 0x90 | 0xc3 | 0xa4 | 0xa5 | 0xaa | 0xab))
                 || (self.prefix == 0x66 && matches!(op, 0x98 | 0x99 | 0xa4 | 0xa5 | 0xaa | 0xab))
+                || (self.slot_effects && self.prefix == 0x66 && matches!(op, 0xed | 0xef))
                 || (self.prefix == 0x66
                     && matches!(op, 0x00..=0x3d | 0x69 | 0x6b | 0x80..=0x8d | 0x90 | 0xa8..=0xa9 | 0xb0..=0xbf | 0xc0..=0xc1 | 0xc6..=0xc7 | 0xd0..=0xd3 | 0xf6..=0xf7 | 0xff)),
             "unsupported prefix/opcode {:02x} {op:02x}",
@@ -318,6 +320,19 @@ impl Reader<'_> {
         let next = Flow::Next;
         let (mnemonic, operands, flow) = match op {
             0x0f => self.escaped()?,
+            0xfa | 0xfb if self.slot_effects && self.rex == 0 => {
+                (if op == 0xfa { "cli" } else { "sti" }, vec![], next)
+            }
+            0xf4 if self.slot_effects && self.rex == 0 => ("hlt", vec![], next),
+            0xec..=0xef if self.slot_effects && self.rex == 0 => {
+                let port = self.reg(2, 16);
+                let acc = self.reg(0, size);
+                if op < 0xee {
+                    ("in", vec![acc, port], next)
+                } else {
+                    ("out", vec![port, acc], next)
+                }
+            }
             0x62 => self.evex(&mut modifier)?,
             0xc4 | 0xc5 => self.vex(op)?,
             0x00..=0x3d if op & 7 <= 5 => {
@@ -570,6 +585,15 @@ pub fn decode_typed(data: &[u8], rva: u32) -> Result<Decoded> {
 /// As decode_typed, plus the exact byte offset of a PC-relative displacement.
 /// Width comes from the relative operand or is four bytes for RIP/EIP memory.
 pub fn decode_with_pc_field(data: &[u8], rva: u32) -> Result<(Decoded, Option<usize>)> {
+    decode_mode(data, rva, false)
+}
+
+/// Decode one exact relocation slot without changing image discovery or caller evidence.
+pub fn decode_slot(data: &[u8], rva: u32) -> Result<Decoded> {
+    Ok(decode_mode(data, rva, true)?.0)
+}
+
+fn decode_mode(data: &[u8], rva: u32, slot_effects: bool) -> Result<(Decoded, Option<usize>)> {
     if data.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) {
         return Ok((
             Decoded {
@@ -583,6 +607,7 @@ pub fn decode_with_pc_field(data: &[u8], rva: u32) -> Result<(Decoded, Option<us
         ));
     }
     let mut reader = Reader {
+        slot_effects,
         pc_field: None,
         data: &data[..data.len().min(15)],
         at: 0,

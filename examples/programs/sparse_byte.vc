@@ -1,0 +1,5 @@
+# Only the requested byte is materialized during replay.
+@require(index < n)
+def sparse_byte(data: buf[u8, n], n: u64, index: u64) -> u64:
+    b: u8 = data[index]
+    return zext(b, u64)

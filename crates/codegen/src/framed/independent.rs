@@ -299,11 +299,15 @@ pub(super) fn compile(
 // Discovery alone is insufficient. Recheck the exact extent, frame and
 // all successors before using an empty frame with no unwind record.
 pub(super) fn frameless(a: &Analyzer<'_>, g: &cfg::Graph, local: bool) -> bool {
-    let entry = g.range.begin_rva;
     matches!(
         g.origin,
         cfg::Origin::FramelessRegion | cfg::Origin::LeafCandidate
-    ) && g.range.unwind_rva.is_none()
+    ) && empty_frame(a, g, local)
+}
+
+fn empty_frame(a: &Analyzer<'_>, g: &cfg::Graph, local: bool) -> bool {
+    let entry = g.range.begin_rva;
+    g.range.unwind_rva.is_none()
         && a.map().lookup(entry).is_none()
         && a.discovery().is_ok_and(|d| {
             d.candidates
@@ -316,32 +320,34 @@ pub(super) fn frameless(a: &Analyzer<'_>, g: &cfg::Graph, local: bool) -> bool {
         && (!local
             || (g.edges().all(|e| e.resolution == Resolution::Block)
                 && g.instructions().any(|l| l.instruction.flow == Flow::Return)))
-        && g.instructions().all(|l| {
-            let i = &l.instruction;
-            i.modifier.is_none()
-                && i.mnemonic != "xchg"
-                && !i.operands.iter().any(|op| {
-                    matches!(
-                        op,
-                        Operand::Register {
-                            name: "rsp" | "esp" | "sp" | "spl",
-                            ..
-                        } | Operand::Memory {
-                            base: Some("rsp" | "esp"),
-                            ..
-                        } | Operand::Memory {
-                            index: Some("rsp" | "esp"),
-                            ..
-                        }
-                    )
-                })
-                && match i.flow {
-                    Flow::Next => cfg::preserves_frame(i) || cfg::region_step(i),
-                    Flow::Jump | Flow::Conditional => true,
-                    Flow::Return => i.mnemonic == "ret" && i.operands.is_empty(),
-                    _ => false,
+        && g.instructions()
+            .all(|l| frameless_instruction(&l.instruction))
+}
+
+fn frameless_instruction(i: &Decoded) -> bool {
+    i.modifier.is_none()
+        && i.mnemonic != "xchg"
+        && !i.operands.iter().any(|op| {
+            matches!(
+                op,
+                Operand::Register {
+                    name: "rsp" | "esp" | "sp" | "spl",
+                    ..
+                } | Operand::Memory {
+                    base: Some("rsp" | "esp"),
+                    ..
+                } | Operand::Memory {
+                    index: Some("rsp" | "esp"),
+                    ..
                 }
+            )
         })
+        && match i.flow {
+            Flow::Next => cfg::preserves_frame(i) || cfg::region_step(i),
+            Flow::Jump | Flow::Conditional => true,
+            Flow::Return => i.mnemonic == "ret" && i.operands.is_empty(),
+            _ => false,
+        }
 }
 
 pub(super) fn compile_indexed(
@@ -360,8 +366,35 @@ pub(super) fn compile_indexed(
         tails,
         external,
         evidence,
-        (index, None),
+        (index, Boundary::Ordinary),
     )
+}
+
+pub(super) enum Boundary<'a> {
+    Ordinary,
+    Landings(&'a BTreeMap<u32, u32>),
+    Adapter(fixed::ReadCheck<'a>),
+}
+
+fn adapter(a: &Analyzer<'_>, g: &cfg::Graph) -> bool {
+    let mut exits = 0;
+    for e in g.edges().filter(|e| e.resolution != Resolution::Block) {
+        if e.kind != EdgeKind::Jump
+            || !(tail::is_direct(e)
+                || matches!(
+                    e.resolution,
+                    Resolution::InferredEntry | Resolution::Indirect
+                ))
+        {
+            return false;
+        }
+        exits += 1;
+    }
+    exits > 0
+        && g.unvisited.is_empty()
+        && (g.origin == cfg::Origin::FramelessRegion
+            || (g.origin == cfg::Origin::JumpThunk && g.instructions().count() == 1))
+        && empty_frame(a, g, false)
 }
 
 #[derive(Debug)]
@@ -391,7 +424,7 @@ pub(super) fn compile_bound(
     tails: bool,
     external: bool,
     evidence: Evidence<'_>,
-    (index, layout): (Option<&RangeCompiler<'_, '_>>, Option<&BTreeMap<u32, u32>>),
+    (index, boundary): (Option<&RangeCompiler<'_, '_>>, Boundary<'_>),
 ) -> Result<Independent> {
     ensure!(arguments <= 16, "too many arguments");
     let graph = a.at(entry)?;
@@ -400,11 +433,21 @@ pub(super) fn compile_bound(
     } else {
         graph
     };
+    let (layout, inferred) = match boundary {
+        Boundary::Ordinary => (None, false),
+        Boundary::Landings(sites) => (Some(sites), false),
+        Boundary::Adapter(fixed::ReadCheck::Relocated(reads)) if reads.is_empty() => (None, true),
+        Boundary::Adapter(_) => bail!("unverified adapter reads"),
+    };
     ensure!(
         graph.range.begin_rva == entry
-            && (graph.origin == cfg::Origin::Runtime
-                || (external
-                    && (tail::import_stub(a, &graph).is_ok() || frameless(a, &graph, true)))),
+            && if inferred {
+                external && tails && arguments == 4 && adapter(a, &graph)
+            } else {
+                graph.origin == cfg::Origin::Runtime
+                    || (external
+                        && (tail::import_stub(a, &graph).is_ok() || frameless(a, &graph, true)))
+            },
         "missing runtime entry"
     );
     ensure!(graph.issues.is_empty(), "graph issue");
@@ -494,6 +537,24 @@ pub(super) fn compile_bound(
     let switches = arguments::switches::validate(a, &graph, &mut decoded, f)?;
     let transfers = tail::validate(a, &graph, &mut decoded, &body, arguments, external, index)?;
     let range_continuation = continuation::validate(a, &graph, &mut decoded, &body)?;
+    if inferred {
+        // A tail may forward an external signature, but it cannot introduce
+        // a known caller stack requirement without a separate caller proof.
+        ensure!(
+            calls.is_empty()
+                && switches.is_empty()
+                && transfers.split.is_empty()
+                && range_continuation.is_none()
+                && body.accesses.is_empty()
+                && transfers.direct.iter().all(|t| t.required.is_empty())
+                && transfers.direct.len() + transfers.indirect.len()
+                    == graph
+                        .edges()
+                        .filter(|e| e.resolution != Resolution::Block)
+                        .count(),
+            "incomplete adapter proof"
+        );
+    }
     decoded.origin = graph.origin;
     let mut generated = ir::lift_independent(&decoded)?;
     replay::relabel(&mut generated, f, graph.range, |_, _| {
@@ -602,3 +663,7 @@ pub(super) fn compile_bound(
         generated,
     })
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/codegen/framed_independent.rs"]
+mod tests;

@@ -65,7 +65,9 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
 impl StablePlacement<'_, '_, '_> {
     /// Identity-only EH4 emission. No relocatable fragment escapes.
     pub fn compile_handler(&self, entry: u32) -> Result<(Vec<u8>, usize)> {
-        let body = self.index.compile_eh_regions(entry, entry)?;
+        let body = self
+            .index
+            .compile_eh_regions(entry, super::fixed::ReadCheck::Normal)?;
         Ok((body.fragment.bytes, body.fragment.encoded))
     }
     pub fn compile(&self, entry: u32) -> Result<StableBody> {

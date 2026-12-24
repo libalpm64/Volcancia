@@ -162,6 +162,7 @@ impl Graph {
                 statement: ip,
             });
             match &f.statements[ip] {
+                Statement::Trap { .. } => return Err(InlineSkip::Unsupported),
                 Statement::Map { .. } | Statement::Init { .. } | Statement::Store { .. } => {
                     return Err(InlineSkip::ArrayAccess);
                 }

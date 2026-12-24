@@ -348,13 +348,35 @@ Verify the signatures and outgoing stack arguments beyond home space. Check poin
 
 The [native test](../tests/independent/main.rs) relinks five callers against unchanged external definitions. It checks linked bytes and unwind records before comparing returns and output words.
 
+### Instructions with external effects
+
+If a function fails to decode, fixed relocation can retry it at the original
+instruction offsets. A complete retry can confirm which stack arguments
+a caller wrote before an existing call. The call sites and destinations
+must match the first pass. A newly discovered call supplies no evidence.
+
+The interpreter never touches hardware. A counter read produces one unknown
+sample split between EDX and EAX. Port operations and memory fences keep
+their order. The interpreter stops at a halt, an interrupt control change
+or a processor register write. Replay assumes the same external events
+and processor state in both runs.
+
+A leaf that runs CPUID or XGETBV can use RBP to reach local variables.
+The compiler checks where the prologue set RBP and verifies each stack
+access against the frame.
+
+Streaming stores keep their original store policy. Before either half of
+a 16-byte store runs, the interpreter checks alignment and write access to
+the entire destination.
+
 ### Fault exits in independent compilation
 
-An original two-byte UD2 ends its block at the current stack depth. The
-compiler emits the faulting instruction and checks its trap descriptor,
-decoded instruction and source RVA during replay. A call immediately before
-the fault still has its own return address and continuation. No assumption
-about whether the callee returns follows from the fault.
+UD2 ends a block at its current stack depth. Fixed relocation also recognizes
+the Windows fast-fail instruction INT 29h when the block has no successors.
+Replay checks the instruction bytes and the trap record at the original
+address. A different interrupt vector fails this check.
+
+A call before a fault still needs a continuation. The fault tells us nothing about whether the callee returns.
 
 The stack checker processes all reads before the fault. A paired-memory
 certificate requires the same ordered operations, a matching final fault at
@@ -372,7 +394,15 @@ Returning paths and ordinary tails still need their restores.
 
 A discovered import thunk must start at an exact entry outside the runtime table. Its only instruction is a six-byte RIP-relative jump. The decoded operand and import relocation must agree with the declared slot and symbol. Supply the original slot binding. This leaf has no unwind record.
 
-For a tail transfer into an inferred leaf or jump thunk, the compiler checks the exact range, frameless instructions and alignment. It follows successors within a fixed budget. The caller must supply every fixed byte that any destination in the chain reads.
+RangeCompiler can also rebuild a frameless function that ends in a jump.
+For example, it can adjust RCX and jump to an import. The compiler checks
+the whole function and replays each jump. It rejects stack accesses and
+any known stack argument requirement along the chain. The linker still
+needs the original import binding.
+
+When a separate function jumps into a leaf or thunk, the compiler follows
+the chain within a fixed budget. Its caller must supply every stack argument
+byte the chain reads.
 
 #### Destinations in the original image
 
@@ -380,13 +410,19 @@ RangeCompiler checks an exception target's handler table, original prologue and 
 
 A call into a gap in executable code needs a typed COFF entry at the exact destination. The first instruction must decode without overlapping a runtime range, loader field or competing function start. Preserve the call operand and continuation. The declaration says nothing about the callee's effects.
 
-A frameless adapter also needs an exact COFF entry. It can use up to 16 instructions ending in an indirect jump. Before that jump it can only copy full-width volatile registers or perform unindexed loads derived from Win64 register arguments. Keep the adapter at its original address and record the last operand in open_successors. The target and signature remain unknown.
+A frameless adapter left in an executable gap also needs an exact COFF entry. It can use up to 16 instructions ending in an indirect jump. Before that jump it can only copy full-width volatile registers or perform unindexed loads derived from Win64 register arguments. Keep the adapter at its original address and record the last operand in open_successors. The target and signature remain unknown.
 
 #### Tail transfers
 
 An indirect tail must restore the frame in both versions and leave RSP at its entry value. The register or address operand must match, including any required slot relocation. Preserve external entry identities, pointer values, stack arguments and the runtime ABI.
 
 A direct tail can reach an import thunk or a chain ending in an indirect jump. The compiler checks the recorded destination or exact discovered thunk and follows direct edges under a bounded analysis of fixed slots. Each entry in open_successors still represents an unresolved transfer. An empty required list covers only known fixed accesses.
+
+A public wrapper can call a helper and then jump to a private function.
+If that jump is the only known way in, the compiler checks that the wrapper
+restores the stack first. The private function can then read from the caller's
+32 bytes of home space. Each byte it reads must match in both versions.
+This check gives no guarantee about stack arguments.
 
 #### Branches and fallthrough
 
@@ -708,7 +744,7 @@ The harness records known masks, entry stack, site RVA, transfer or finding kind
 
 Unknown transfers distinguish IndirectCall, IndirectJump, InferredEntry, CrossRange, DepthLimit and Gap. An import annotation describes a declared slot. No slot read, runtime target lookup, speculative jump or inferred call is permitted. INT, INT3 and UD2 produce Trap markers.
 
-The INT vector is descriptive only. FLD, FNINIT, CVTDQ2PD, SUBSD, DIVSD, MULSD and ADDSD mean “float, unsupported by integer IR”. REP STOS and MOVS retain their RCX expression and input DF, RSI and RDI. No memory access is inferred from a stop.
+The interpreter records the INT vector without executing the interrupt. FLD, FNINIT, CVTDQ2PD, SUBSD, DIVSD, MULSD and ADDSD mean “float, unsupported by integer IR”. REP STOS and MOVS retain their RCX expression and input DF, RSI and RDI. No memory access is inferred from a stop.
 
 ## ABI and failure policy
 
@@ -1808,6 +1844,10 @@ reads before writing, including overlapping copies. RCX counts elements,
 DF chooses the direction and zero iterations require no memory access.
 The ordinary analysis lifter retains its existing memory-loop findings.
 
+Some prologues copy RSP into RAX or R11 to save registers. Fixed relocation
+tracks that copy through the function. If a stack address reaches a string
+operand, the compiler rejects the operation.
+
 SHLD and SHRD use the low five count bits, or six for 64-bit operands.
 An effective zero preserves status flags. A count above 16 on a word
 operand leaves the result and status flags undefined.
@@ -1958,7 +1998,9 @@ The separate source-only count measures how many additional ranges can be recomp
 
 ### Relocating MSVC FH3 cleanup ranges
 
-For single-owner, RBP-based cleanup-only records, the compiler recognizes the static FH3 adapter and checks its direct callees, the descriptor, unwind actions, local state slot and ordered instruction boundaries. Catch tables, exception specifications and local cleanup targets remain unsupported. The original image, handler, external cleanup functions and action table must remain mapped.
+The compiler can move a function that uses FH3 for cleanup. It checks the handler, unwind actions and state transitions for a single owner. The original handler and cleanup functions must stay mapped together with the action table. Catch tables, exception specifications and local cleanup targets remain unsupported.
+
+Some functions initialize the unwind state before saving the last register. The verifier checks that the store of -2 reaches the slot named in FuncInfo. If the handler also checks a stack cookie, the two slots must be separate. Moving FuncInfo changes its address but leaves the adjacent cookie descriptor intact.
 
 The slot encoder preserves instruction offsets. Each IP-to-state entry receives the same delta as the code. The emitted fragment has no ready-made runtime row. Place its pending unwind bytes at exactly pending_unwind_rva in immutable mapped storage, reserve the whole record before placing another fragment and call bind_unwind to obtain the row.
 
@@ -1970,7 +2012,7 @@ The append-only compiler expands bounded dispatches before checking the primary 
 
 A changed resume set, a lost edge proof or a target outside the owner stops compilation. State thresholds never create roots. Inline table extents pass the ordinary table verifier and the exception gap checks together. External tables and their original cases remain mapped under the existing append-only contract.
 
-A direct call back to the primary entry must have a verified continuation. The caller provides an aligned call frame with shadow space. Only the continuation receives the post-call stack and register state. The callee starts with the ordinary entry state. A direct call to the middle of a region remains unsupported. The fixed-slot encoder rebases recursive calls to the new entry.
+A direct call back to the primary entry must have a verified continuation. The caller provides an aligned call frame with shadow space. Only the continuation receives the post-call stack and register state. The callee starts with the ordinary entry state. A direct call to the middle of a region remains unsupported. When a five-byte direct call targets its own entry, both ends move by the same amount. Replay checks that the bytes stay unchanged and the call lands at the new entry.
 
 ### Disconnected blocks with a shared frame
 
@@ -1981,6 +2023,8 @@ Every new block must have a path back to established code. The inherited state i
 For an image-relative switch, a guarded selector and a byte-remap destination may use different registers. CDQE is valid between image-base setup and indexing only when the unsigned guard proves a nonnegative value below the table limit. The verifier checks the register used to read the byte map and every byte index before rebasing the table.
 
 A forwarded call to a short-aligned helper can use an independently synchronized predecessor sequence. The verifier decodes forward from a full 15-byte breakpoint run, checks the intervening leaf boundaries, verifies padding and rejects conflicting references. The emitted call keeps the original stub destination. This check supplies no assumptions about the returned value or memory effects.
+
+A direct call can also land on a 16-byte boundary after a mix of breakpoints and NOPs. The relocation pass tries decoding at each of the preceding 15 bytes. Every decode must end within the padding. A conflicting reference rules out that boundary.
 
 ### Inline switches after a trap
 
@@ -1996,9 +2040,17 @@ The compiler checks where each register was saved and how the callee can affect 
 
 A register store can precede the allocation whose unwind offset records it. For straight-line version 1 setup, the compiler matches each store to an entry-relative slot and checks the final depth, saved register, effective offset and unwind order. A volatile copy of entry RSP may address the store. Re-entry into setup, an unaccounted instruction or a conflict with a saved slot invalidates the proof.
 
+A prologue can continue after the stack allocation. For example, it may load a global value into RAX and save it in a local slot. Fixed relocation checks that store with the rest of the body and preserves the full prologue length in the original unwind record.
+
 Fixed-slot emission retains priority for these saves. Standalone compact emission can also handle a fully local control-flow graph with explicit returns. It verifies all restore paths, pairs the decoded operations with their sources, checks every setup offset and length, and reconstructs the frame from the emitted code. Delayed saves, probes, handlers, chained records and version 2 epilogues retain their specialized requirements.
 
+When a redundant prefix changes the size of a push, pop or NOP, relocation can keep it in the original slot. The encoder must reproduce every source byte and decode the same instruction. This also applies to chained ranges and functions with a verified stack cookie.
+
 Outgoing analysis may use the verified frame to locate the body. An early home store supplies no outgoing argument bytes. A tail target using saved home registers needs a separate proof for protected slots and restores along every exit. The ordinary transitive argument footprint still applies.
+
+A tail target can call a stack probe before allocating its frame. The verifier checks the helper and the size in RAX against the unwind record. Only the probe may return to the instruction that subtracts RAX from RSP. The next instruction starts the ordinary stack checks.
+
+A tail target with a C exception handler can return through a landing pad. Each pad starts with the frame still allocated and no registers marked as restored. Every return path must restore the saved registers. A filter must either select the handler unconditionally or match the CRT sequence that reads the exception record without accessing the parent frame.
 
 During fixed-frame origin analysis, a direct call may inspect private bytes written by unconditional stores on every incoming path. Each byte of a load or comparison through a tracked argument must be covered. Shadow space, saved registers and outstanding pointer spills cannot supply this evidence.
 

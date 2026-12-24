@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn slot_replay_needs_identical_direct_call_sites() {
+    let sites = [Site {
+        definition: None,
+        handler: None,
+        owner: 10,
+        pc: 20,
+        allocation: None,
+        written: 0,
+        blocker: Some("unverified caller frame"),
+    }];
+    let mut calls = BTreeSet::from([(20, Some(80)), (30, None)]);
+    assert!(direct_sites_match(&calls, 10, 80, &sites));
+    assert!(!direct_sites_match(&calls, 10, 81, &sites));
+    calls.insert((40, Some(80)));
+    assert!(!direct_sites_match(&calls, 10, 80, &sites));
+}
+
+#[test]
+fn home_wrapper_copies_only_full_width_volatile_registers() {
+    let copy = |bytes: &[u8]| volatile_copy(&volcanica_x64::decode_typed(bytes, 0x1000).unwrap());
+    assert!(copy(&[0x49, 0x89, 0xc9]));
+    assert!(!copy(&[0x48, 0x89, 0xe1]));
+    assert!(!copy(&[0x48, 0x89, 0xcc]));
+    assert!(!copy(&[0x48, 0x89, 0xcb]));
+    assert!(!copy(&[0x89, 0xca]));
+    assert!(!copy(&[0x48, 0x8b, 0x11]));
+}
+
+#[test]
 fn secondary_caller_requires_exact_internal_branch() {
     let edge = cfg::Edge {
         from_rva: 30,

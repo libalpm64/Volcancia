@@ -10,7 +10,14 @@ fn verify_arrays(layout: &Layout, code: &[cfg::Located]) -> Result<()> {
     for a in &layout.arrays {
         ensure!(
             a.stride as usize == a.array.stride()
-                && (1..=128).contains(&a.array.length)
+                && if let Some(buf) = a.array.buffer {
+                    buf.pointer < layout.slots.len()
+                        && buf.length < layout.slots.len()
+                        && a.array.length == 0
+                        && a.array.ty == lang::Type::U8
+                } else {
+                    (1..=128).contains(&a.array.length)
+                }
                 && a.offset <= layout.frame_bytes
                 && layout.frame_bytes <= 4096,
             "malformed array layout"
@@ -71,10 +78,53 @@ fn verify_arrays(layout: &Layout, code: &[cfg::Located]) -> Result<()> {
                 }
                 continue;
             }
+            if let Operand::Memory {
+                base: Some("r11"), ..
+            } = arg
+            {
+                ensure!(i >= 5, "missing buffer guard");
+                let window = &code[i - 5..i];
+                let (base, idx, cmp, jump, trap) = (
+                    &window[0].instruction,
+                    &window[1].instruction,
+                    &window[2].instruction,
+                    &window[3].instruction,
+                    &window[4].instruction,
+                );
+                let at = i64::from(item.rva);
+                let valid = layout.arrays.iter().any(|a| {
+                    a.array.buffer.is_some_and(|b| {
+                        arg == a.memory(None)
+                            && base.operands == [reg("r11"), layout.slot(b.pointer)]
+                            && cmp.operands == [reg("r10"), layout.slot(b.length)]
+                            && ((item.instruction.mnemonic == "movzx"
+                                && item.instruction.operands == [low("eax"), arg])
+                                || (item.instruction.mnemonic == "mov"
+                                    && item.instruction.operands == [arg, a.accumulator()]))
+                    })
+                });
+                ensure!(
+                    valid
+                        && base.mnemonic == "mov"
+                        && idx.mnemonic == "mov"
+                        && idx.operands.first() == Some(&reg("r10"))
+                        && cmp.mnemonic == "cmp"
+                        && jump.mnemonic == "jb"
+                        && jump.direct_target() == Some(at)
+                        && trap.mnemonic == "ud2"
+                        && targets.get(&at) == Some(&1)
+                        && window[1..]
+                            .iter()
+                            .all(|l| !targets.contains_key(&i64::from(l.rva))),
+                    "invalid byte buffer guard at {at}"
+                );
+                guards += 1;
+                continue;
+            }
             let a = layout
                 .arrays
                 .iter()
-                .find(|a| a.memory(None) == arg)
+                .find(|a| a.array.buffer.is_none() && a.memory(None) == arg)
                 .context("invalid indexed address")?;
             ensure!(i >= 3, "unguarded array access");
             let (cmp, jump, trap) = (&code[i - 3], &code[i - 2], &code[i - 1]);
@@ -95,8 +145,22 @@ fn verify_arrays(layout: &Layout, code: &[cfg::Located]) -> Result<()> {
             guards += 1;
         }
     }
+    let mut explicit = BTreeSet::new();
+    for &index in &layout.trap_statements {
+        let pc = *layout
+            .statements
+            .get(index)
+            .context("missing trap statement")?;
+        ensure!(
+            explicit.insert(pc)
+                && code
+                    .iter()
+                    .any(|i| i.rva == pc && i.instruction.mnemonic == "ud2"),
+            "invalid source trap"
+        );
+    }
     ensure!(
-        guards
+        guards + explicit.len()
             == code
                 .iter()
                 .filter(|x| x.instruction.flow == Flow::Trap)
@@ -220,6 +284,9 @@ pub struct Checked<'a> {
 
 #[derive(Debug, Serialize)]
 pub struct Trial {
+    pub model_steps: u64,
+    pub ir_steps: u64,
+    pub buffer_bytes: usize,
     pub result: u64,
     pub calls: usize,
     pub branches: usize,
@@ -296,6 +363,14 @@ impl Body {
             "program layout mismatch"
         );
         for (index, (f, shape)) in program.functions().iter().zip(&self.functions).enumerate() {
+            ensure!(
+                shape.trap_statements.iter().copied().eq(f
+                    .statements
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| matches!(s, Statement::Trap { .. }).then_some(i))),
+                "source trap layout mismatch"
+            );
             inline::verify(program, index, &shape.inline_sites)?;
             let inlined = |i| {
                 shape
@@ -375,16 +450,21 @@ impl Body {
         let mut guard_blocks = BTreeSet::new();
         let mut block_sizes = BTreeMap::new();
         for g in graphs.values() {
+            let layout = &self
+                .functions
+                .iter()
+                .find(|f| f.start == g.range.begin_rva)
+                .context("missing layout")?;
             for (i, b) in g.blocks.iter().enumerate() {
                 block_sizes.insert(b.begin_rva, b.instructions.len() as u64);
                 if b.instructions
                     .last()
                     .is_some_and(|i| i.instruction.flow == Flow::Conditional)
                 {
-                    if g.blocks
-                        .get(i + 1)
-                        .is_some_and(|next| next.instructions[0].instruction.flow == Flow::Trap)
-                    {
+                    if g.blocks.get(i + 1).is_some_and(|next| {
+                        next.instructions[0].instruction.flow == Flow::Trap
+                            && !layout.statements.contains(&next.begin_rva)
+                    }) {
                         guard_blocks.insert(b.begin_rva);
                     } else {
                         branch_blocks.insert(b.begin_rva);
@@ -414,7 +494,22 @@ impl Checked<'_> {
 
     /// Execute only the source model and decoded IR, with bounded guest memory.
     pub fn compare(&self, inputs: &[u64], limit: usize) -> Result<Trial> {
-        let expected = self.program.run(inputs, limit)?;
+        self.compare_with_budget(
+            inputs,
+            lang::program::VerificationBudget {
+                model_steps: limit,
+                ir_steps: 4_000_000,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn compare_with_budget(
+        &self,
+        inputs: &[u64],
+        limits: lang::program::VerificationBudget,
+    ) -> Result<Trial> {
+        let expected = self.program.run_with_budget(inputs, limits)?;
         let mut regs = BTreeMap::from([
             (Location::Rsp, SP),
             (Location::ImageBase, 0x140000000),
@@ -431,9 +526,27 @@ impl Checked<'_> {
             };
             regs.insert(ir::DirectCall::ABI_INPUTS[i], raw);
         }
+        let mut guest = ir::Snapshot::with_sparse_budget(limits.memory_bytes);
+        let memory = if self.layout.arrays.iter().any(|a| a.array.buffer.is_some()) {
+            guest.scratch(SP - 4096, 4096)?;
+            for a in &self.layout.arrays {
+                if let Some(buf) = a.array.buffer {
+                    if inputs[buf.length] != 0 {
+                        guest.map_pattern(
+                            inputs[buf.pointer],
+                            inputs[buf.length],
+                            buf.pattern(),
+                        )?;
+                    }
+                }
+            }
+            &guest
+        } else {
+            &self.memory
+        };
         let end = self
             .function
-            .run_with_memory(&regs, &self.memory, 4_000_000)?;
+            .run_with_memory(&regs, memory, limits.ir_steps)?;
         ensure!(end.return_rva.is_some(), "incomplete generated return");
         for loc in SAVED.into_iter().chain([Location::Rsp, Location::Df]) {
             ensure!(
@@ -528,7 +641,40 @@ impl Checked<'_> {
             local_checks += 1;
         }
         let mut array_checks = 0;
-        for (a, values) in self.layout.arrays.iter().zip(expected.arrays) {
+        for (id, (a, values)) in self.layout.arrays.iter().zip(expected.arrays).enumerate() {
+            if let Some(buf) = a.array.buffer {
+                let begin = inputs[buf.pointer];
+                let limit = begin
+                    .checked_add(inputs[buf.length])
+                    .context("buffer address wraps")?;
+                let model = &expected.buffers[id];
+                // Both engines start from the same pattern. Compare the union of
+                // model touches and IR writes, including any unexpected store.
+                for (&i, &value) in model {
+                    let actual = match end.written.get(&(begin + i)) {
+                        Some(bits) => bits.concrete(Type::I8).context("unknown buffer output")?,
+                        None => u64::from(buf.pattern().at(i)),
+                    };
+                    ensure!(
+                        actual == u64::from(value),
+                        "wrong buffer byte {}[{i}]",
+                        a.array.name
+                    );
+                    array_checks += 1;
+                }
+                for (&addr, bits) in end.written.range(begin..limit) {
+                    let i = addr - begin;
+                    if !model.contains_key(&i) {
+                        ensure!(
+                            bits.concrete(Type::I8) == Some(u64::from(buf.pattern().at(i))),
+                            "unexpected buffer change {}[{i}]",
+                            a.array.name
+                        );
+                        array_checks += 1;
+                    }
+                }
+                continue;
+            }
             for (i, n) in values.into_iter().enumerate() {
                 let addr = base + u64::from(a.offset) + i as u64 * u64::from(a.stride);
                 for (j, byte) in n
@@ -550,6 +696,9 @@ impl Checked<'_> {
             }
         }
         Ok(Trial {
+            model_steps: expected.visits.iter().flatten().sum(),
+            ir_steps: end.steps,
+            buffer_bytes: expected.buffers.iter().map(BTreeMap::len).sum(),
             inlined_calls,
             folded_branches,
             unrolled_iterations,

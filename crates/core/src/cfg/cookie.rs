@@ -70,6 +70,28 @@ const TAIL_CHECKER: [u8; 99] = [
     0x00, 0x00, 0x00,
 ];
 
+// This wrapper reads a FuncInfo RVA followed by a separate GS descriptor.
+// Both calls must resolve independently before the record can be moved.
+const GS_FH3: [u8; 143] = [
+    0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48,
+    0x89, 0x78, 0x20, 0x41, 0x56, 0x48, 0x83, 0xec, 0x20, 0x49, 0x8b, 0x59, 0x38, 0x48, 0x8b, 0xf2,
+    0x4d, 0x8b, 0xf0, 0x48, 0x8b, 0xe9, 0x4c, 0x8d, 0x43, 0x04, 0x49, 0x8b, 0xd1, 0x48, 0x8b, 0xce,
+    0x49, 0x8b, 0xf9, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x44, 0x8b, 0x5b, 0x04, 0x44, 0x8b, 0x55, 0x04,
+    0x41, 0x8b, 0xc3, 0x41, 0x83, 0xe3, 0x02, 0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x41, 0x23, 0xc0,
+    0x41, 0x80, 0xe2, 0x66, 0x44, 0x0f, 0x44, 0xd8, 0x45, 0x85, 0xdb, 0x74, 0x14, 0x4c, 0x8b, 0xcf,
+    0x4d, 0x8b, 0xc6, 0x48, 0x8b, 0xd6, 0x48, 0x8b, 0xcd, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x44, 0x8b,
+    0xc0, 0x48, 0x8b, 0x5c, 0x24, 0x30, 0x48, 0x8b, 0x6c, 0x24, 0x38, 0x48, 0x8b, 0x74, 0x24, 0x40,
+    0x48, 0x8b, 0x7c, 0x24, 0x48, 0x41, 0x8b, 0xc0, 0x48, 0x83, 0xc4, 0x20, 0x41, 0x5e, 0xc3,
+];
+
+fn gs_fh3_calls(pc: u32, bytes: &[u8]) -> Result<(u32, u32)> {
+    let mut code: [u8; 143] = bytes.try_into()?;
+    code[52..56].fill(0);
+    code[106..110].fill(0);
+    ensure!(code == GS_FH3, "unknown GS FH3 wrapper");
+    Ok((relative(pc, bytes, 56)?, relative(pc, bytes, 110)?))
+}
+
 fn handler_target(pc: u32, code: &[u8], template: &[u8], end: usize) -> Result<u32> {
     ensure!(
         (4..=template.len()).contains(&end)
@@ -499,6 +521,38 @@ impl Analyzer<'_> {
             }
             if self.fh3_personality(h, short_adapter).is_ok() {
                 return self.fh3_cleanup(row, u, record, info, expand);
+            }
+        }
+        if usage == EhUse::Placement && u.frame_register.is_none() && u.exception_handler {
+            let wrapper = self.forwarding_end(h)?;
+            if let Some(row_end) = wrapper.checked_add(GS_FH3.len() as u32)
+                && let Ok(code) = self.pe.code(wrapper, row_end)
+                && let Ok((checker, dispatch)) = gs_fh3_calls(wrapper, code)
+            {
+                let helper = self.forwarding_end(checker)?;
+                let tail = self.pe.code(
+                    helper,
+                    helper
+                        .checked_add(TAIL_CHECKER.len() as u32)
+                        .context("checker overflow")?,
+                )?;
+                let comparison = handler_target(helper, tail, &TAIL_CHECKER, TAIL_CHECKER.len())?;
+                let cookie_rva = self.comparison_slot(comparison, true)?;
+                self.fh3_personality(dispatch, true)?;
+                let full = read(row.unwind_rva, at + 12)?;
+                let descriptor = u32::from_le_bytes(full[at + 8..].try_into()?);
+                let slot = descriptor & !7;
+                ensure!(
+                    matches!(descriptor & 7, 2 | 3) && u64::from(slot) + 8 <= u.stack_bytes,
+                    "invalid GS FH3 descriptor"
+                );
+                let (g, resumes, mut proof) = self.fh3_cleanup(row, u, full, info, expand)?;
+                proof.cookie = Some(CookieHandler {
+                    handler_rva: h,
+                    cookie_rva,
+                    slot,
+                });
+                return Ok((g, resumes, proof));
             }
         }
         ensure!(u.frame_register.is_none(), "unsupported EH owner");

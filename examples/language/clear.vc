@@ -1,0 +1,6 @@
+img = Image("../../target/vc-lab/flags.dll")
+
+def clear(mask: u64, flags: u64) -> u64:
+    return (~mask) & flags
+
+verify(img.lift("clear_flags"), clear)

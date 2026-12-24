@@ -547,6 +547,27 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             };
             e.pair(&[0x0f, opcode], *dst, *src)?;
         }
+        ("movnti", [dst @ Memory { bits: 32 | 64, .. }, src @ Register { .. }]) => {
+            ensure!(width(*dst) == width(*src), "streaming store width mismatch");
+            e.size(width(*src))?;
+            e.pair(&[0x0f, 0xc3], *src, *dst)?;
+        }
+        (
+            "movntps" | "movntpd" | "movntdq",
+            [
+                dst @ Memory { bits: 128, .. },
+                src @ Register { bits: 128, .. },
+            ],
+        ) => {
+            if name != "movntps" {
+                e.prefix.push(0x66);
+            }
+            e.pair(
+                &[0x0f, if name == "movntdq" { 0xe7 } else { 0x2b }],
+                *src,
+                *dst,
+            )?;
+        }
         ("bswap", [dst @ Register { bits: 32 | 64, .. }]) => {
             e.size(width(*dst))?;
             let n = e.reg(*dst, 1)?;
@@ -847,8 +868,57 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
                 *mem,
             )?;
         }
+        (
+            "in",
+            [
+                acc,
+                Register {
+                    name: "dx",
+                    bits: 16,
+                },
+            ],
+        )
+        | (
+            "out",
+            [
+                Register {
+                    name: "dx",
+                    bits: 16,
+                },
+                acc,
+            ],
+        ) => {
+            let op = if name == "in" { 0xec } else { 0xee };
+            match acc {
+                Register {
+                    name: "al",
+                    bits: 8,
+                } => e.body.push(op),
+                Register {
+                    name: "ax",
+                    bits: 16,
+                } => {
+                    e.prefix.push(0x66);
+                    e.body.push(op + 1);
+                }
+                Register {
+                    name: "eax",
+                    bits: 32,
+                } => e.body.push(op + 1),
+                _ => bail!("invalid I/O accumulator"),
+            }
+        }
         ("cpuid", []) => e.body.extend([0x0f, 0xa2]),
         ("xgetbv", []) => e.body.extend([0x0f, 0x01, 0xd0]),
+        ("cli", []) => e.body.push(0xfa),
+        ("sti", []) => e.body.push(0xfb),
+        ("wrmsr", []) => e.body.extend([0x0f, 0x30]),
+        ("rdtsc", []) => e.body.extend([0x0f, 0x31]),
+        ("rdmsr", []) => e.body.extend([0x0f, 0x32]),
+        ("rdpmc", []) => e.body.extend([0x0f, 0x33]),
+        ("hlt", []) => e.body.push(0xf4),
+        ("sfence", []) => e.body.extend([0x0f, 0xae, 0xf8]),
+        ("mfence", []) => e.body.extend([0x0f, 0xae, 0xf0]),
         ("lfence", []) => e.body.extend([0x0f, 0xae, 0xe8]),
         ("nop", []) if i.modifier.is_none() && i.len <= 1 => e.body.push(0x90),
         ("leave", []) => e.body.push(0xc9),

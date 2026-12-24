@@ -34,6 +34,8 @@ Volcanica's .vc language lets you query a function's SSA, simplify symbolic expr
 ((a | b) + (a & b))  →  a + b
 ```
 
+The [dynamic copy example](examples/programs/dynamic_copy.vc) shows how Volcanica proves buffer accesses stay in bounds for a runtime length. You can [set verification budgets](docs/verified-scripts.md#dynamic-buffer-verification) independently of that length.
+
 [Language guide](docs/language.md) · [Examples](examples/README.md)
 
 ## Usage

@@ -605,7 +605,7 @@ fn replay(
                 .begin_rva
                 .checked_add(off)
                 .context("opaque placement")?;
-            let out = volcanica_x64::decode_typed(data, new_pc)?;
+            let out = volcanica_x64::decode_slot(data, new_pc)?;
             // Relative fields change at placement. Compare their decoded
             // destinations, never a displacement or an inferred runtime address.
             let target = i.direct_target().map(u32::try_from).transpose()?;

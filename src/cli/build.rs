@@ -19,6 +19,8 @@ use volcanica::{lang, object, program, sha256};
 
 #[derive(Args)]
 pub(super) struct Options {
+    #[command(flatten)]
+    budget: super::compile::BudgetOptions,
     /// One object and export per source file. Each stem must be a unique identifier.
     #[arg(required = true)]
     files: Vec<PathBuf>,
@@ -79,16 +81,27 @@ fn compile(o: &Options, t: &Task) -> Result<Artifact> {
     let checked = body.check(&p)?;
     let mut seed = 0x9e3779b97f4a7c15u64;
     let mut inputs = vec![];
-    for trial in 0..o.trials {
-        let args =
+    let mut passed = 0;
+    for trial in 0..o.trials.saturating_mul(8).max(64) {
+        if passed == o.trials {
+            break;
+        }
+        let mut args =
             super::compile::trial_args(&p.entry().slots[..p.entry().parameters], trial, &mut seed);
-        checked
-            .compare(&args, 16384)
-            .with_context(|| format!("trial {trial} inputs {args:?}"))?;
+        super::compile::place_buffers(&p, &mut args, Some(trial))?;
+        match checked.compare_with_budget(&args, o.budget.resolve(&p)) {
+            Err(e) if e.is::<lang::program::OutsideDomain>() => continue,
+            r => r.with_context(|| format!("trial {trial} inputs {args:?}"))?,
+        };
+        passed += 1;
         if o.speed {
             inputs.push(args)
         }
     }
+    ensure!(
+        passed == o.trials,
+        "insufficient inputs satisfying the entry preconditions"
+    );
     let backend = if o.speed {
         object::Backend::Speed { inputs: &inputs }
     } else {
@@ -212,11 +225,12 @@ impl Session {
                 fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
             let key = sha256(
                 format!(
-                    "{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{:?}:{}",
                     env!("VOLCANICA_BUILD_ID"),
                     name,
                     o.speed,
                     o.trials,
+                    o.budget,
                     sha256(source.as_bytes())
                 )
                 .as_bytes(),
@@ -334,7 +348,11 @@ pub(super) fn run(o: Options) -> Result<()> {
             "build" => session.build(&o),
             _ => Err(anyhow::anyhow!("expected build or quit")),
         };
-        let reply = result.unwrap_or_else(|e| json!({"ok":false,"error":format!("{e:#}")}));
+        let reply = result.unwrap_or_else(|e| {
+            if let Some(stop)=e.downcast_ref::<volcanica::ir::BudgetExceeded>() {
+                json!({"ok":false,"status":"incomplete","reason":"budget_exceeded","budget":stop,"error":format!("{e:#}")})
+            } else { json!({"ok":false,"error":format!("{e:#}")}) }
+        });
         writeln!(stdout, "{reply}")?;
         stdout.flush()?;
     }

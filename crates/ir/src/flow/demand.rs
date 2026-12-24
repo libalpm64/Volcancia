@@ -61,13 +61,33 @@ pub(in crate::ir) fn inputs(
                 push(v, all);
             }
         }
+        Op::ProcessorRead { selector, .. } => {
+            if let Some(value) = selector {
+                push(value, all);
+            }
+        }
+        Op::ProcessorWrite {
+            selector,
+            low,
+            high,
+        } => {
+            for v in [selector, low, high] {
+                push(v, all);
+            }
+        }
+        Op::PortIo { port, output } => {
+            push(port, all);
+            if let Some(value) = output {
+                push(value, all);
+            }
+        }
         Op::ProcessorQuery { leaf, selector, .. } => {
             if let Some(value) = leaf {
                 push(value, all);
             }
             push(selector, all);
         }
-        Op::Constant { .. } | Op::Undefined | Op::LFence => {}
+        Op::Constant { .. } | Op::Undefined | Op::LFence | Op::SystemBarrier { .. } => {}
         Op::Store { source, .. } => push(source, mask),
         Op::Load { address, .. } | Op::Prefetch { address, .. } => push(address, all),
         Op::Extract { source, offset } => push(source, mask << offset),

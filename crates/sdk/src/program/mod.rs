@@ -42,6 +42,8 @@ pub struct Layout {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub arrays: Vec<ArrayLayout>,
     pub statements: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trap_statements: Vec<usize>,
     pub call_sites: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inline_sites: Vec<InlineSite>,
@@ -109,14 +111,22 @@ impl ArrayLayout {
         Operand::Memory {
             address_bits: 64,
             segment: None,
-            base: Some("rsp"),
+            base: Some(if self.array.buffer.is_some() {
+                "r11"
+            } else {
+                "rsp"
+            }),
             index: if index.is_some() { None } else { Some("r10") },
             scale: if index.is_some() {
                 1
             } else {
                 self.stride as u8
             },
-            displacement: (self.offset + index.unwrap_or(0) as u32 * self.stride) as i32,
+            displacement: if self.array.buffer.is_some() {
+                0
+            } else {
+                (self.offset + index.unwrap_or(0) as u32 * self.stride) as i32
+            },
             bits: (self.stride * 8) as u16,
         }
     }
@@ -129,7 +139,12 @@ impl ArrayLayout {
         m
     }
     fn accumulator(&self) -> Operand {
-        if self.stride == 4 {
+        if self.stride == 1 {
+            Operand::Register {
+                name: "al",
+                bits: 8,
+            }
+        } else if self.stride == 4 {
             low("eax")
         } else {
             reg("rax")
@@ -258,6 +273,15 @@ impl Builder {
     // Each failing edge ends at its own finding in the re-lifted graph.
     fn element(&mut self, f: &Layout, array: usize, index: Atom) -> Result<Operand> {
         let info = &f.arrays[array];
+        if let Some(buf) = info.array.buffer {
+            self.op("mov", vec![reg("r11"), f.slot(buf.pointer)])?;
+            self.op("mov", vec![reg("r10"), f.operand(index)])?;
+            self.op("cmp", vec![reg("r10"), f.slot(buf.length)])?;
+            let pass = self.transfer("jb")?;
+            self.op("ud2", vec![])?;
+            self.patch(pass, self.pc)?;
+            return Ok(info.memory(None));
+        }
         match index {
             Atom::Constant(n) => {
                 ensure!(n < info.array.length as u64, "literal index out of bounds");
@@ -402,7 +426,11 @@ impl Builder {
             }
             Rhs::Load { array, index } => {
                 let mem = self.element(f, *array, *index)?;
-                self.op("mov", vec![f.arrays[*array].accumulator(), mem])?;
+                if f.arrays[*array].array.buffer.is_some() {
+                    self.op("movzx", vec![low("eax"), mem])?;
+                } else {
+                    self.op("mov", vec![f.arrays[*array].accumulator(), mem])?;
+                }
             }
             Rhs::Expression { .. } => {
                 let Prepared { inputs, code } = prepared.context("missing prepared expression")?;
@@ -489,6 +517,7 @@ impl Builder {
                 })
                 .collect(),
             statements: vec![],
+            trap_statements: vec![],
             call_sites,
             inline_sites: Vec::new(),
             expression_peak_gpr: 0,
@@ -538,6 +567,10 @@ impl Builder {
                 }
             };
             match s {
+                Statement::Trap { .. } => {
+                    layout.trap_statements.push(index);
+                    self.op("ud2", vec![])?;
+                }
                 Statement::Map {
                     dst,
                     left,
@@ -580,7 +613,8 @@ impl Builder {
         for (site, index) in targets {
             self.patch(site, layout.statements[index])?;
         }
-        if self.optimize {
+        // Local slot reuse cannot assume that external byte accesses are stack slots.
+        if self.optimize && p.arrays.iter().all(|a| a.buffer.is_none()) {
             optimize::frame(self, &mut layout, first, main, &mut stats)?;
             layout.optimization = Some(stats);
         }

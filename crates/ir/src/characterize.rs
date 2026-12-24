@@ -205,6 +205,10 @@ impl<'a> Symbols<'a> {
             | Op::ScalarFloat { .. }
             | Op::RepeatString { .. }
             | Op::Prefetch { .. }
+            | Op::SystemBarrier { .. }
+            | Op::ProcessorRead { .. }
+            | Op::ProcessorWrite { .. }
+            | Op::PortIo { .. }
             | Op::ProcessorQuery { .. }
             | Op::LFence => {
                 *exact = false;

@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 pub use expr::Type;
 use expr::{Id, Node};
+pub use parse::script;
 pub use parse::{compile, compile_formula, compile_pass, compile_program};
 
 #[derive(Clone, Copy, Debug, PartialEq)]

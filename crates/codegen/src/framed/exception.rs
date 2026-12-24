@@ -9,7 +9,7 @@ use crate::structural;
 #[derive(Default)]
 struct Selection {
     layout: bool,
-    missing_landing: bool,
+    retry_layout: bool,
     residual: bool,
     effects: bool,
     disputed: BTreeSet<u32>,
@@ -25,8 +25,11 @@ impl Selection {
             }
         }
         self.layout |= stage == "layout";
-        self.missing_landing |=
-            stage == "layout" && err.to_string().contains("unverified landing call");
+        if stage == "layout" {
+            let reason = err.to_string();
+            self.retry_layout |=
+                reason.contains("unverified landing call") || reason == "incomplete decode";
+        }
         self.residual |= err.is::<Unproved>()
             || homes::missing_read(err)
             || matches!(
@@ -189,6 +192,15 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     Ok(body) => return Ok(body),
                     Err(e) => {
                         let reason = e.to_string();
+                        if group
+                            && reason.contains("no exact SSA encoding")
+                            && plan.disputed.is_empty()
+                        {
+                            match self.joined_checked(entry, ReadCheck::Relocated(&plan.disputed)) {
+                                Ok(body) => return Ok(body),
+                                Err(error) => rejected("chain encoding", &error),
+                            }
+                        }
                         retry_cookie = !group
                             && (reason.contains("unverified landing call")
                                 || reason.contains("no exact SSA encoding"));
@@ -208,10 +220,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     .as_ref()
                     .is_some_and(|u| u.handler_rva.is_some() && u.termination_handler)
             {
-                let destination = entry
-                    .checked_add(self.placement_delta()?)
-                    .context("placement overflow")?;
-                match self.compile_eh_regions(entry, destination) {
+                match self.compile_eh_regions(entry, ReadCheck::Relocated(&plan.disputed)) {
                     Ok(body) => return Ok(CompiledRange::Regions(Box::new(body))),
                     Err(e) => rejected("FH4 relative", &e),
                 }
@@ -264,8 +273,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                         }
                     }
                 }
-                if (!plan.layout || plan.missing_landing)
-                    && matches!(u.frame_register, None | Some(5))
+                if (!plan.layout || plan.retry_layout) && matches!(u.frame_register, None | Some(5))
                 {
                     let attempt = || -> Result<CompiledRange> {
                         let layout = if gs_cookie {
@@ -299,12 +307,6 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                         Err(e) => rejected("relocation retry", &e),
                     }
                 }
-                if retry_cookie && gs_cookie && plan.disputed.is_empty() {
-                    match self.joined_checked(entry, ReadCheck::Relocated(&plan.disputed)) {
-                        Ok(body) => return Ok(body),
-                        Err(e) => rejected("cookie relocation", &e),
-                    }
-                }
                 if u.handler_rva.is_none() && plan.layout && plan.disputed.is_empty() {
                     for stable in [false, true] {
                         let attempt = || -> Result<CompiledRange> {
@@ -331,6 +333,35 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                         }
                     }
                 }
+            }
+            if retry_cookie
+                && plan.disputed.is_empty()
+                && self.analyzer.region_cookie_handler(f.range).is_ok()
+            {
+                match self.joined_checked(entry, ReadCheck::Relocated(&plan.disputed)) {
+                    Ok(body) => return Ok(body),
+                    Err(e) => rejected("cookie relocation", &e),
+                }
+            }
+        }
+        if result.is_err()
+            && self.analyzer.map().lookup(entry).is_none()
+            && plan.disputed.is_empty()
+        {
+            match independent::compile_bound(
+                self.analyzer,
+                entry,
+                4,
+                true,
+                true,
+                Evidence::default(),
+                (
+                    Some(self),
+                    independent::Boundary::Adapter(ReadCheck::Relocated(&plan.disputed)),
+                ),
+            ) {
+                Ok(body) => return Ok(CompiledRange::Independent(Box::new(body), None)),
+                Err(e) => rejected("frameless tail", &e),
             }
         }
         result
@@ -440,7 +471,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                             true,
                             true,
                             Evidence::default(),
-                            (Some(self), Some(&landings)),
+                            (Some(self), independent::Boundary::Landings(&landings)),
                         )
                     })
                     .inspect_err(|e| rejected("compact landing", e))
@@ -555,7 +586,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         replay: Option<ReadCheck<'_>>,
     ) -> Result<FixedBody<ir::Function>> {
         let residual = replay.is_some();
-        layout.relocated_word_repeat = matches!(replay, Some(ReadCheck::Relocated(_)));
+        layout.relocated_forms = matches!(replay, Some(ReadCheck::Relocated(_)));
         let graph = layout.graph();
         let gs_cookie = matches!(replay, Some(ReadCheck::Relocated(_)))
             && u.handler_rva.is_some()
@@ -599,6 +630,13 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         } else {
             None
         };
+        let setup = if matches!(replay, Some(ReadCheck::Relocated(_))) && !layout.has_region_roots()
+        {
+            homes::physical_setup(graph, u)
+        } else {
+            None
+        };
+        let u = setup.as_ref().unwrap_or(u);
         let (fragment, allocation, frame) = self.emit_regions(
             &layout,
             &ssa.blocks,
@@ -1006,7 +1044,13 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                 homes::decode_split(graph, u)
             }
         };
-        let frame = if let Some(c) = gs {
+        let fh3_slot = proof
+            .and_then(|p| p.fh3.as_ref())
+            .map(|m| m.unwind_slot())
+            .filter(|_| destination != graph.range.begin_rva && u.frame_register.is_none());
+        let frame = if let (Some(slot), Some(c)) = (fh3_slot, gs) {
+            joined::gs_cleanup_frame(a, graph, u, probe, c, slot)?
+        } else if let Some(c) = gs {
             let row = a
                 .map()
                 .lookup(graph.range.begin_rva)
@@ -1025,6 +1069,10 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
             )?
         } else if let Some(base) = relocated_base {
             base
+        } else if let Some(slot) = fh3_slot
+            && let Ok(frame) = homes::cleanup_setup(graph, u, probe, slot)
+        {
+            frame
         } else if !joined
             && !layout.has_region_roots()
             && probe.is_none()

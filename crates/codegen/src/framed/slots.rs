@@ -515,6 +515,18 @@ fn access_mode(
         );
         return Ok(None);
     }
+    if layout == Layout::Relocated && i.is_system_effect() {
+        return Ok(None);
+    }
+    if layout == Layout::Relocated && i.is_streaming_store() {
+        ensure!(
+            matches!(i.operands.as_slice(),
+            [Memory { address_bits: 64, segment: None, base: Some(base), index: None, .. }, Register { .. }]
+            if !matches!(*base,"rsp" | "rbp" | "rip")),
+            "unsupported streaming destination"
+        );
+        return Ok(None);
+    }
     let divisor = independent
         && matches!(i.mnemonic, "div" | "idiv")
         && matches!(

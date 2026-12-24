@@ -361,7 +361,8 @@ call local_sum
         assert!(
             compiler
                 .compile_traced(entry(&a, name), |_, e| reasons.push(format!("{e:#}")))
-                .is_err()
+                .is_err(),
+            "{name} {reasons:?}"
         );
         assert!(reasons.iter().any(|r| r.contains(expected)), "{reasons:?}");
     }
@@ -4840,17 +4841,21 @@ ret
     }
     for bad in [
         source.replace("mov %rcx,%rax\nint3\nret", ".fill 15,1,0x66"),
-        source.replace("mov %rcx,%rax\nint3\nret", ".byte 0x48,0x8b"),
+        // The linker can pad the last two bytes to eight. MOVABS needs ten.
+        source.replace("mov %rcx,%rax\nint3\nret", ".byte 0x48,0xb8"),
         source.replacen("call leaf", "call first_owner", 1),
         source
             .replace(".fill 15", ".fill 14")
             .replace("leaf:", "nop\nleaf:"),
     ] {
-        fs::write(dir.path().join("negative.s"), bad).unwrap();
+        fs::write(dir.path().join("negative.s"), &bad).unwrap();
         let image = assembly_image(dir.path(), "negative");
         let a = Analyzer::new(&image).unwrap();
         let owner = entry(&a, "second_owner");
-        assert!(RangeCompiler::new(&a).unwrap().compile(owner).is_err());
+        assert!(
+            RangeCompiler::new(&a).unwrap().compile(owner).is_err(),
+            "{bad}"
+        );
     }
     // A four-byte aligned, unpadded target requires an entire checked
     // adapter in addition to independent callers and the runtime boundary.
@@ -5110,7 +5115,7 @@ ret
         let a = Analyzer::new(&data).unwrap();
         let (proof, body) = CallerIndex::build(&a)
             .unwrap()
-            .infer(a.map().functions.last().unwrap().range.begin_rva)
+            .infer(a.map().lookup(entry(&a, "recurse")).unwrap().range.end_rva)
             .unwrap();
         assert_eq!(body.is_some(), valid, "{:?}", proof.blocker);
     }

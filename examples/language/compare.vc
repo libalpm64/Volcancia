@@ -1,0 +1,11 @@
+img = Image("../../target/vc-lab/flags.dll")
+
+def simplify(fn: Func) -> Func:
+    fn.optimize_local_memory()
+    fn.apply("../passes/cleanup.vc")
+    fn.eliminate_dead_code()
+    return fn
+
+original = img.lift("clear_flags")
+clean = simplify(original)
+verify(original, clean)

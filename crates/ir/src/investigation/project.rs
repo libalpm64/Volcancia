@@ -406,6 +406,25 @@ pub(super) fn render_definition(
             text(backwards)
         )),
         Op::Prefetch { address, hint } => plain(format!("prefetch{hint:?}({})", text(address))),
+        Op::ProcessorRead { source, selector } => plain(format!(
+            "{}({})",
+            source.mnemonic(),
+            selector.map(text).unwrap_or_default()
+        )),
+        Op::ProcessorWrite {
+            selector,
+            low,
+            high,
+        } => plain(format!(
+            "wrmsr({}, {}, {})",
+            text(selector),
+            text(high),
+            text(low)
+        )),
+        Op::PortIo { port, output } => plain(match output {
+            Some(value) => format!("out({}, {})", text(port), text(value)),
+            None => format!("in({})", text(port)),
+        }),
         Op::ProcessorQuery {
             leaf,
             selector,
@@ -414,6 +433,7 @@ pub(super) fn render_definition(
             Some(v) => format!("cpuid.{output:?}({}, {})", text(v), text(selector)),
             None => format!("xgetbv.{output:?}({})", text(selector)),
         }),
+        Op::SystemBarrier { kind } => plain(kind.mnemonic().into()),
         Op::LFence => plain("ordered fence".into()),
     }
 }

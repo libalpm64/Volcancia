@@ -1,0 +1,17 @@
+# Use a helper, a private array and a loop with a captured upper bound.
+const CAP: u64 = 8
+
+def twice(x: u64) -> u64:
+    return x + x
+
+@require(n <= CAP)
+@ensure(result >= n)
+def total(n: u64) -> u64:
+    items: [u64; 8] = [0; 8]
+    acc: u64 = 0
+    for i in range(0, n):
+        x: u64 = twice(i)
+        items[i] = x + 1
+        acc = acc + items[i]
+    assert acc >= n
+    return acc
