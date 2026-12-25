@@ -88,7 +88,7 @@ fn sparse_high_offsets_and_checked_underflow() {
         assert_eq!(trial.buffer_bytes, 1);
         assert_eq!(trial.result, ((offset * 37 + 13) & 255));
     }
-    let unguarded = lang::compile_program(&last.replace("@require(n > 0)\n", "")).unwrap();
+    let unguarded = lang::compile_program(&last.replace("@require(n > 0)", "")).unwrap();
     assert!(!unguarded.prove_bounds().accesses[0].proven);
     assert!(
         unguarded

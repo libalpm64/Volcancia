@@ -123,10 +123,27 @@ static int unwind(kernel k) {
 }
 
 int main(void){
-    kernel kernels[]={sum6,scratch,large_frame,accumulate,invoice,batch,frame_base,padded_arm,update_words,forward_words,fill_words,copy_words,relay_words,variable_words,dynamic_words,offset_small,offset_large,signed128};
+    // Imported function pointers may name a linker thunk in this EXE.
+    // Unwind the DLL export itself while keeping the calls through the import library.
+#define KERNEL(fn) {fn, #fn}
+    const struct { kernel call; const char *name; } kernels[] = {
+        KERNEL(sum6), KERNEL(scratch), KERNEL(large_frame),
+        KERNEL(accumulate), KERNEL(invoice), KERNEL(batch),
+        KERNEL(frame_base), KERNEL(padded_arm), KERNEL(update_words),
+        KERNEL(forward_words), KERNEL(fill_words), KERNEL(copy_words),
+        KERNEL(relay_words), KERNEL(variable_words), KERNEL(dynamic_words),
+        KERNEL(offset_small), KERNEL(offset_large), KERNEL(signed128),
+    };
+#undef KERNEL
+    HMODULE dll = GetModuleHandleA("framed.dll");
+    if (!dll) return 2;
     const unsigned count=sizeof kernels / sizeof kernels[0];
     for(unsigned j=0;j<count;++j){
-        if(!unwind(kernels[j])){fprintf(stderr,"unwind failure function %u, check %u\n",j,checks);return 2;}
+        kernel entry = (kernel)GetProcAddress(dll, kernels[j].name);
+        if(!entry || !unwind(entry)){
+            fprintf(stderr,"unwind failure function %s, check %u\n",kernels[j].name,checks);
+            return 2;
+        }
     }
     printf("%u Windows unwind checks passed\n",checks);
     FILE *out=fopen("results.bin","wb");
@@ -142,7 +159,7 @@ int main(void){
         }
         for(unsigned j=0;j<count;++j){
             if(j>=15){
-                word got=kernels[j](x[0],x[1],x[2],x[3],x[4],x[5]);
+                word got=kernels[j].call(x[0],x[1],x[2],x[3],x[4],x[5]);
                 word expected=j==15? (x[0]^x[1])+x[4] :
                     j==16? (((x[0]+x[1])*(x[2]^x[3])+x[4]-x[5])^x[0]) : x[0]+x[4];
                 if(got!=expected || fwrite(&got,sizeof got,1,out)!=1)return 9;
@@ -157,7 +174,7 @@ int main(void){
                 }
                 for(unsigned k=0;k<len;++k)reference[k]=j==13?(unsigned char)x[1]:src[k];
                 word addr=(word)(uintptr_t)dst;
-                word result=kernels[j](addr,j==13?x[1]:(word)(uintptr_t)src,len,x[3],x[4],x[5]);
+                word result=kernels[j].call(addr,j==13?x[1]:(word)(uintptr_t)src,len,x[3],x[4],x[5]);
                 if(result!=addr || memcmp(reference,dst,256))return 7;
                 for(unsigned k=0;k<256;++k)if(src[k]!=(unsigned char)(x[3]-k))return 8;
                 /* Stack addresses vary across processes. Compare the returned offset. */
@@ -168,7 +185,7 @@ int main(void){
             word arrays[2][4]={{x[0],x[1],x[2],x[3]},{x[4],x[5],x[1],x[0]}};
             word a=j<8?x[0]:(word)(uintptr_t)arrays[0];
             word b=j<8?x[1]:(word)(uintptr_t)arrays[j>=10?1:(i&1)];
-            word result=kernels[j](a,b,x[2],x[3],x[4],x[5]);
+            word result=kernels[j].call(a,b,x[2],x[3],x[4],x[5]);
             if(j>=10){
                 word expect[2][4]={{x[0],x[1],x[2],x[3]},{x[4],x[5],x[1],x[0]}};
                 unsigned char *dst=(unsigned char *)expect[0]+(j==12?8:0);

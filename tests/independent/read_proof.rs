@@ -326,6 +326,9 @@ ret
         )
         .unwrap();
     }
+    // Exercise a direct call to a single import jump on every MinGW build.
+    // Some CRTs supply an exit wrapper with a separate frame instead.
+    helpers.push_str("\n.Lexit_thunk:\njmp *__imp_exit(%rip)\n");
     for (name, branch) in [("stop_all", ""), ("stop_some", "test %rcx,%rcx\nje 1f")] {
         writeln!(
             helpers,
@@ -338,7 +341,7 @@ sub $40,%rsp
 .seh_endprologue
 {branch}
 xor %ecx,%ecx
-call exit
+call .Lexit_thunk
 1: add $40,%rsp
 ret
 .seh_endproc"#
