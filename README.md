@@ -40,7 +40,7 @@ The [dynamic copy example](examples/programs/dynamic_copy.vc) shows how Volcanic
 
 ## Usage
 
-Download the [Windows x64 release](https://github.com/libalpm64/Volcancia/releases/tag/v0.1.0) and extract the ZIP. Open PowerShell in the extracted folder and run the bundled example.
+Download the [Windows x64 release](https://github.com/libalpm64/Volcancia/releases/tag/v0.1.1) and extract the ZIP. Open PowerShell in the extracted folder and run the bundled example.
 
 ```powershell
 .\volcanica.exe eval .\examples\queries\word_sum.vc
