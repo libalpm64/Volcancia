@@ -317,12 +317,52 @@ impl Builder {
         Ok(())
     }
 
-    pub(super) fn sign_mask(&mut self, dst: Operand, src: Operand, bits: u8) -> Result<()> {
+    pub(super) fn implicit_string_index(
+        &mut self,
+        left: Operand,
+        right: Operand,
+        control: u8,
+    ) -> Result<()> {
+        use crate::ir::{Location::*, SimdLane};
+        let reg = xmm(left).context("expected implicit string source")?;
+        let [a, b] = [0, 1].map(|lane| self.read(Vector { reg, lane }));
+        let [c, d] = self.packed_source(right, 1)?;
+        let source = self.emit(
+            I64,
+            Op::SimdLane {
+                kind: SimdLane::ImplicitStringIndex(control),
+                high: false,
+                inputs: [a, b, c, d],
+            },
+        );
+        for (flag, bit) in super::STATUS_BYTE.into_iter().chain([(Of, 11)]) {
+            self.flag_bit(flag, source, 32 + bit);
+        }
+        let index = self.emit(I32, Op::Extract { source, offset: 0 });
+        self.write(
+            Register {
+                loc: Rcx,
+                ty: I32,
+                offset: 0,
+            },
+            index,
+        )
+    }
+
+    pub(super) fn sign_mask(
+        &mut self,
+        dst: Operand,
+        src: Operand,
+        bits: u8,
+        vex: bool,
+    ) -> Result<()> {
         let dst = register(dst)?;
         ensure!(dst.ty == I32, "expected sign mask dword destination");
-        let reg = xmm(src).context("expected sign mask XMM source")?;
+        let (reg, words) = wide::vector(src)
+            .filter(|&(reg, words)| reg < 16 && (words == 2 || words == 4 && vex))
+            .context("expected sign mask XMM or YMM source")?;
         let mut base = self.constant(I32, 0);
-        for lane in [0, 1] {
+        for lane in 0..words {
             let source = self.read(Vector { reg, lane });
             for i in 0..64 / bits {
                 let part = self.emit(
@@ -403,6 +443,36 @@ impl Builder {
         Ok(())
     }
 
+    // Both legacy and VEX packed comparisons produce an all-ones element
+    // for true. The caller controls operand aliasing and upper-lane policy.
+    pub(super) fn compare_word(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        ty: Type,
+        greater: bool,
+    ) -> Value {
+        self.assemble(ty, |b, i| {
+            let offset = i * ty.bits();
+            let [a, c] = [lhs, rhs].map(|source| b.emit(ty, Op::Extract { source, offset }));
+            let predicate = if greater {
+                // Bias signed lane order into unsigned order.
+                let sign = b.constant(ty, 1u64 << (ty.bits() - 1));
+                let [left, right] = [a, c].map(|x| b.binary(ty, Binary::Xor, x, sign));
+                b.binary(Type::I1, Binary::Ult, right, left)
+            } else {
+                b.binary(Type::I1, Binary::Eq, a, c)
+            };
+            b.emit(
+                ty,
+                Op::Extend {
+                    source: predicate,
+                    signed: true,
+                },
+            )
+        })
+    }
+
     pub(super) fn compare_packed(
         &mut self,
         dst: Operand,
@@ -414,26 +484,7 @@ impl Builder {
         let rhs = self.packed_source(src, 16)?;
         for lane in [0, 1] {
             let lhs = self.read(Vector { reg, lane });
-            let result = self.assemble(ty, |b, i| {
-                let offset = i * ty.bits();
-                let [a, c] = [lhs, rhs[usize::from(lane)]]
-                    .map(|source| b.emit(ty, Op::Extract { source, offset }));
-                let predicate = if greater {
-                    // Bias signed lane order into unsigned order.
-                    let sign = b.constant(ty, 1u64 << (ty.bits() - 1));
-                    let [left, right] = [a, c].map(|x| b.binary(ty, Binary::Xor, x, sign));
-                    b.binary(Type::I1, Binary::Ult, right, left)
-                } else {
-                    b.binary(Type::I1, Binary::Eq, a, c)
-                };
-                b.emit(
-                    ty,
-                    Op::Extend {
-                        source: predicate,
-                        signed: true,
-                    },
-                )
-            });
+            let result = self.compare_word(lhs, rhs[usize::from(lane)], ty, greater);
             self.set_lane(reg, lane, result);
         }
         Ok(())
@@ -566,6 +617,10 @@ impl Builder {
                 offset: ((index & 3) * 16) as u8,
             },
         );
+        if let Operand::Memory { bits: 16, .. } = dst {
+            let place = self.place(dst)?;
+            return self.write_place(place, word);
+        }
         let dst = register(dst)?;
         ensure!(dst.ty == I32, "expected PEXTRW dword destination");
         let value = self.emit(
@@ -590,6 +645,45 @@ impl Builder {
         use crate::ir::ScalarFloat::*;
         let reg = xmm(dst).context("expected XMM destination")?;
         let lhs = [0, 1].map(|lane| self.read(Vector { reg, lane }));
+        if name == "insertps" {
+            // A memory source is a single dword even if the inserted
+            // element will be cleared by the zero mask.
+            let part = if let Some(reg) = xmm(src) {
+                let source = self.read(Vector {
+                    reg,
+                    lane: ((predicate >> 7) & 1) as u8,
+                });
+                self.emit(
+                    I32,
+                    Op::Extract {
+                        source,
+                        offset: ((predicate >> 6) & 1) as u8 * 32,
+                    },
+                )
+            } else {
+                self.source(src, I32)?
+            };
+            for lane in [0, 1] {
+                let v = self.assemble(I32, |b, i| {
+                    let index = lane * 2 + i;
+                    if predicate & (1 << index) != 0 {
+                        b.constant(I32, 0)
+                    } else if u64::from(index) == (predicate >> 4) & 3 {
+                        part
+                    } else {
+                        b.emit(
+                            I32,
+                            Op::Extract {
+                                source: lhs[usize::from(lane)],
+                                offset: i * 32,
+                            },
+                        )
+                    }
+                });
+                self.set_lane(reg, lane, v);
+            }
+            return Ok(());
+        }
         let scalar = matches!(name, "cmpss" | "cmpsd");
         let ty = if name.ends_with("pd") || name == "cmpsd" {
             I64
@@ -700,6 +794,30 @@ impl Builder {
             let l = lhs[usize::from(lane)];
             let r = rhs[usize::from(lane)];
             let value = match name {
+                "blendvps" => {
+                    // XMM0 is implicit. Each output depends only on the
+                    // matching half, even when the destination is XMM0.
+                    let mask = self.read(Vector { reg: 0, lane });
+                    self.assemble(I32, |b, i| {
+                        let condition = b.emit(
+                            Type::I1,
+                            Op::Extract {
+                                source: mask,
+                                offset: i * 32 + 31,
+                            },
+                        );
+                        let [yes, no] = [r, l].map(|source| {
+                            b.emit(
+                                I32,
+                                Op::Extract {
+                                    source,
+                                    offset: i * 32,
+                                },
+                            )
+                        });
+                        b.emit(I32, Op::Select { condition, yes, no })
+                    })
+                }
                 "blendps" | "blendpd" | "pblendw" => {
                     let width = if name == "pblendw" { 16 } else { ty.bits() };
                     let mut mask = 0u64;
@@ -793,8 +911,8 @@ impl Builder {
                         },
                     )
                 }),
-                "packssdw" | "packsswb" => {
-                    let (wide, narrow, count, bits, sign, limit) = if name == "packssdw" {
+                "packssdw" | "packsswb" | "packusdw" => {
+                    let (wide, narrow, count, bits, sign, limit) = if name != "packsswb" {
                         (I32, Type::I16, 2, 32, 0x80000000, 0x8000)
                     } else {
                         (Type::I16, Type::I8, 4, 16, 0x8000, 0x80)
@@ -809,8 +927,13 @@ impl Builder {
                             },
                         );
                         // Bias signed order into unsigned order before clamping.
-                        let min = b.constant(wide, sign - limit);
-                        let max = b.constant(wide, sign + limit - 1);
+                        let low = if name == "packusdw" {
+                            sign
+                        } else {
+                            sign - limit
+                        };
+                        let min = b.constant(wide, low);
+                        let max = b.constant(wide, low + 2 * limit - 1);
                         let sign = b.constant(wide, sign);
                         let biased = b.binary(wide, Binary::Xor, x, sign);
 
@@ -924,6 +1047,11 @@ impl Builder {
                 }),
                 _ => {
                     let kind = match name {
+                        "roundps" => Round(if predicate & 4 != 0 {
+                            0
+                        } else {
+                            (predicate & 3) as u8
+                        }),
                         "sqrtps" | "sqrtpd" => Sqrt,
                         "rcpps" => ReciprocalEstimate,
                         "rsqrtps" => ReciprocalSqrtEstimate,
@@ -973,6 +1101,7 @@ impl Builder {
                             let left = if matches!(
                                 kind,
                                 FromSigned
+                                    | Round(_)
                                     | ToSignedTruncate
                                     | ToSignedNearest
                                     | Sqrt

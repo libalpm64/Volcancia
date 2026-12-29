@@ -5,6 +5,8 @@ Volcanica is a binary analysis and IR framework for inspecting and recompiling W
 > [!WARNING]
 > Volcanica is a research project. The code and its interfaces may change substantially.
 
+SSA recompilation currently supports native Windows x64 binaries compiled from C, C++, and Rust. Go and .NET are not yet supported. Support for Go's internal ABI and the .NET runtime is planned.
+
 ## Demonstration 
 
 The [test program](tests/native/branch.S) exits a loop when a two-byte value reaches 256 or more. The counter supplies only the low byte.
@@ -18,7 +20,9 @@ Volcanica traces each byte back to the instruction that wrote it. On the fourth 
 See the [analysis guide](docs/analysis.md) for the full loop trace and the [backend guide](docs/backend-contract.md) for details on code relocation and recompilation checks.
 
 ## Benchmarks
-Volcanica has been evaluated across 455 Windows x64 binaries. Average SSA recompilation coverage is around 75%, with 54 binaries over 90%. This percentage measures the actual eligible code accepted by the compiler, including ranges that rely on assumptions about callers or memory.
+Across 455 Windows x64 binaries, average SSA recompilation coverage is 90% of eligible bytes. This includes accepted ranges that depend on caller or memory assumptions. [Partial instruction analysis](docs/analysis.md#inspect-incomplete-functions) is measured separately.
+
+The [native differential pilot](docs/execution.md) compares original behavior with structural copies, SSA-generated code and interpreter observations on source-owned fixtures. Execution results are tracked separately from static coverage.
 
 ## Language (in progress)
 

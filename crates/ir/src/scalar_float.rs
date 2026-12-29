@@ -15,6 +15,8 @@ pub enum ScalarFloat {
     QuietCompare,
     /// Legacy CMP predicate producing a full lane mask.
     Mask(u8),
+    /// Round to an integral float using an explicit SSE rounding mode.
+    Round(u8),
     Add,
     Sub,
     Mul,
@@ -33,6 +35,7 @@ impl ScalarFloat {
                 Self::ReciprocalEstimate | Self::ReciprocalSqrtEstimate => {
                     cfg!(target_arch = "x86_64") && a == I32 && b == I32 && out == I32
                 }
+                Self::Round(mode) => mode < 4 && a == b && out == b,
                 Self::Mask(p) => p < 8 && a == b && out == b,
                 Self::Compare | Self::QuietCompare => a == b && out == I8,
                 Self::FromSigned | Self::ToSignedTruncate | Self::ToSignedNearest => {
@@ -137,7 +140,16 @@ impl ScalarFloat {
                             b
                         }
                     }
-                    Sqrt if y.is_nan() => b | $quiet,
+                    Round(_) | Sqrt if y.is_nan() => b | $quiet,
+                    Round(mode) => u64::from(
+                        match mode {
+                            0 => y.round_ties_even(),
+                            1 => y.floor(),
+                            2 => y.ceil(),
+                            _ => y.trunc(),
+                        }
+                        .to_bits(),
+                    ),
                     Sqrt if y < 0.0 => $indef,
                     Sqrt => u64::from(y.sqrt().to_bits()),
                     _ if x.is_nan() => a | $quiet,

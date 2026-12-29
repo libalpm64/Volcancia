@@ -365,9 +365,17 @@ A leaf that runs CPUID or XGETBV can use RBP to reach local variables.
 The compiler checks where the prologue set RBP and verifies each stack
 access against the frame.
 
-Streaming stores keep their original store policy. Before either half of
-a 16-byte store runs, the interpreter checks alignment and write access to
-the entire destination.
+Streaming stores keep their original store policy. Before writing any lane,
+the interpreter checks alignment and write access across all 16, 32 or 64
+destination bytes. Relocated streaming stores may use an indexed
+address in a closed leaf when neither register is RSP or RBP. The
+original scale, displacement and store order must survive replay.
+
+The independent verifier supports unmasked VMOVUPS, VMOVAPS and VMAXPS
+with volatile vector destinations. VMOVNTPS and VMOVNTDQ require the
+streaming store proof. Exact replay allows VZEROUPPER between the final
+POP and RET. Stack verification still checks every restore and SSA
+preserves the upper-lane effects.
 
 ### Fault exits in independent compilation
 
@@ -476,7 +484,13 @@ REP MOVSQ and STOSQ can contribute up to 512 elements when RCX is known and the 
 
 #### Stack fences
 
+Locked BTS, BTR and BTC with an immediate bit index inside a single memory word use one paired atomic read and write. CF reflects the original bit. Register-indexed locked bit strings and immediates outside the word remain unsupported. The fixed verifier retains the alias barrier for an unknown destination.
+
+Fixed relocation can replay an implicit atomic `XCHG [base + displacement], RAX` using a 64-bit address with no index or segment prefix. The base must differ from RAX, RSP and RBP. The verifier still checks pointer origins, ordered effects and possible aliasing across the exchange. This grants no stack initialization or callee summary. See the [native exchange tests](../tests/independent/instructions.rs).
+
 LOCK OR qword [RSP], 0 preserves each byte and stays in the ordered access trace. The stack checker can carry the prior definition mask through it when arithmetic flags cannot be consumed before a full overwrite or standard call. It never creates new defined bytes in that case. See the [frame and memory fixtures](../tests/independent/frame_memory.rs).
+
+Fixed relocation also accepts the five-byte `LOCK OR byte [RSP], 0` in an unframed leaf with closed control flow and no other explicit stack operands. The verifier requires an ordered atomic byte read and write, unchanged instruction bytes and dead arithmetic flags. A 32- or 64-bit logical right shift by an immediate from one through width minus one can end this flag check. The operation preserves the return address and grants no stack initialization or caller data. See the [leaf barrier tests](../tests/independent/leaf_barrier.rs).
 
 #### Conditional outputs
 
@@ -559,6 +573,10 @@ Replay assumes round-to-nearest, gradual underflow and masked exceptions. MXCSR 
 #### Legacy packed operations
 
 Independent SSA lifts packed single and double arithmetic and min/max to individual scalar lanes under the same replay assumptions. The eight legacy comparison predicates produce zero or all-ones masks without changing integer flags. Scalar comparisons preserve the rest of XMM.
+
+SSE4.1 replay covers BLENDVPS with the implicit XMM0 mask, INSERTPS with its lane and zero selectors, PACKUSDW with unsigned saturation, and ROUNDPS under the default MXCSR assumptions above. PEXTRW uses the low three selector bits. A memory destination receives exactly two bytes, while a register destination receives a zero-extended word.
+
+PHMINPOSUW chooses the lowest index on unsigned ties. PALIGNR reads both inputs before shifting, and PTEST computes flags from all 128 bits. VCVTDQ2PD reads two or four signed dwords. The EVEX register forms of VPBROADCASTD and VPBROADCASTQ take their input from a general-purpose register. Both conversion and broadcast clear vector lanes above the encoded width.
 
 CVTDQ2PS converts signed dwords, while CVTTPD2DQ and CVTPD2PS clear the upper 64 bits of the destination. Duplicate, interleave, logical and saturating pack operations use integer slices. All input lanes are read before updating the destination. The native SIMD fixture compares the output bytes of both DLLs and checks samples against the interpreter.
 
@@ -1224,6 +1242,14 @@ their memory effects even when an immediate selects no elements.
 Rounded conversions use the existing oracle model of default MXCSR,
 nearest-even rounding and masked exceptions. VEX and EVEX forms require
 separate upper-lane and encoding proofs.
+
+VEX scalar double arithmetic copies the high qword from the first source.
+FMA3 retains the original destination's high qword and rounds the fused result once.
+VCOMISD uses the signaling comparison. These forms keep the default MXCSR
+assumptions above. A fixed SSA graph that uses the upper half of a vector
+register must supply all eight qwords of registers 0 through 15 at each
+external frontier. Mask registers, higher registers and linked calls still
+require separate proofs. See the [native double tests](../tests/independent/doubles.rs).
 
 ### Static caller evidence
 
@@ -1936,6 +1962,8 @@ The primary may use the verified cookie handler described below. Each secondary 
 
 A fragment with pending_unwind requires bind_unwind at an aligned location beyond the code before publishing a runtime row. For recognized C scope tables, relocate the checked protected intervals and local landing addresses. Keep referenced external routines mapped at their original addresses. This path does not translate arbitrary C++ personality data. A successful fragment compilation alone establishes neither image placement nor OS unwinder acceptance.
 
+For statically linked MSVC C handlers the verifier matches the full scope traversal and unwind record. The guarded variants also require the recognized context check, its Guard CF check slot and the matching default return stub. Handler flags alone cannot identify a scope table.
+
 ### Single-owner C++ exception handling
 
 The append-only FH4 path accepts one verified owner with a function-relative IP map. The new runtime row points to the original unwind record. Each selected instruction keeps its offset from the start of the function, so decoding the same IP deltas at the new start gives the same state at every corresponding boundary. The image, personality, external cleanup and catch routines and their metadata must stay mapped.
@@ -1949,6 +1977,28 @@ For fixed frames with saved registers in caller home slots, the bounded direct-c
 A conflicting result can be overwritten, but cannot authorize an access. The caller still checks the byte range, saved slots, initialization and escape conditions. Returning a pointer supplies no evidence that its pointee was written. A locked zero OR on the callee's own stack supplies no such evidence either.
 
 For a callee with FH4 cleanup, the normal-return walk requires a verified single owner, no catch or resume paths, and agreement on instruction addresses between the ordinary graph and the exception-aware graph.
+
+### Exact frame and handler replay
+
+A fixed slot can preserve the three-byte near return with an immediate of zero. SSA gives it the same stack effect as a plain return. Selection restores the exact encoding and rejects any nonzero adjustment. For accumulator input, a 32-bit write replaces the previous register origin. An 8-bit or 16-bit write preserves a possible stack dependency in the high bits.
+
+A verified probed allocation can precede scheduled argument moves and delayed vector saves. FH3 cleanup initialization can finish the declared prologue after its last unwind operation. The verifier checks the full store, stack slot, handler and unwind record and retains the store in SSA.
+
+For supported GS wrappers around an imported FH3 handler, the cookie and unwind slots must be distinct. A final cleanup threshold can coincide with the first word of a guarded inline table only when the handler proof and structural replay agree on the table and targets. This threshold cannot create a code entry. Writable FH3 descriptors remain ineligible.
+
+Cleanup-only FH4 placement can also preserve a final state-zero threshold at the first word of a guarded inline switch table. The verifier rereads the immutable IP map and reproduces the switch proof from the decoded code and all case targets. The threshold creates no entry point. Maps with catch handlers remain subject to the ordinary boundary checks.
+
+Runtime switch discovery propagates a table base through the verified control-flow graph. Alternate entries start with unknown registers. Every new case edge triggers another pass, and a conflicting base or an unresolved jump invalidates the propagated proof. A masked EAX index can pass through CDQE when its bound rules out negative values. The entry check covers both the base definition and the mask.
+
+### Nonadjacent runtime rows
+
+After the ordinary compilation paths fail, a primary and up to 16 chained descendants can form one placement unit. The primary can be handler-free or carry a verified version 2 standalone GS cookie. Its read-only descriptor contains a frame-relative slot and no scope ranges. Each child inherits the handler through its parent and cannot supply a separate one. Each child names the complete earlier parent record. Direct flow from the primary must reach every member. An edge into a child must agree with the instruction boundaries, inherited stack depth and active saves at its target. Independent child entries and unresolved transfers prevent placement.
+
+The encoder preserves each member's length and alignment, using up to 15 breakpoint bytes between relocated rows. Intervening source functions stay in the original image. The encoder recomputes direct branches between members and keeps external references directed at their original targets. It rebuilds each child's unwind link using the relocated parent record. Version 2 epilogue offsets remain relative to their own row. Explicit offsets can follow either strict address order. Duplicate, overlapping and mixed-order entries fail validation. When all exits belong to child rows, the complete placement must still account for each return.
+
+A fallthrough between adjacent members can supply evidence that single-row discovery missed. The joint graph must end the predecessor on the exact child boundary and include the sequential edge. An independent entry, alternate recorded transfer or address taken inside the child prevents this inference. The proof never creates a new caller.
+
+Use `Joined::member` for a source row's encoded bytes. Use `Joined::runtime` for the destination addresses. The source distance between rows can change. The survey counts only the original member intervals and excludes inter-row fill and generated metadata.
 
 ### Chained save evidence
 
@@ -1996,13 +2046,69 @@ Every instruction is selected from SSA, re-encoded at its original RVA and decod
 
 The separate source-only count measures how many additional ranges can be recompiled under the original image constraint. Combining that count with ordinary SSA successes measures the union of supported ranges. It does not demonstrate that the entire union can be placed together in a modified image.
 
+### Source diagnostics without a known caller
+
+`StablePlacement::compile_diagnostic` checks a fast-fail routine in the unchanged source image. It validates the return-PC load, control flow, frame, SSA and complete re-encoding at the original address. The result exposes the recompiled bytes for inspection along with the paired read and call obligations. The caller must preserve the entry state and pair these observations. It supplies no movable fragment. The survey reports these results separately through `--diagnostic-ledger` with `--blockers`.
+
+### Conditional relocation with a stationary caller
+
+[PinnedReturn](../crates/codegen/src/framed/return_pc.rs) covers verified fast-fail routines that observe the return PC. A full-width load from entry RSP may feed a RIP-relative store. A frame-pointer diagnostic may also copy two independent reads to distinct private records. Each site in `pin.read_rvas()` must remain a paired eight-byte read. No write, initialization assumption, scratch use or folding of the return slot is permitted.
+
+Only the transfer at `pin.call_rva()` may be redirected. A direct call must retain the original continuation, either a verified epilogue or a terminal breakpoint in the supported shared-caller form. When `pin.is_tail()` is true, the transfer is the final jump from a verified frame-neutral cookie checker. Preserve the incoming RSP, inherited return PC and entry state in both executions. Keep the original callee mapped for all other transfers. A missing caller gives no relocation credit.
+
+A Guard CF table entry alone may coexist with the verified checker jump. Its original indirect destination must stay mapped. Exports, image entry points, code references that materialize a pointer, loader pointers and incomplete relocation evidence cannot use this exception. The new copy must be outside the original image and cannot become an indirect entry.
+
+Keep the image base, caller RVA and all caller bytes except the selected displacement unchanged. Before publishing the linked image, check `pin.matches_caller(base, owner, caller_bytes)` using the complete final caller. Reject a mismatch. Keep the checked code and fragment destination fixed thereafter. Fragment relocation checks alone cannot discharge this obligation. The immutable `StablePlacement` contract above is unchanged.
+
+The paired Win64 context case checks the saved RSP and RIP fields and the exception address. The address just above the return slot can be data in CONTEXT.Rsp during a clear of the disjoint exception record. An imported memset must implement the declared contract. For supported static helpers, the verifier checks the 152-byte footprint on an aligned destination, including all CPU and threshold choices, REP and vector paths, and the reachable read-only dispatch slots. The helper code, tables and dispatch bindings must stay fixed. The verifier checks the argument sequence and sizes, excludes later local reloads of the field and retains the opaque call barrier. This grants no permission to dereference the saved home or assume initialized memory. Indexed private writes require an independent constant-index and frame-bounds proof.
+
+### Paired Win64 output buffers
+
+[Home output analysis](../crates/codegen/src/framed/home_outputs.rs) tracks eight-byte objects in unsaved home space for private routines calling `GetSystemTimeAsFileTime`, `QueryPerformanceCounter` or `QueryPerformanceFrequency` through a verified KERNEL32 import. The address in RCX must identify the object. At joins the verifier keeps only bytes covered on every incoming path. A matching constant-producing read-modify-write immediately before address setup can also qualify. These accesses remain paired and grant no general initialization or guaranteed-write credit.
+
+### Scalar argument stores at entry
+
+Win64 functions may save positional scalar arguments before their first
+unwind operation. MOVSS writes four bytes of the home slot and MOVSD
+writes eight. The verifier checks the original unwind offsets and excludes
+alternate entries into setup. A verified stack probe can resume only at
+its recorded allocation.
+
+### Fixed-layout partition recovery
+
+The slot decoder can revisit a guarded jump table after a processor-state instruction stopped the ordinary walk. The verifier replays the bounds proof after adding case leaders, requires each edge to resolve to a decoded block and checks that the new graph preserves the earlier instruction boundaries. An unaligned array of image RVAs must begin immediately after the verified jump. Relocation must also prove that the jump register and arithmetic flags lose any changed values before use.
+
+An STMXCSR instruction can store a fresh, ordered four-byte observation of the processor control and status register through RSP. All four bytes must fit a permitted stack interval. The compiler does not infer a concrete register value.
+
+Interior padding can contain a bounded sequence of complete NOP encodings with repeated operand-size prefixes. A final return can have an isolated breakpoint or a short NOP suffix ending on a 16-byte boundary. The verifier checks incoming references and compares each preserved byte. A row admitted on the strength of return padding must also pass definite memory replay without conditional caller or callee reads. Padding contributes no SSA operations.
+
+Version 2 unwind epilogues can end in a direct jump to a separate runtime entry or a RIP-relative jump through a declared import. The verifier checks the restore sequence, descriptor extent, entire jump and transfer destination. Independent call evidence can also establish the start of a register-save prefix that falls through into a matching runtime record, or a register-based import adapter bounded by other verified functions.
+
+### Handler and landing evidence
+
+The Windows v2 GS verifier checks both a tail helper and a call-and-return helper. The latter requires matching unwind records, a complete cookie comparison and report sequence, consistent cookie references and an independently verified failure transfer. The verifier preserves the return path even if the external failure routine can return.
+
+A supported GS wrapper around a C scope handler needs a verified dispatch target, cookie checker and descriptor. Relocation preserves the descriptor alongside the scope records. A call landing can also be established by a completely decoded relay with a separately proven destination. Unexplained gaps, conflicting references and overlapping entries invalidate the padding evidence.
+
+For legacy native C handlers, verify the normalized code, unwind bytes,
+any helper stubs and the import thunk to RtlUnwindEx. An argument adapter
+may end in an indirect jump through RCX when the entire gap between runtime
+records partitions into checked leaves and padding. This proves an
+instruction boundary only. The dispatch target remains unknown. A leaf at
+the start of an executable section needs an independent incoming transfer
+and a fully decoded return with alignment padding.
+
 ### Relocating MSVC FH3 cleanup ranges
 
-The compiler can move a function that uses FH3 for cleanup. It checks the handler, unwind actions and state transitions for a single owner. The original handler and cleanup functions must stay mapped together with the action table. Catch tables, exception specifications and local cleanup targets remain unsupported.
+The compiler can move a function that uses FH3 for cleanup. It checks the handler, unwind actions and state transitions for a single owner. The original handler and cleanup functions must stay mapped together with the action table. Relocation excludes returning catches, exception specifications and local cleanup targets. A read-only noexcept descriptor with no actions can move when its only IP threshold has the inactive state and passes the instruction boundary checks.
+
+The imported FH3 path can also move an owner with ordered, disjoint try intervals when every interval has a single verified catch-all that rethrows through the same runtime. The catch code, its unwind data, the try table and the action table stay at their original addresses. The new IP map preserves the original thresholds and appends a relocated copy of just the owner's thresholds beyond the original image. A normal return or an unverified transfer from a catch prevents this placement.
+
+In-place compilation also accepts bounded FH3 try tables with verified catch-all or typed reference handlers. The outlined handlers return to the original owner, so these functions retain their original bytes and addresses. They earn no relocation coverage.
 
 Some functions initialize the unwind state before saving the last register. The verifier checks that the store of -2 reaches the slot named in FuncInfo. If the handler also checks a stack cookie, the two slots must be separate. Moving FuncInfo changes its address but leaves the adjacent cookie descriptor intact.
 
-The slot encoder preserves instruction offsets. Each IP-to-state entry receives the same delta as the code. The emitted fragment has no ready-made runtime row. Place its pending unwind bytes at exactly pending_unwind_rva in immutable mapped storage, reserve the whole record before placing another fragment and call bind_unwind to obtain the row.
+The slot encoder preserves instruction offsets. Each relocated owner IP-to-state entry receives the same delta as the code. The emitted fragment has no ready-made runtime row. Place its pending unwind bytes at exactly pending_unwind_rva in immutable mapped storage, reserve the whole record before placing another fragment and call bind_unwind to obtain the row.
 
 The record contains a copy of the unwind prefix, a private FuncInfo descriptor and its IP-to-state map. A placement conflict requires recompilation or rejection. Coverage records successful fragment compilation only. Windows exception propagation through a linked image requires separate validation.
 
@@ -2042,7 +2148,27 @@ A register store can precede the allocation whose unwind offset records it. For 
 
 A prologue can continue after the stack allocation. For example, it may load a global value into RAX and save it in a local slot. Fixed relocation checks that store with the rest of the body and preserves the full prologue length in the original unwind record.
 
-Fixed-slot emission retains priority for these saves. Standalone compact emission can also handle a fully local control-flow graph with explicit returns. It verifies all restore paths, pairs the decoded operations with their sources, checks every setup offset and length, and reconstructs the frame from the emitted code. Delayed saves, probes, handlers, chained records and version 2 epilogues retain their specialized requirements.
+Fixed-slot emission retains priority for these saves. Standalone compact emission handles explicit returns and direct or indirect calls whose continuation is the next local block. It verifies all restore paths, pairs the decoded operations with their sources, checks every setup offset and length, and reconstructs the frame from the emitted code. Delayed saves, probes, handlers, chained records and version 2 epilogues retain their specialized requirements.
+
+The range compiler retries these callers after existing placements fail. The retry requires one entry, a valid Win64 call area, a straight-line setup and complete restores on every returning path. It checks call destinations, continuation offsets and stack alignment after encoding. External callees still require compatible signatures and memory behavior. A pointer to the original entry stays bound to the original image.
+
+A pushed RBP can address the frame without a SET_FPREG unwind operation. In that case the unwind base stays RSP. For a captured RSP or a derived address, the verifier translates each resolved memory access to an entry-relative byte interval. It checks saved slots, bounds and initialization before using that interval. The emitted instruction keeps its original base. Indexed stack accesses and split epilogues still require separate proofs. An R11 release must match the allocation, restore slots and pop order, both before and after encoding.
+
+A byte result in AL can leave the upper 56 bits of an entry RSP capture in RAX. The compact verifier tracks the capture through each branch. On paths that retain those bits, it requires a low-byte assignment and rejects intervening uses of the partial register as an address. All 64 bits remain observable. This comparison assumes equal entry stack addresses.
+
+In a relocated frame, an immediately preceding XOR that clears the full index register in the same block proves a fixed LEA address. Both instructions stay in the output. A direct recursive call must target the relocated entry with a verified fresh frame and continuation. The call record refers to the source entry and grants no initialization credit.
+
+Conditional replay can keep a local pointer in an aligned, unsaved eight-byte home. The origin walk rejects overlapping reads reachable from the spill, including reads through a known alias. It unions possible spills at control-flow joins and retains them across opaque calls and loop backedges. A read on a disjoint path can still use the home. A return may carry a choice of individually paired origins. This supplies no unique pointer or write permission. These cases require a recorded opaque call barrier.
+
+A fixed RBP frame can replay a scalar MOV, INC or DEC through an external base while a private pointer spill is live. This proof assumes no disjointness. It checks every reachable block for overlapping stack reads, including partial reads and reads through resolved aliases. Calls with live spills or stack arguments use paired memory barriers in this retry. A vector copy of a pointer spill supplies no callee output facts.
+
+The same no-reload check covers a disputed pointer spill in an aligned unsaved caller home. A byte or word operation with an immediate can keep the register marked as mixed, and a memory comparison with a byte or word register writes only flags. Neither case establishes a usable pointer. The [native fixtures](../tests/independent/home_calls.rs) check comparisons, partial overwrites, home overlaps and pointer escapes.
+
+For a nonpublic fixed frame with a paired call and no independent direct caller, the verifier can pair reads of unsaved home bytes after an AND-zero or OR-all-ones update. A register used by AND must be a nonvolatile register proven zero on every incoming path. The update retains both memory events. When all disputed home operations are reads, a direct call with a paired memory barrier can also witness a later read at the exact home address passed in an argument register. Joins intersect byte coverage and address evidence separately. Neither proof establishes incoming argument capacity or definite initialization.
+
+A caller split across chained unwind records can use a verified stack probe. The verifier checks the helper, allocation and frame depth across the chain. It starts argument tracking after setup and limits capacity to the first saved slot or cookie. A partial store supplies only the bytes it writes. Any remaining input bytes must satisfy the existing paired-read contract.
+
+The [saved-register tests](../tests/independent/home_calls.rs) cover direct and indirect calls, LFENCE placement, immediate bit tests, computed stack bases, R11 releases and full-width observations of byte results. The tests compare native and recompiled callers with independent expected values.
 
 When a redundant prefix changes the size of a push, pop or NOP, relocation can keep it in the original slot. The encoder must reproduce every source byte and decode the same instruction. This also applies to chained ranges and functions with a verified stack cookie.
 
@@ -2051,6 +2177,12 @@ Outgoing analysis may use the verified frame to locate the body. An early home s
 A tail target can call a stack probe before allocating its frame. The verifier checks the helper and the size in RAX against the unwind record. Only the probe may return to the instruction that subtracts RAX from RSP. The next instruction starts the ordinary stack checks.
 
 A tail target with a C exception handler can return through a landing pad. Each pad starts with the frame still allocated and no registers marked as restored. Every return path must restore the saved registers. A filter must either select the handler unconditionally or match the CRT sequence that reads the exception record without accessing the parent frame.
+
+A relocated caller may end in a direct jump to a function whose exception handlers stay at their original addresses. The [tail check](../crates/codegen/src/framed/joined.rs) starts each catch continuation at the owner’s allocated stack depth and checks that all incoming paths agree. The destination and its exception records must remain mapped. This proof covers the caller alone.
+
+For [FH3 and FH4 catches](../crates/core/src/cfg/fh4/stationary.rs), the verifier checks the saved parent frame, the child’s unwind operations and each access to the parent’s local slots. It follows a supported nested FH4 try through its own state map. An FH3 catch must produce its checked continuation address or throw. An FH4 catch that returns must produce index zero for its sole continuation. A terminal throw must call the verified runtime import. Unknown object sizes, extra exits and unverified cleanup actions fail the check.
+
+For [C functions with a saved jump buffer](../crates/core/src/cfg/local_unwind/jump.rs), the verifier checks the buffer and cookie slots, both paths after the save, and the filter and cleanup instructions. A cleanup that calls `longjmp` must pass the original buffer. The ordinary stack checks still apply to the destination and its other direct tail jumps.
 
 During fixed-frame origin analysis, a direct call may inspect private bytes written by unconditional stores on every incoming path. Each byte of a load or comparison through a tracked argument must be covered. Shadow space, saved registers and outstanding pointer spills cannot supply this evidence.
 
@@ -2208,8 +2340,30 @@ An exported relay, a jump into the relay, or an unproved caller still blocks the
 
 For a recognized cleanup-only caller, the verifier can replay outgoing writes on the runtime graph. It excludes resumptions, catch regions, indirect jumps and unvisited gaps. The first reserved cookie or FH3 unwind slot caps the outgoing capacity. A separate RIP-relative 64-bit LEA in another runtime function can witness address-taking for conditional ABI reads. It supplies no outgoing capacity or initialization evidence.
 
+The scalar retry tracks intact entry stack captures in RAX, R10 and R11 across joins with ordinary values. Each incoming path must qualify. A partial write or unknown register effect revokes the evidence. This fact applies only to volatile scratch at a paired call and cannot authorize an address or a store.
+
+An outer locked update can coexist with an opaque call when the fixed trace verifies the atomic instruction and any remaining reads pass its alias checks. Nested callee reads cannot use this exception. If the scalar walk needs no opaque barrier, it still requires a real paired read. Existing barrier-backed proofs have priority.
+
+After the existing compilation paths fail their checks, a separate relocation attempt can use partial register evidence. The paired [register analysis](../crates/codegen/src/framed/scalar_lanes.rs) tracks the two low bytes independently and intersects their evidence at joins. A narrow store or extension can consume just the bytes replaced on every incoming path. A full pointer use still needs a whole-register proof. When a function captures entry RSP in RAX, returning a modified AL also requires evidence that the upper bytes remain paired on every path.
+
+A direct call can discard an uncertain RAX, R10 or R11 only if the checked callee prefix overwrites it before use. The check follows both branch arms and direct nested calls within 64 instructions and the shared provenance budget. A partial write, address use, unknown instruction or unresolved transfer cannot establish the overwrite. The call still acts as a memory barrier.
+
+For relocated functions with no independent direct caller, [conditional call recovery](../crates/codegen/src/arguments/home_calls.rs) can reconstruct a switch inside a GS-protected caller or follow verified chained unwind rows. The call must be direct or go through one exact relative jump. Recovered sites share the smallest usable allocation and the intersection of definite writes. Unknown stack state blocks this evidence. Home bytes remain paired inputs and these sites supply no unconditional contract.
+
+When replaying a known caller with partially written arguments, a plain scalar MOV into a fixed incoming slot can overwrite bytes without reading them. The verifier still requires the full allocation and a separate paired read for every missing byte. Read-modify-write operations remain ineligible for this exception.
+
+For an original Win64 caller with a standalone GS handler, the [caller replay](../crates/codegen/src/arguments/incoming.rs) can check a version 1 RBP record that repeats the header displacement in SET_FPREG. The ordinary unwind decoder still rejects that encoding. Replay verifies each push, frame offset, register save, cookie sequence and direct call site. The caller and its unwind bytes stay in place.
+
+A guarded dynamic allocation inside this caller needs a verified rounding sequence, a known stack probe and a unique continuation. The verifier excludes paths that could repeat the adjustment, drops outgoing writes at the adjustment and counts only stores relative to the current RSP. The lower of the RBP bias and cookie slot limits outgoing capacity. Positional scalar argument homes before a fixed allocation contribute no outgoing bytes.
+
 For a bounded inline image-RVA switch, the verifier rebuilds the graph from the runtime entry with explicit case edges. The instruction partition must agree with the original layout. The audit checks the table load, any byte remap, every relocated case word including duplicates, and the preserved gap bytes. Each arm must discard the relocated jump register and overwrite the arithmetic flags before observing either difference. Detached roots and unbounded dispatches remain ineligible.
 
-The opaque-call retry first tries the original origin analysis. A failed walk can restart with fresh evidence and join individually checked local and unsaved home addresses. Multiple possible offsets cannot supply a memory address. When the alternatives are one known stack offset and a non-stack value, a pure read may record the possible stack interval in paired_reads.
+The opaque-call retry first tries the original origin analysis. A failed walk can restart with fresh evidence and join individually checked local and unsaved home addresses. When the alternatives are one known stack offset and a non-stack value, a pure read may record the possible stack interval in paired_reads. The final scalar retry can also retain the lowest and highest of multiple local offsets. It checks every byte from the lowest possible address through the end of the highest possible read, including gaps. A saved register, a live pointer spill or a frame boundary prevents that proof. The full interval participates in the atomic alias check.
 
-The original operand stays in SSA. This proof requires an opaque call barrier, excludes outstanding pointer spills at that read, and grants no definite write credit. A scalar MOVQ or MOVD from XMM can replace a stale integer pointer fact only if the walk has no vector load of a tracked pointer spill.
+A full-width LEA can shift a possible stack address within one owned interval. The result remains uncertain, and each subsequent read needs its own bounds check. Within one block, a 64-bit SBB of a register from itself followed immediately by AND with a checked pointer selects that pointer or null. The verifier preserves the flag effects.
+
+The original operand stays in SSA. A choice read requires paired execution even if a store initialized the lowest address. The analysis grants no definite write credit. A scalar MOVQ or MOVD from XMM can replace a stale integer pointer fact only if the walk has no vector load of a tracked pointer spill.
+
+A guarded callee reload requires a prior full store on every incoming path. The replay verifies the frame base, the stored interval and the SSA writes. A 16-byte vector store can cover a whole eight-byte slot in either lane. The verifier checks both lane writes. Intervening calls may replace the value.
+
+Callee pointer analysis accepts an immediate BTS, BTR or BTC within an initialized word. The complete word must already be covered and the bit index must be below the operand width. The update invalidates any known value and supplies no new initialized bytes.

@@ -50,7 +50,15 @@ pub(in crate::ir) fn inputs(
             push(lhs, all);
             push(rhs, all);
         }
-        Op::RepeatString {
+        Op::ScanLast { scan } => push(scan, all),
+        Op::ScanString {
+            dst,
+            source,
+            count,
+            backwards,
+            ..
+        }
+        | Op::RepeatString {
             dst,
             source,
             count,
@@ -66,6 +74,7 @@ pub(in crate::ir) fn inputs(
                 push(value, all);
             }
         }
+        Op::WriteCr8 { source } | Op::WriteMxcsr { source } => push(source, all),
         Op::ProcessorWrite {
             selector,
             low,

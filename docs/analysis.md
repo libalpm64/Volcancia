@@ -294,3 +294,23 @@ Replay stays in the root function. Entry RSP is 0x10008. Scratch memory covers 4
 Borrowed object analysis stops at 128 blocks, 256 binding states or 2,048 instruction visits. Contracts cover up to 1,024 distinct bytes and three nested call edges. Return feedback allows 8,192 caller revisits or two million root instructions.
 
 Switch recovery reads up to 16,384 signed 32-bit entries per read-only table. Rebuilding stops at eight rounds, 512 tables or 65,536 combined roots.
+
+## Inspect incomplete functions
+
+The `ssa_analysis` example reads a PE file offline and writes one JSON object per runtime or inferred range. In PowerShell, replace `example.dll` with the input path and choose a fresh output name for the FH3 report.
+
+```powershell
+$image = "example.dll"
+$digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $image).Hash.ToLowerInvariant()
+cargo run --release --locked --example ssa_analysis -- $image --sha256 $digest --fh3 fh3.json
+```
+
+Use `--entry 0x1000 --detail` with an exact entry RVA to inspect one graph. Each byte belongs to a decoded instruction, a recognized instruction with unknown effects, or an unvisited interval. An unknown effect stops that path. Another fragment needs its own entry evidence. On an analysis error the entire range counts as unvisited. Only `ssa_scale` measures recompilation coverage.
+
+The optional FH3 report groups fragments by their shared exception descriptor and checks parent links, table permissions, possible writes and unresolved references. A scan without a direct store cannot establish that writable tables stay unchanged.
+
+Add `--fh3-identity` to check whether Volcanica can re-encode each affected range byte for byte at its original address. The `fh3_identity` field records either an error or a `source_only` result with the byte count, SHA-256 digest, root and descriptor RVAs, and block and instruction counts. This check requires the original image and leaves writable exception tables live. It does not authorize relocation or increase movable coverage.
+
+For a compiled body with `FixedBody.aligned_contract`, offsets in that contract use RSP **after** dynamic alignment. The result requires the same entry RSP and matching external call effects during replay. Check `pointers` for arguments into the private stack area and `paired_reads` for loads whose values must agree after a call. These loads do not establish that the callee initialized the bytes.
+
+Add `--mixed` to inspect rejected reads that could use either a stack address or an external pointer. For a hypothetical external allocation, `--readable 8192` reports the index interval that fits both alternatives. A missing index bound or missing extent leaves the proof open. These options never authorize emission.

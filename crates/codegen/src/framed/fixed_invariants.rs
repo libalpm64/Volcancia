@@ -12,6 +12,7 @@ struct Span {
     step: u64,
 }
 type State = [Option<Span>; 16];
+const SOLVE_BUDGET: usize = 2_000_000;
 fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         (a, b) = (b, a % b);
@@ -62,6 +63,30 @@ impl Span {
             lo: self.lo.checked_mul(n)?,
             hi,
             step: self.step.checked_mul(n)?,
+        })
+    }
+    // The zero-extended and sign-extended results coincide only on
+    // values below the source sign bit.
+    fn nonnegative_dword(self) -> Option<Self> {
+        (self.hi <= i32::MAX as u64).then_some(self)
+    }
+
+    fn right(self, count: Operand, bits: u16, arithmetic: bool) -> Option<Self> {
+        let count = match count {
+            Operand::Constant { value: 1 } => 1,
+            v => imm(v)?,
+        };
+        if count == 0 || count >= u64::from(bits) || (arithmetic && self.hi >= 1u64 << (bits - 1)) {
+            return None;
+        }
+        // Truncation can destroy stride congruence. Retain only the
+        // monotone endpoints until a later transfer proves a new stride.
+        let lo = self.lo >> count;
+        let hi = self.hi >> count;
+        Some(Self {
+            lo,
+            hi,
+            step: u64::from(lo != hi),
         })
     }
 }
@@ -130,16 +155,27 @@ fn result(i: &Decoded, s: &State, dst: Operand, src: &[Operand]) -> Option<Span>
     match (i.mnemonic, src) {
         ("xor" | "sub", [r]) if *r == dst => Some(Span::one(0)),
         ("mov", [v]) => read(*v, s).filter(|v| v.hi <= max),
+        ("movsxd", [v @ Register { bits: 32, .. }]) if bits == 64 => {
+            read(*v, s)?.nonnegative_dword()
+        }
         ("movzx", [Memory { bits, .. } | Register { bits, .. }]) if matches!(bits, 8 | 16) => {
             Some(Span::cap((1u64 << bits) - 1))
         }
         ("and", [v]) => Some(Span::cap(imm(*v)?.min(max))),
+        // IMUL r, r, imm writes only the explicit destination. Accept
+        // nonnegative factors and only products that fit the destination
+        // without modular truncation. The one-operand form is killed in step.
+        ("imul", [r @ Register { bits: width, .. }, factor]) if *width == bits => {
+            let k = imm(*factor)?;
+            read(*r, s)?.scale(k, max)
+        }
         ("inc", []) => read(dst, s)?.shift(1, max),
         ("dec", []) => read(dst, s)?.shift(-1, max),
         (op @ ("add" | "sub"), [v]) => read(dst, s)?.shift(delta(op, *v)?, max),
         ("shl", [v]) if imm(*v)? < u64::from(bits) && imm(*v)? > 0 => {
             read(dst, s)?.scale(1 << imm(*v)?, max)
         }
+        (op @ ("shr" | "sar"), [v]) => read(dst, s)?.right(*v, bits, op == "sar"),
         (
             "lea",
             [
@@ -175,6 +211,56 @@ fn result(i: &Decoded, s: &State, dst: Operand, src: &[Operand]) -> Option<Span>
     }
 }
 
+fn narrow_result(i: &Decoded, s: &State, dst: Operand, src: &[Operand]) -> Option<Span> {
+    let Register { name, bits } = dst else {
+        return None;
+    };
+    let (r, 0) = integer_view(name, bits)? else {
+        return None;
+    };
+    let old = s[r];
+    // SETcc writes a single low byte. Keep all possible upper bytes.
+    if bits == 8 && i.mnemonic.starts_with("set") && src.is_empty() {
+        let x = old?;
+        return Some(Span {
+            lo: x.lo & !255,
+            hi: (x.hi & !255) + 1,
+            step: 1,
+        });
+    }
+    if !matches!(bits, 32 | 64) {
+        return None;
+    }
+    match (i.mnemonic, src) {
+        (
+            "movzx",
+            [
+                Register {
+                    name,
+                    bits: width @ (8 | 16),
+                },
+            ],
+        ) => {
+            let (k, 0) = integer_view(name, *width)? else {
+                return None;
+            };
+            s[k].filter(|v| v.hi < (1 << width))
+        }
+        ("tzcnt" | "lzcnt" | "popcnt", [_]) => Some(Span::cap(u64::from(bits))),
+        ("or" | "xor", [op @ Immediate { .. }]) => {
+            let v = imm(*op)?;
+            let x = read(dst, s)?;
+            let high = x.hi.max(v);
+            Some(Span::cap(
+                u64::MAX.checked_shr(high.leading_zeros()).unwrap_or(0),
+            ))
+        }
+        (op, [o @ Register { bits: b, .. }]) if op.starts_with("cmov") && *b == bits => {
+            Some(old?.join(read(*o, s)?))
+        }
+        _ => None,
+    }
+}
 fn step(i: &Decoded, s: &mut State, relocated: bool) {
     if i.flow == Flow::Call {
         for (n, v) in s.iter_mut().enumerate() {
@@ -193,9 +279,32 @@ fn step(i: &Decoded, s: &mut State, relocated: bool) {
     }
     match i.mnemonic {
         "cmp" | "test" | "bt" | "nop" | "endbr64" | "vzeroupper" => return,
-        "mul" | "div" | "idiv" | "imul" if i.operands.len() == 1 => {
-            s[0] = None;
+        // Sign extension into the high half of RDX:RAX only defines RDX.
+        // Drop the full destination fact even for the dword form.
+        "cdq" | "cqo" if relocated && i.flow == Flow::Next && i.operands.is_empty() => {
             s[2] = None;
+            return;
+        }
+        "cdqe" if i.flow == Flow::Next && i.operands.is_empty() => {
+            s[0] = s[0].and_then(Span::nonnegative_dword);
+            return;
+        }
+        "mul" | "div" | "idiv" | "imul" if i.operands.len() == 1 => {
+            // Unsigned MUL writes the upper half to (E)DX. Both operands
+            // must be read before overwriting either implicit destination.
+            s[2] = match i.operands[0] {
+                src @ Register { bits: bits @ (32 | 64), .. }
+                    if relocated && i.mnemonic == "mul" && i.flow == Flow::Next =>
+                {
+                    let max = u64::MAX >> (64 - bits);
+                    let lhs = s[0].map_or(max, |v| v.hi.min(max));
+                    let rhs = read(src, s).map_or(max, |v| v.hi);
+                    let product = u128::from(lhs) * u128::from(rhs);
+                    Some(Span::cap((product >> bits) as u64))
+                }
+                _ => None,
+            };
+            s[0] = None;
             return;
         }
         _ if relocated
@@ -229,7 +338,9 @@ fn step(i: &Decoded, s: &mut State, relocated: bool) {
     if let Some((&dst, src)) = i.operands.split_first()
         && let Some(n) = reg_num(dst)
     {
-        s[n as usize] = if relocated
+        s[n as usize] = if relocated && let Some(span) = narrow_result(i, s, dst, src) {
+            Some(span)
+        } else if relocated
             && i.mnemonic == "add"
             && let Register {
                 bits: width @ (32 | 64),
@@ -248,7 +359,16 @@ fn step(i: &Decoded, s: &mut State, relocated: bool) {
                 .and_then(|(x, y)| x.add(y, max))
         } else {
             result(i, s, dst, src)
-        };
+        }
+        .or_else(|| {
+            // A full dword definition clears the upper half, even for an
+            // unknown input. A conditional write cannot establish this.
+            (relocated
+                && matches!(dst, Register { bits: 32, .. })
+                && i.flow == Flow::Next
+                && matches!(i.mnemonic, "mov" | "movsx"))
+            .then(|| Span::cap(u64::from(u32::MAX)))
+        });
     }
 }
 // On a nonzero edge remove the exact zero element, retaining the
@@ -282,7 +402,7 @@ fn constrain(
     }
     let [
         r @ Register {
-            bits: bits @ (32 | 64),
+            bits: bits @ (8 | 16 | 32 | 64),
             ..
         },
         rest @ ..,
@@ -293,6 +413,19 @@ fn constrain(
     let Some(reg) = reg_num(*r).map(usize::from) else {
         return true;
     };
+    // A narrow comparison constrains the full index only if its upper bits are already zero.
+    if *bits < 32 {
+        let Register { name, .. } = *r else {
+            return true;
+        };
+        if !relocated
+            || i.mnemonic != "cmp"
+            || integer_view(name, *bits) != Some((reg, 0))
+            || s[reg].is_none_or(|v| v.hi >= 1 << bits)
+        {
+            return true;
+        }
+    }
     let equal = match j.instruction.mnemonic {
         "je" => Some(kind == EdgeKind::Taken),
         "jne" => Some(kind == EdgeKind::Fallthrough),
@@ -319,7 +452,8 @@ fn constrain(
     // ADD r,-k / CMP r,-k the equality is equivalent to pre-ADD r == 0,
     // even across wraparound. Narrow before subtracting, and only keep a
     // non-wrapping interval on the continuation.
-    if equal == Some(false)
+    if *bits >= 32
+        && equal == Some(false)
         && let [.., update, _, _] = b.instructions.as_slice()
         && update.instruction.mnemonic == "add"
         && update.instruction.modifier.is_none()
@@ -352,6 +486,19 @@ fn constrain(
         return true;
     }
     match (j.instruction.mnemonic, kind == EdgeKind::Taken) {
+        ("jg", false) | ("jle", true)
+            if relocated && x.hi < 1u64 << (bits - 1) && bound_span.hi < 1u64 << (bits - 1) =>
+        {
+            x.hi = x.hi.min(bound_span.hi)
+        }
+        ("jge", false) | ("jl", true)
+            if relocated && x.hi < 1u64 << (bits - 1) && bound_span.hi < 1u64 << (bits - 1) =>
+        {
+            if bound_span.hi == 0 {
+                return false;
+            }
+            x.hi = x.hi.min(bound_span.hi - 1);
+        }
         ("ja", false) | ("jbe", true) => x.hi = x.hi.min(bound_span.hi),
         ("jae", false) | ("jb", true) => {
             if bound_span.hi == 0 {
@@ -362,6 +509,10 @@ fn constrain(
         ("je", true) | ("jne", false) => {
             if bound_span.hi < x.lo || bound_span.lo > x.hi {
                 return false;
+            }
+            // Intersecting a strided span must not change its residue.
+            if bound_span.lo > x.lo && x.step > 1 {
+                x.step = 1;
             }
             x.lo = x.lo.max(bound_span.lo);
             x.hi = x.hi.min(bound_span.hi);
@@ -393,22 +544,309 @@ fn constrain(
     true
 }
 
-#[derive(Default)]
-pub(super) struct Bounds(std::cell::OnceCell<Option<BTreeMap<u32, (u64, u64)>>>);
-impl Bounds {
-    #[cfg(test)]
-    pub(super) fn at(&self, g: &cfg::Graph, pc: u32) -> Option<u64> {
-        self.range(g, pc, false).map(|(_, hi)| hi)
+// A countdown and the index it limits often live in different registers.
+// Joining the backedge before the countdown reaches zero loses that
+// relationship. Replay a short single-block loop only when each branch
+// has a unique outcome. Keep a hull for the body and the exact exit state.
+fn counted_loop(b: &cfg::Block, mut head: State, budget: &mut usize) -> Option<(State, State)> {
+    let [.., update, branch] = b.instructions.as_slice() else {
+        return None;
+    };
+    if branch.instruction.mnemonic != "jne"
+        || branch.instruction.flow != Flow::Conditional
+        || !matches!(update.instruction.mnemonic, "dec" | "sub")
+        || b.edges.len() != 2
+        || !b.edges.iter().any(|e| {
+            e.kind == EdgeKind::Taken
+                && e.resolution == Resolution::Block
+                && e.target_rva == Some(i64::from(b.begin_rva))
+        })
+        || !b.edges.iter().any(|e| {
+            e.kind == EdgeKind::Fallthrough
+                && e.resolution == Resolution::Block
+                && e.target_rva == Some(i64::from(b.end_rva))
+        })
+    {
+        return None;
     }
-    pub(super) fn range(&self, g: &cfg::Graph, pc: u32, relocated: bool) -> Option<(u64, u64)> {
-        self.0
-            .get_or_init(|| solve(g, relocated))
+    let mut body = head;
+    let cost = 1 + b.instructions.len() + 16;
+    for _ in 0..64 {
+        *budget = budget.checked_sub(cost)?;
+        let mut after = head;
+        for loc in &b.instructions {
+            step(&loc.instruction, &mut after, true);
+        }
+        let mut back = after;
+        let taken = constrain(b, EdgeKind::Taken, &mut back, &[None; 16], true);
+        let exits = constrain(b, EdgeKind::Fallthrough, &mut after, &[None; 16], true);
+        match (taken, exits) {
+            (false, true) => return Some((body, after)),
+            (true, false) => {
+                for (old, next) in body.iter_mut().zip(back) {
+                    *old = old.zip(next).map(|(a, b)| a.join(b));
+                }
+                head = back;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[path = "fixed_leaf_limits.rs"]
+mod leaf_limits;
+#[path = "fixed_spills.rs"]
+mod spills;
+
+type Cache = std::cell::OnceCell<Option<BTreeMap<u32, (u64, u64)>>>;
+#[derive(Default)]
+struct Facts {
+    indexed: BTreeMap<u32, (u64, u64)>,
+    // Stabilized R8 bounds at direct calls, separate from address indices.
+    counts: BTreeMap<u32, u8>,
+}
+
+#[derive(Default)]
+pub(in crate::framed) struct Bounds {
+    direct: std::cell::OnceCell<Option<Facts>>,
+    reloaded: Option<Cache>,
+    iterations: Cache,
+    local: Cache,
+    guarded: Cache,
+    outer: Cache,
+}
+impl Bounds {
+    pub(super) fn new(reloads: bool) -> Self {
+        Self {
+            direct: std::cell::OnceCell::new(),
+            reloaded: reloads.then(Cache::new),
+            iterations: Cache::new(),
+            local: Cache::new(),
+            guarded: Cache::new(),
+            outer: Cache::new(),
+        }
+    }
+
+    // Only pay for partitioning on a relocation retry that still lacks
+    // a useful bound after ordinary register and spill propagation.
+    pub(super) fn early_iterations(&self, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
+        self.reloaded.as_ref()?;
+        self.iterations
+            .get_or_init(|| spills::solve(g, spills::Partition::Global))
             .as_ref()?
             .get(&pc)
             .copied()
     }
+
+    pub(super) fn local_iterations(&self, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
+        self.reloaded.as_ref()?;
+        self.local
+            .get_or_init(|| spills::solve(g, spills::Partition::Local))
+            .as_ref()
+            .and_then(|m| m.get(&pc))
+            .copied()
+            .or_else(|| self.outer_iterations(g, pc))
+    }
+
+    pub(in crate::framed) fn outer_iterations(
+        &self,
+        g: &cfg::Graph,
+        pc: u32,
+    ) -> Option<(u64, u64)> {
+        self.outer
+            .get_or_init(|| spills::solve(g, spills::Partition::Outer))
+            .as_ref()?
+            .get(&pc)
+            .copied()
+    }
+
+    pub(super) fn guarded(&self, a: &Analyzer<'_>, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
+        self.reloaded.as_ref()?;
+        self.guarded
+            .get_or_init(|| spills::guarded(g, &leaf_limits::limits(a, g)))
+            .as_ref()?
+            .get(&pc)
+            .copied()
+    }
+
+    pub(super) fn reloaded(&self, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
+        self.reloaded
+            .as_ref()?
+            .get_or_init(|| spills::solve(g, spills::Partition::Merged))
+            .as_ref()?
+            .get(&pc)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn at(&self, g: &cfg::Graph, pc: u32) -> Option<u64> {
+        self.range(g, pc, false).map(|(_, hi)| hi)
+    }
+    pub(in crate::framed) fn range(
+        &self,
+        g: &cfg::Graph,
+        pc: u32,
+        relocated: bool,
+    ) -> Option<(u64, u64)> {
+        self.direct
+            .get_or_init(|| solve(g, relocated))
+            .as_ref()?
+            .indexed
+            .get(&pc)
+            .copied()
+    }
+
+    pub(in crate::framed) fn byte_count(&self, g: &cfg::Graph, pc: u32) -> Option<u8> {
+        self.direct
+            .get_or_init(|| solve(g, true))
+            .as_ref()?
+            .counts
+            .get(&pc)
+            .copied()
+    }
 }
-fn solve(g: &cfg::Graph, relocated: bool) -> Option<BTreeMap<u32, (u64, u64)>> {
+fn solve(g: &cfg::Graph, relocated: bool) -> Option<Facts> {
+    solve_with_loops(g, relocated, |_, _| {})
+}
+
+// A proven self-loop can move two cursors through a local buffer.
+// The scalar solver supplies the entry count and invariant stride. Require
+// exactly one advance of each cursor per iteration, including the last.
+#[derive(Clone, Copy)]
+pub(in crate::framed) struct CopyLoop {
+    pub trips: usize,
+    pub stride: i32,
+    pub cursors: [usize; 2],
+    pub step: usize,
+    pub counter: usize,
+}
+
+impl CopyLoop {
+    pub(in crate::framed) fn span(&self, frame: &Frame, last: i32) -> Option<(i32, u16)> {
+        let extra = self
+            .stride
+            .checked_mul(i32::try_from(self.trips.checked_sub(1)?).ok()?)?;
+        let lo = last.checked_sub(extra)?;
+        let start = lo.checked_sub(frame.size())?;
+        let end = last.checked_sub(frame.size())?.checked_add(16)?;
+        frame
+            .owns_local(start, end)
+            .then_some((lo, u16::try_from(extra).ok()?))
+    }
+    fn parse(b: &cfg::Block, entry: State) -> Option<Self> {
+        let [body @ .., update, branch] = b.instructions.as_slice() else {
+            return None;
+        };
+        if b.instructions
+            .iter()
+            .any(|l| l.instruction.modifier.is_some())
+            || update.instruction.mnemonic != "sub"
+            || branch.instruction.mnemonic != "jne"
+        {
+            return None;
+        }
+        let [n @ Register { bits: 32 | 64, .. }, one] = update.instruction.operands.as_slice()
+        else {
+            return None;
+        };
+        if imm(*one)? != 1 {
+            return None;
+        }
+        let gpr = |op: Operand| {
+            reg_num(op)
+                .map(usize::from)
+                .filter(|r| !matches!(*r, 4 | 5))
+        };
+        let exact = |r: usize| entry[r].filter(|s| s.lo == s.hi).map(|s| s.lo);
+        let counter = gpr(*n)?;
+        let trips = usize::try_from(exact(counter)?).ok()?;
+        if !(2..=64).contains(&trips) {
+            return None;
+        }
+        let mut advances = vec![];
+        let mut bases = BTreeSet::new();
+        for l in body {
+            let i = &l.instruction;
+            if i.flow != Flow::Next {
+                return None;
+            }
+            match (i.mnemonic, i.operands.as_slice()) {
+                (
+                    "add",
+                    [
+                        dst @ Register { bits: 64, .. },
+                        src @ Register { bits: 64, .. },
+                    ],
+                ) => advances.push((gpr(*dst)?, gpr(*src)?)),
+                (
+                    "movups" | "movdqu" | "movaps" | "movdqa",
+                    [
+                        Memory {
+                            base: Some(base),
+                            index: None,
+                            segment: None,
+                            address_bits: 64,
+                            bits: 128,
+                            ..
+                        },
+                        Register { name, bits: 128 },
+                    ]
+                    | [
+                        Register { name, bits: 128 },
+                        Memory {
+                            base: Some(base),
+                            index: None,
+                            segment: None,
+                            address_bits: 64,
+                            bits: 128,
+                            ..
+                        },
+                    ],
+                ) if name.starts_with("xmm") => {
+                    let (r, 0) = integer_view(base, 64)? else {
+                        return None;
+                    };
+                    bases.insert(r);
+                }
+                _ => return None,
+            }
+        }
+        let &[(x, step), (y, other)] = advances.as_slice() else {
+            return None;
+        };
+        if step != other
+            || BTreeSet::from([x, y, step, counter]).len() != 4
+            || bases != BTreeSet::from([x, y])
+        {
+            return None;
+        }
+        let stride = i32::try_from(exact(step)?).ok()?;
+        (stride > 0).then_some(Self {
+            trips,
+            stride,
+            cursors: [x, y],
+            step,
+            counter,
+        })
+    }
+}
+
+pub(in crate::framed) fn copy_loops(g: &cfg::Graph) -> Option<BTreeMap<u32, CopyLoop>> {
+    let mut copies = BTreeMap::new();
+    solve_with_loops(g, true, |block, entry| {
+        if let Some(proof) = CopyLoop::parse(block, entry) {
+            copies.insert(block.begin_rva, proof);
+        }
+    })?;
+    (!copies.is_empty()).then_some(copies)
+}
+
+fn solve_with_loops(
+    g: &cfg::Graph,
+    relocated: bool,
+    mut record: impl FnMut(&cfg::Block, State),
+) -> Option<Facts> {
     if g.exception.is_some()
         || !g.issues.is_empty()
         || g.edges()
@@ -416,29 +854,48 @@ fn solve(g: &cfg::Graph, relocated: bool) -> Option<BTreeMap<u32, (u64, u64)>> {
     {
         return None;
     }
-    let mut budget = 2_000_000usize;
+    let mut budget = SOLVE_BUDGET;
     let mut state = BTreeMap::from([(g.range.begin_rva, [None; 16])]);
     let mut queue = VecDeque::from([g.range.begin_rva]);
     let blocks: BTreeMap<_, _> = g.blocks.iter().map(|b| (b.begin_rva, b)).collect();
     let mut visits = BTreeMap::new();
+    let mut loop_bodies = BTreeMap::new();
+    let mut loop_budget = 1_000_000usize;
     while let Some(at) = queue.pop_front() {
         let b = blocks.get(&at)?;
         budget = budget.checked_sub(1 + b.instructions.len() + b.edges.len() * 16)?;
         let mut after = state[&at];
         let mut prior = [None; 16];
-        for (pos, l) in b.instructions.iter().enumerate() {
-            if pos + 3 == b.instructions.len() {
-                prior = after;
+        let unrolled = if relocated {
+            counted_loop(b, after, &mut loop_budget)
+        } else {
+            None
+        };
+        // Recompute after a join. A wider input may invalidate an earlier
+        // trip count, in which case normal backedge propagation takes over.
+        if let Some((body, exit)) = unrolled {
+            loop_bodies.insert(at, body);
+            after = exit;
+        } else {
+            loop_bodies.remove(&at);
+            for (pos, l) in b.instructions.iter().enumerate() {
+                if pos + 3 == b.instructions.len() {
+                    prior = after;
+                }
+                step(&l.instruction, &mut after, relocated);
             }
-            step(&l.instruction, &mut after, relocated);
         }
         for e in &b.edges {
+            if unrolled.is_some() && e.kind == EdgeKind::Taken {
+                continue;
+            }
+
             if e.resolution != Resolution::Block || e.kind == EdgeKind::Call {
                 continue;
             }
             let pc = u32::try_from(e.target_rva?).ok()?;
             let mut next = after;
-            if !constrain(b, e.kind, &mut next, &prior, relocated) {
+            if unrolled.is_none() && !constrain(b, e.kind, &mut next, &prior, relocated) {
                 continue;
             }
             if let Some(old) = state.get(&pc) {
@@ -458,19 +915,31 @@ fn solve(g: &cfg::Graph, relocated: bool) -> Option<BTreeMap<u32, (u64, u64)>> {
             queue.push_back(pc);
         }
     }
-    let mut bounds = BTreeMap::new();
+    let mut bounds = Facts::default();
     for (at, mut s) in state {
+        if let Some(body) = loop_bodies.get(&at) {
+            record(blocks[&at], s);
+            s = *body;
+        }
         for l in &blocks[&at].instructions {
+            // Observe the value before CALL invalidates volatile registers.
+            if l.instruction.flow == Flow::Call
+                && l.instruction.direct_target().is_some()
+                && let Some(span) = s[8]
+                && let Ok(limit) = u8::try_from(span.hi)
+            {
+                bounds.counts.insert(l.rva, limit);
+            }
             if let Some(Memory {
                 base: Some(base),
                 index: Some(name),
                 ..
             }) = slots::memory_operand(&l.instruction)
-                && (base == "rsp" || (relocated && base == "rbp"))
+                && (base == "rsp" || relocated)
                 && let Some((r, 0)) = integer_view(name, 64)
                 && let Some(v) = s[r]
             {
-                bounds.insert(l.rva, (v.lo, v.hi));
+                bounds.indexed.insert(l.rva, (v.lo, v.hi));
             }
             step(&l.instruction, &mut s, relocated);
         }

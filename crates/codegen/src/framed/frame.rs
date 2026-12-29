@@ -105,13 +105,39 @@ impl Frame {
             .filter(|n| (6..16).contains(n))
     }
 
+    // YMM and ZMM writes also overwrite the nonvolatile low 128 bits.
+    // Keep this distinct from xmm(): wide reads cannot restore a 16-byte save.
+    fn written_xmm(op: Operand) -> Option<u8> {
+        let Operand::Register { name, bits } = op else {
+            return None;
+        };
+        let prefix = match bits {
+            128 => "xmm",
+            256 => "ymm",
+            512 => "zmm",
+            _ => return None,
+        };
+        name.strip_prefix(prefix)?
+            .parse()
+            .ok()
+            .filter(|n| (6..16).contains(n))
+    }
+
     pub(super) fn restore(&self, i: &Decoded) -> Option<u8> {
         let [dst, src] = i.operands.as_slice() else {
             return None;
         };
         if !matches!(
             i.mnemonic,
-            "movaps" | "movapd" | "movdqa" | "movups" | "movdqu" | "vmovdqu"
+            "movaps"
+                | "movapd"
+                | "movdqa"
+                | "movups"
+                | "movdqu"
+                | "vmovdqu"
+                | "vmovaps"
+                | "vmovdqa"
+                | "vmovapd"
         ) || i.modifier.is_some()
         {
             return None;
@@ -147,8 +173,19 @@ impl Frame {
                     _ => None,
                 }) {
                     restored |= 1 << r;
-                } else if !matches!(i.mnemonic, "comiss" | "comisd" | "ucomiss" | "ucomisd")
-                    && let Some(r) = i.operands.first().and_then(|op| Self::xmm(*op))
+                } else if !matches!(
+                    i.mnemonic,
+                    "comiss"
+                        | "comisd"
+                        | "ucomiss"
+                        | "ucomisd"
+                        | "vcomisd"
+                        | "vcomiss"
+                        | "vucomiss"
+                        | "vucomisd"
+                        | "vtestps"
+                ) && let Some(r) =
+                    i.operands.first().and_then(|op| Self::written_xmm(*op))
                 {
                     ensure!(saved & (1 << r) != 0, "unpreserved XMM register");
                     restored &= !(1 << r);
@@ -403,17 +440,17 @@ impl Frame {
                             name: "rsp",
                             bits: 64,
                         },
-                        Register {
-                            name: "rax",
-                            bits: 64,
-                        },
+                        _,
                     ],
                 ) if called && !applied && frame.allocation == 0 => {
                     let bytes = probe.context("missing probe size")?;
                     ensure!(
                         // Both verified helpers touch the final page even for
                         // sub-page requests. Saved registers are separate.
-                        bytes != 0 && bytes <= i32::MAX as u32 - 128 && bytes % 8 == 0,
+                        bytes != 0
+                            && bytes <= i32::MAX as u32 - 128
+                            && bytes % 8 == 0
+                            && allocate::probe_subtraction(i, bytes),
                         "invalid probe allocation"
                     );
                     applied = true;
@@ -455,7 +492,10 @@ impl Frame {
                         base_mem!("rsp", displacement, 0),
                     ],
                 ) => frame.establish_rbp(*displacement)?,
-                ("movaps" | "movapd" | "movdqa" | "movdqu" | "vmovdqu" | "movups", [mem, src]) => {
+                (
+                    "movaps" | "movapd" | "movdqa" | "movdqu" | "vmovdqu" | "vmovaps" | "movups",
+                    [mem, src],
+                ) => {
                     let register = Self::xmm(*src).context("invalid XMM save")?;
                     let offset = frame.xmm_slot(*mem).context("invalid XMM save address")?;
                     ensure!(
@@ -499,7 +539,13 @@ impl Frame {
             1,
             prologue,
             0,
-            if self.frame_pointer.is_some() {
+            // A working RBP can be present even when the unwind record
+            // has no SET_FPREG and remains relative to RSP.
+            if self
+                .prologue
+                .iter()
+                .any(|c| matches!(c.op, Operation::SetFrame))
+            {
                 (self.frame_offset / 16) << 4 | 5
             } else {
                 0
@@ -535,6 +581,15 @@ impl Frame {
 
     /// Verify the source record or the linker's independently generated record.
     pub fn check_unwind(&self, u: &UnwindInfo) -> Result<()> {
+        // A pushed RBP can serve as a working address without being
+        // declared as an unwind frame register in a SAVE_NONVOL frame.
+        if self.frame_pointer.is_some()
+            && self.saved.contains(&5)
+            && self.homes().next().is_some()
+            && u.version == 1
+        {
+            return self.check_fixed_record(u, None);
+        }
         self.check_record(u, None)
     }
 
@@ -574,12 +629,20 @@ impl Frame {
     }
 
     pub(super) fn epilogue(&self, code: &[&Decoded]) -> Result<usize> {
+        self.return_prefix(code, false)
+    }
+
+    pub(super) fn return_prefix(
+        &self,
+        code: &[&Decoded],
+        allow_frame_release: bool,
+    ) -> Result<usize> {
         let (ret, prior) = code.split_last().context("empty return block")?;
         ensure!(
-            ret.mnemonic == "ret" && ret.operands.is_empty(),
+            (ret.mnemonic == "ret" && ret.operands.is_empty()) || ret.is_ret_imm_zero(),
             "nonstandard return"
         );
-        self.restored_prefix(prior)
+        self.restored_prefix(prior, allow_frame_release)
     }
 
     pub(super) fn tail_epilogue(&self, code: &[&Decoded]) -> Result<usize> {
@@ -588,7 +651,7 @@ impl Frame {
             jmp.flow == Flow::Jump && jmp.mnemonic == "jmp" && jmp.modifier.is_none(),
             "nonstandard tail jump"
         );
-        self.restored_prefix(prior)
+        self.restored_prefix(prior, false)
     }
 
     /// A shared suffix can start in a predecessor. The state is the
@@ -634,8 +697,11 @@ impl Frame {
             let b = &g.blocks[g.blocks.binary_search_by_key(&at, |b| b.begin_rva).ok()?];
             let mut step = incoming[&at];
             let start = if let Some(split) = guard {
-                if at == split.setup {
-                    self.prologue.len()
+                if at >= split.setup {
+                    // A checked probe splits setup across two blocks. Its
+                    // size load and call have no unwind codes of their own.
+                    let end = entry.checked_add(u32::from(self.prologue.last()?.end_offset))?;
+                    b.instructions.partition_point(|l| l.rva < end)
                 } else {
                     0
                 }
@@ -727,7 +793,7 @@ impl Frame {
         (shared && ends.len() == g.blocks.len()).then_some(ends)
     }
 
-    fn restored_prefix(&self, prior: &[&Decoded]) -> Result<usize> {
+    fn restored_prefix(&self, prior: &[&Decoded], allow_frame_release: bool) -> Result<usize> {
         let mut iter = prior.iter().rev();
         for &r in &self.saved {
             let i = iter.next().context("missing restore")?;
@@ -738,9 +804,17 @@ impl Frame {
             );
         }
         if self.allocation != 0 {
+            let release = iter.next().context("incorrect frame release")?;
+            // LEA uses the established frame base, not the current RSP.
+            // It must point exactly at the first saved register to pop.
+            let via_frame = allow_frame_release
+                && self.frame_pointer.is_some_and(|fp| {
+                    allocate::rbp_release(release).and_then(|disp| fp.checked_add(disp))
+                        == Some(-8 * self.saved.len() as i32)
+                });
             ensure!(
-                iter.next().and_then(|i| allocate::stack_adjustment(i))
-                    == Some(i64::from(self.allocation)),
+                via_frame
+                    || allocate::stack_adjustment(release) == Some(i64::from(self.allocation)),
                 "incorrect frame release"
             );
         }
@@ -754,35 +828,163 @@ impl Frame {
 pub(super) struct EntrySplit {
     pub setup: u32,
     pub leaf: u32,
+    pub captured: bool,
+}
+// A guard may return before any stack operation. The fallthrough can
+// capture RSP once to address the nonvolatile saves. Its register must
+// be killed on the straight-line path before any read or transfer.
+fn killed_capture(g: &cfg::Graph, end: u32, reg: u8) -> bool {
+    let mask = 1u64 << reg;
+    for b in g.blocks.iter().skip(1).take(2) {
+        for loc in b.instructions.iter().filter(|l| l.rva >= end) {
+            let i = &loc.instruction;
+            if i.flow != Flow::Next || i.modifier.is_some() {
+                return false;
+            }
+            let (reads, writes) = structural::effects(i);
+            if reads & mask != 0 {
+                return false;
+            }
+            if writes & mask != 0 {
+                return true;
+            }
+        }
+        if !matches!(b.edges.as_slice(),[e] if e.kind==cfg::EdgeKind::Fallthrough && e.resolution==cfg::Resolution::Block && e.target_rva==Some(i64::from(b.end_rva)))
+        {
+            return false;
+        }
+    }
+    false
 }
 impl EntrySplit {
     // A split RET may also be reached by falling through from the end
     // of an epilogue in another recorded range. Check the physical
     // release against the unwind operations in reverse execution order.
-    pub fn released(self, b: &cfg::Block, u: &UnwindInfo) -> bool {
+    pub fn released(
+        self,
+        b: &cfg::Block,
+        u: &UnwindInfo,
+        child: &BTreeMap<u8, (u32, u32)>,
+    ) -> bool {
         if b.end_rva != self.leaf || u.stack_bytes == 0 {
             return false;
         }
-        let mut ops = b.instructions.iter().rev().map(|l| &l.instruction);
+        let mut ops = b.instructions.iter().rev();
+        let mut saves = child.clone();
+        // Walk backward from MOV RSP,R11 to the unique LEA that
+        // reconstitutes RSP + allocation. Only checked restores may
+        // intervene. R11 is volatile and cannot itself be a restore.
+        let mut r11 = None;
+        let mut allocated = false;
         let mut depth = 0u64;
         for c in u.codes.iter().rev() {
             match c.op {
                 Operation::Push { register } => {
-                    if !ops.next().is_some_and(|i| i.mnemonic=="pop" && i.modifier.is_none()
+                    if r11.is_some() || !ops.next().map(|l| &l.instruction).is_some_and(|i| i.mnemonic=="pop" && i.modifier.is_none()
                         && matches!(i.operands.as_slice(),[op@Operand::Register{bits:64,..}] if reg_num(*op)==Some(register))) {return false}
                     depth += 8;
                 }
                 Operation::Allocate { bytes } => {
-                    if !ops.next().is_some_and(|i| {
-                        i.mnemonic == "add"
-                            && i.modifier.is_none()
-                            && allocate::stack_adjustment(i) == Some(i64::from(bytes))
-                    }) {
+                    let Some(i) = ops.next().map(|l| &l.instruction) else {
+                        return false;
+                    };
+                    if i.flow != Flow::Next || i.modifier.is_some() || r11.is_some() {
                         return false;
                     }
+                    if i.mnemonic == "mov"
+                        && u.version == 1
+                        && !allocated
+                        && bytes > 0
+                        && matches!(
+                            i.operands.as_slice(),
+                            [
+                                Operand::Register {
+                                    name: "rsp",
+                                    bits: 64
+                                },
+                                Operand::Register {
+                                    name: "r11",
+                                    bits: 64
+                                }
+                            ]
+                        )
+                    {
+                        let Ok(bias) = i32::try_from(bytes) else {
+                            return false;
+                        };
+                        r11 = Some(bias);
+                    } else if i.mnemonic != "add"
+                        || allocate::stack_adjustment(i) != Some(i64::from(bytes))
+                    {
+                        return false;
+                    }
+                    allocated = true;
                     depth += u64::from(bytes);
                 }
+                Operation::Save { register, offset } if nonvolatile(register) => {
+                    if saves.insert(register, (offset, self.setup)).is_some() {
+                        return false;
+                    }
+                }
+                Operation::SaveXmm { register, offset } if (6..16).contains(&register) => {
+                    if saves.insert(16 + register, (offset, self.setup)).is_some() {
+                        return false;
+                    }
+                }
                 _ => return false,
+            }
+        }
+        // All reloads precede the physical release, so every slot has
+        // the final frame's RSP as its base. The order can vary, but
+        // no intervening operation may clobber a restored register.
+        while !saves.is_empty() || r11.is_some() {
+            let Some(loc) = ops.next() else { return false };
+            let i = &loc.instruction;
+            if i.flow != Flow::Next || i.modifier.is_some() {
+                return false;
+            }
+            if i.mnemonic == "lea"
+                && matches!(
+                    i.operands.as_slice(),
+                    [Operand::Register { name: "r11", bits: 64 }, base_mem!("rsp", off, 0)]
+                        if Some(*off) == r11
+                )
+            {
+                r11 = None;
+                continue;
+            }
+            let (reg, slot) = match (i.mnemonic, i.operands.as_slice()) {
+                (
+                    "mov",
+                    [
+                        dst @ Operand::Register { bits: 64, .. },
+                        base_mem!("r11", off, 64),
+                    ],
+                ) => {
+                    let Some(at) = r11.and_then(|bias| bias.checked_add(*off)) else {
+                        return false;
+                    };
+                    (reg_num(*dst).filter(|&r| nonvolatile(r)), at)
+                }
+                (
+                    "mov",
+                    [
+                        dst @ Operand::Register { bits: 64, .. },
+                        base_mem!("rsp", off, 64),
+                    ],
+                ) => (reg_num(*dst).filter(|&r| nonvolatile(r)), *off),
+                (
+                    "movaps" | "movapd" | "movdqa" | "movups" | "movdqu" | "vmovaps" | "vmovdqa"
+                    | "vmovdqu",
+                    [dst, base_mem!("rsp", off, 128)],
+                ) => (Frame::xmm(*dst).map(|r| r + 16), *off),
+                _ => return false,
+            };
+            let Some((expected, active)) = reg.and_then(|r| saves.remove(&r)) else {
+                return false;
+            };
+            if u32::try_from(slot) != Ok(expected) || loc.rva < active {
+                return false;
             }
         }
         depth == u.stack_bytes
@@ -809,6 +1011,13 @@ impl EntrySplit {
         let end = g.range.begin_rva.checked_add(u.prologue_size.into())?;
         let setup = &g.blocks[1];
         let prefix = setup.instructions.partition_point(|l| l.rva < end);
+        let alias = homes::capture(&setup.instructions.first()?.instruction);
+        let extra = usize::from(alias.is_some());
+        if let Some(name) = alias
+            && (!killed_capture(g, end, integer_view(name, 64)?.0 as u8) || prefix <= 1)
+        {
+            return None;
+        }
         let physical = |l: &cfg::Located| {
             let i = &l.instruction;
             match (i.mnemonic, i.operands.as_slice()) {
@@ -816,29 +1025,43 @@ impl EntrySplit {
                 (
                     "mov",
                     [
-                        base_mem!("rsp", _, 64),
+                        base_mem!(base, _, 64),
                         src @ Operand::Register { bits: 64, .. },
                     ],
-                ) => reg_num(*src).is_some_and(nonvolatile),
+                ) => {
+                    (*base == "rsp" || Some(*base) == alias)
+                        && reg_num(*src).is_some_and(nonvolatile)
+                }
                 _ => false,
             }
         };
         if setup.end_rva < end
-            || prefix != u.codes.len()
+            || prefix != u.codes.len() + extra
             || g.blocks[0].instructions.iter().any(|l| {
                 l.instruction
                     .operands
                     .iter()
                     .any(|op| matches!(op, Operand::Memory { .. }))
             })
-            || !setup.instructions[..prefix].iter().all(physical)
+            || !setup.instructions[extra..prefix].iter().all(physical)
         {
             return None;
         }
-        Some(split)
+        Some(Self {
+            captured: alias.is_some(),
+            ..split
+        })
     }
 
     pub fn prove(g: &cfg::Graph, u: &UnwindInfo) -> Option<Self> {
+        Self::with_probe(g, u, None)
+    }
+
+    pub(super) fn with_probe(
+        g: &cfg::Graph,
+        u: &UnwindInfo,
+        probe: Option<allocate::Probe>,
+    ) -> Option<Self> {
         use cfg::{EdgeKind, Resolution};
         let [first, next, ..] = g.blocks.as_slice() else {
             return None;
@@ -846,6 +1069,17 @@ impl EntrySplit {
         let start = g.range.begin_rva;
         let end = start.checked_add(u32::from(u.prologue_size))?;
         let (branch, prior) = first.instructions.split_last()?;
+        if let Some(p) = probe {
+            let call = next.instructions.last()?;
+            if p.call != call.rva
+                || call.instruction.flow != Flow::Call
+                || p.subtract != next.end_rva
+                || p.subtract >= end
+                || p.subtract != g.blocks.get(2)?.begin_rva
+            {
+                return None;
+            }
+        }
         let i = &branch.instruction;
         if first.begin_rva != start
             || next.begin_rva != first.end_rva
@@ -900,10 +1134,16 @@ impl EntrySplit {
                 && e.target_rva
                     .is_some_and(|t| (i64::from(start)..i64::from(end)).contains(&t))
                 && !(e.kind == EdgeKind::Call && e.target_rva == Some(i64::from(start)))
+                && !probe.is_some_and(|p| {
+                    e.kind == EdgeKind::Continuation
+                        && e.from_rva == p.call
+                        && e.target_rva == Some(i64::from(p.subtract))
+                })
         }) {
             return None;
         }
         Some(Self {
+            captured: false,
             setup: next.begin_rva,
             leaf,
         })

@@ -2,6 +2,20 @@
 use super::*;
 use std::sync::Mutex;
 
+/// Replaying a case may split an existing basic block. Only the bound
+/// witness may change, never the table, its interpretation or its edges.
+pub(super) fn same_dispatch(
+    old: &(bounds::Proof, BTreeSet<u32>),
+    new: &(bounds::Proof, BTreeSet<u32>),
+) -> bool {
+    old.1 == new.1
+        && bounds::Proof {
+            producer: new.0.producer,
+            branch: new.0.branch,
+            ..old.0
+        } == new.0
+}
+
 #[derive(Default)]
 pub(super) struct Index(Mutex<BTreeMap<u32, Option<Owner>>>);
 
@@ -15,8 +29,10 @@ enum HandlerMode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SwitchMode {
     Caller,
+    Local,
     Runtime,
     ChainedTable(Option<u32>),
+    JoinedImage,
 }
 
 #[derive(Debug, Serialize, Clone, Copy)]
@@ -482,7 +498,38 @@ impl<'data> Image<'_, 'data> {
         roots: &BTreeSet<u32>,
         resumes: &BTreeSet<u32>,
     ) -> Result<BTreeMap<u32, bounds::Proof>> {
-        self.replay_switches(walk, graph, roots, resumes, SwitchMode::Runtime)
+        // Keep an already complete layout, including independent tail
+        // exits. A propagated base needs a closed graph, but failure to
+        // establish that stronger property does not refute local evidence.
+        let local = self.replay_switches(walk, graph, roots, resumes, SwitchMode::Local);
+        if let Ok(proofs) = &local
+            && (self
+                .analyzer
+                .preserved_dispatch_bytes(graph, proofs)
+                .is_ok()
+                || !graph
+                    .edges()
+                    .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect))
+        {
+            return local;
+        }
+        // Start from the original roots so a speculative case cannot
+        // influence either the initial state or a subsequent fallback.
+        if let Ok((mut candidate, stops)) = walk(&BTreeSet::new())
+            && &stops == resumes
+            && candidate.issues.is_empty()
+            && let Ok(proofs) =
+                self.replay_switches(walk, &mut candidate, roots, resumes, SwitchMode::Runtime)
+            && !proofs.is_empty()
+            && self
+                .analyzer
+                .preserved_dispatch_bytes(&candidate, &proofs)
+                .is_ok()
+        {
+            *graph = candidate;
+            return Ok(proofs);
+        }
+        local
     }
 
     pub(super) fn replay_switches(
@@ -514,6 +561,7 @@ impl<'data> Image<'_, 'data> {
             // newly proved case edges before trusting a hoisted table base.
             let incoming = std::cell::OnceCell::new();
             let mut sites = BTreeMap::new();
+            let mut runtime_base = false;
             let before = cases.len();
             for b in &graph.blocks {
                 let [edge] = b.edges.as_slice() else { continue };
@@ -550,7 +598,105 @@ impl<'data> Image<'_, 'data> {
                                 .ok()?;
                             return Some((Some(proof), targets));
                         }
-                        if mode != SwitchMode::Caller
+                        let states = || {
+                            incoming
+                                .get_or_init(|| {
+                                    let edges = prior
+                                        .iter()
+                                        .map(|(&pc, (_, targets))| (pc, targets.clone()))
+                                        .collect();
+                                    if mode == SwitchMode::JoinedImage {
+                                        registers::joined_states(graph, &edges)
+                                    } else if mode == SwitchMode::Runtime {
+                                        self.analyzer.runtime_image_states(graph, &edges, roots)
+                                    } else {
+                                        registers::incoming(graph, &edges, roots)
+                                    }
+                                })
+                                .as_ref()
+                        };
+                        if mode == SwitchMode::Runtime {
+                            if let Some(proof) = bounds::runtime_image(
+                                graph,
+                                b,
+                                &leaders,
+                                |p| {
+                                    matches!(
+                                        self.analyzer.referenced_span(p.begin_rva, p.end_rva),
+                                        Ok(false)
+                                    )
+                                },
+                                states()?,
+                            ) {
+                                let targets = self
+                                    .checked_cases_for_dispatch(graph, b, proof, false)
+                                    .ok()?;
+                                runtime_base = true;
+                                return Some((Some(proof), targets));
+                            }
+                        }
+                        if mode == SwitchMode::JoinedImage {
+                            let states = states()?;
+                            let prove = |block: &volcanica_core::cfg::Block| {
+                                let state = states.get(&block.begin_rva)?;
+                                bounds::joined_image(
+                                    graph,
+                                    block,
+                                    &leaders,
+                                    |p| {
+                                        matches!(
+                                            self.analyzer.referenced_span(p.begin_rva, p.end_rva),
+                                            Ok(false)
+                                        )
+                                    },
+                                    |r| state[r] == Some(registers::Value::Base(0)),
+                                )
+                            };
+                            let proof = prove(b)
+                                .or_else(|| bounds::reloaded_image(graph, b, &leaders))
+                                .or_else(|| {
+                                    // A delayed save may start the first child on
+                                    // the guarded edge. Keep the physical root for
+                                    // layout. Only the selector proof may use its
+                                    // unique predecessor. Replay checks new cases.
+                                    let pc = b.begin_rva;
+                                    if !roots.contains(&pc)
+                                        || cases.contains(&pc)
+                                        || resumes.contains(&pc)
+                                        || self.symbols.contains(&pc)
+                                        || self.analyzer.is_indirect_entry(pc)
+                                        || self.analyzer.referenced_span(pc, b.end_rva).ok()?
+                                    {
+                                        return None;
+                                    }
+                                    let mut slice = leaders.clone();
+                                    slice.remove(&pc);
+                                    let p = bounds::guarded_image(graph, b, &slice, |_| false);
+                                    p.filter(|p| {
+                                        p.branch.is_some()
+                                            && p.producer < pc
+                                            && p.image_load.is_some_and(|at| at >= pc)
+                                    })
+                                })
+                                .or_else(|| {
+                                    let slice = evidence::row_dispatch(graph, b, roots, &cases)?;
+                                    // checked_cases_for_dispatch covers the consumer and
+                                    // guard. Exclude outside entries into the extension too.
+                                    if self
+                                        .analyzer
+                                        .referenced_span(slice.begin_rva, b.begin_rva)
+                                        .ok()?
+                                    {
+                                        return None;
+                                    }
+                                    prove(&slice).filter(|p| p.branch.is_some())
+                                })?;
+                            let targets = self
+                                .checked_cases_for_dispatch(graph, b, proof, false)
+                                .ok()?;
+                            return Some((Some(proof), targets));
+                        }
+                        if !matches!(mode, SwitchMode::Caller | SwitchMode::Runtime)
                             || b.instructions
                                 .iter()
                                 .filter(|l| l.instruction.mnemonic == "movsxd")
@@ -560,16 +706,12 @@ impl<'data> Image<'_, 'data> {
                             return None;
                         }
                         let (slots, producer, branch) = bounds::index_witness(graph, b, &leaders)?;
-                        let states = incoming
-                            .get_or_init(|| {
-                                let edges = prior
-                                    .iter()
-                                    .map(|(&pc, (_, targets))| (pc, targets.clone()))
-                                    .collect();
-                                registers::incoming(graph, &edges, roots)
-                            })
-                            .as_ref()?;
-                        let table = registers::table(b, *states.get(&b.begin_rva)?)?;
+                        let states = states()?;
+                        let table = registers::consumer(
+                            b,
+                            *states.get(&b.begin_rva)?,
+                            mode == SwitchMode::Runtime,
+                        )?;
                         // This path cannot authorize inline data relocation.
                         self.analyzer.survey_relative_slots(table, slots)?;
                         let proof = bounds::Proof {
@@ -583,6 +725,7 @@ impl<'data> Image<'_, 'data> {
                         let targets = self
                             .checked_cases_for_dispatch(graph, b, proof, false)
                             .ok()?;
+                        runtime_base |= mode == SwitchMode::Runtime;
                         Some((Some(proof), targets))
                     })
                     .or_else(|| {
@@ -617,16 +760,31 @@ impl<'data> Image<'_, 'data> {
                 );
             }
             ensure!(
-                prior.iter().all(|(pc, v)| sites.get(pc) == Some(v)),
-                "changed runtime switch proof"
+                prior
+                    .iter()
+                    .all(|(pc, v)| sites.get(pc).is_some_and(|new| same_dispatch(v, new))),
+                ChangedSwitchProof
             );
             // A new switch can add an incoming edge without adding a
             // new leader. Recheck all dependent bases before committing.
-            if before == cases.len() && prior.len() != sites.len() {
+            // A split block may also replace the guard witness. Require
+            // an identical proof on a fresh pass over all current edges.
+            if before == cases.len() && prior != sites {
                 prior = sites;
                 continue;
             }
             if before == cases.len() {
+                // An unresolved jump could supply another incoming base.
+                // Require the final replay to account for every dispatch
+                // before consuming propagated facts on a runtime walk.
+                if runtime_base {
+                    ensure!(
+                        graph.edges().all(|e| e.kind != EdgeKind::Jump
+                            || e.resolution != Resolution::Indirect
+                            || sites.contains_key(&e.from_rva)),
+                        "open runtime switch predecessor"
+                    );
+                }
                 let mut proofs = BTreeMap::new();
                 for b in &mut graph.blocks {
                     let [edge] = b.edges.as_slice() else { continue };
@@ -685,7 +843,11 @@ impl<'data> Image<'_, 'data> {
         {
             return Some((Some(p), cases));
         }
-        if let Some(p) = bounds::guarded_relative(g, b, roots, clear) {
+        if let Some(p) = bounds::guarded_relative(g, b, roots, clear).or_else(|| {
+            bounds::win64_copied_relative(g, b, roots, |lo, hi| {
+                matches!(self.analyzer.referenced_span(lo, hi), Ok(false))
+            })
+        }) {
             return Some((
                 Some(p),
                 self.checked_cases_for_dispatch(g, b, p, anchored).ok()?,
@@ -873,43 +1035,28 @@ impl<'data> Image<'_, 'data> {
         );
         // Look at unwind ownership before classifying gaps. Exception-only
         // cleanup blocks require language-specific metadata even if decoded.
-        if handler_mode == HandlerMode::StaticC {
-            let scopes = a.static_c_scopes(&graph)?;
-            let h = graph
-                .exception
-                .as_mut()
-                .and_then(|e| e.handler.as_mut())
-                .context("missing handler")?;
-            let pc = h.target_rva;
-            ensure!(
-                !self.findings.contains(&pc)
-                    && !self
-                        .fields
-                        .range(pc.saturating_sub(7)..pc + 507)
-                        .any(|(&r, &w)| r + w > pc),
-                "unstable C personality"
-            );
-            h.scopes = Some(scopes);
-        }
-        let exception_table = if handler_mode == HandlerMode::Dispatch {
-            Some(
-                self.handlers
-                    .dispatch_only(&graph)
-                    .context("handler profile mismatch")?,
-            )
-        } else {
-            self.handlers.table(&graph)?
-        };
-        // Rewalking with landing pads reconstructs the graph from ordinary
-        // discovery. Reattach the checked scopes only to the same handler.
-        let static_scopes = if handler_mode == HandlerMode::StaticC {
-            graph
-                .exception
-                .as_mut()
-                .and_then(|e| e.handler.as_mut())
-                .and_then(|h| h.scopes.take())
-        } else {
-            None
+        // Keep scope evidence separate until any landing-pad rewalk has
+        // reconstructed the same handler. Only the checked table may relocate.
+        let (exception_table, static_scopes) = match handler_mode {
+            HandlerMode::StaticC => {
+                let (scopes, table) = self.handlers.static_c_table(&graph, |pc, end| {
+                    !self.findings.contains(&pc)
+                        && !self
+                            .fields
+                            .range(pc.saturating_sub(7)..end)
+                            .any(|(&r, &w)| r + w > pc)
+                })?;
+                (Some(table), Some(scopes))
+            }
+            HandlerMode::Dispatch => (
+                Some(
+                    self.handlers
+                        .dispatch_only(&graph)
+                        .context("handler profile mismatch")?,
+                ),
+                None,
+            ),
+            HandlerMode::Known => (self.handlers.table(&graph)?, None),
         };
         let mut roots = BTreeSet::new();
         if let Some(eh) = &exception_table {

@@ -39,6 +39,24 @@ impl RangeCompiler<'_, '_> {
         self.select_blocks(&g, &ssa)
     }
     fn select_blocks(&self, g: &cfg::Graph, ssa: &ir::Function) -> Result<PartialBody> {
+        self.select_at_source(g, &ssa.blocks, None, false)
+    }
+
+    pub(super) fn select_rethrow(
+        &self,
+        g: &cfg::Graph,
+        blocks: &BTreeMap<u32, ir::Block>,
+    ) -> Result<PartialBody> {
+        self.select_at_source(g, blocks, None, true)
+    }
+    fn select_at_source(
+        &self,
+        g: &cfg::Graph,
+        blocks: &BTreeMap<u32, ir::Block>,
+        pinned: Option<&cfg::Fh3SourceIdentity<'_>>,
+        rethrow: bool,
+    ) -> Result<PartialBody> {
+        let whole_row = pinned.is_some();
         let a = self.image_analyzer();
         let entry = g.range.begin_rva;
         let mut result = PartialBody {
@@ -57,12 +75,28 @@ impl RangeCompiler<'_, '_> {
             );
             end = src.end_rva;
             let attempt = || -> Result<PartialBlock> {
-                let block = ssa
-                    .blocks
-                    .get(&src.begin_rva)
-                    .context("missing partial SSA")?;
-                let (tiles, exit) = select::cover_mode(a, block, src, true)?;
+                let block = blocks.get(&src.begin_rva).context("missing partial SSA")?;
+                let (tiles, mut exit) = select::cover_bound(a, block, src, true, pinned)?;
                 let mut forms = BTreeMap::new();
+                // Only the verified nonreturning throw has a dead final
+                // NOP. A generic moved range must still jump to its successor.
+                if rethrow
+                    && src.end_rva == g.range.end_rva
+                    && !src.instructions.last().is_some_and(|l| {
+                        l.instruction.flow == Flow::Return
+                            || (l.instruction.flow == Flow::Trap
+                                && l.instruction.mnemonic == "int3"
+                                && l.instruction.len == 1)
+                    })
+                {
+                    ensure!(matches!(src.instructions.as_slice(),[l] if l.instruction.mnemonic=="nop" && l.instruction.len==1)
+                        && tiles.is_empty() && exit.as_ref().is_some_and(|e|e.inst.flow==Flow::Jump
+                           && matches!(e.reference,Some(Reference::Image{rva}) if rva==i64::from(src.end_rva))),"unverified throw terminator");
+                    let mut nop = instruction("nop", Flow::Next, vec![]);
+                    nop.len = 1;
+                    forms.insert(src.begin_rva, nop);
+                    exit = None;
+                }
                 for tile in &tiles {
                     if tile.code.inst.mnemonic == "nop" {
                         forms.insert(tile.code.sources[0], tile.code.inst.clone());
@@ -79,7 +113,30 @@ impl RangeCompiler<'_, '_> {
                 if let Some(exit) = exit {
                     selected.push(exit);
                 }
-                allocate::verify_fixed_sequence(src, &selected, None, None)?;
+                if let Some(id) = pinned {
+                    let rbp = a
+                        .map()
+                        .lookup(id.root().begin_rva)
+                        .and_then(|f| f.unwind.as_ref())
+                        .is_some_and(|u| u.frame_register == Some(5));
+                    allocate::verify_source_sequence(src, &selected, rbp)?;
+                } else {
+                    allocate::verify_fixed_sequence(src, &selected, None, None)?;
+                }
+                // Selection elides a jump to the next block. The terminal
+                // catch still owns that two-byte slot before its final trap.
+                if rethrow
+                    && src.end_rva.checked_add(1) == Some(g.range.end_rva)
+                    && let [l] = src.instructions.as_slice()
+                    && matches!(&block.exit,ir::Exit::Jump{target} if target.rva==src.end_rva)
+                    && l.instruction.flow == Flow::Jump
+                    && l.instruction.len == 2
+                    && l.instruction.direct_target() == Some(i64::from(src.end_rva))
+                    && a.code_bytes(l.rva, g.range.end_rva)? == [0xeb, 0, 0xcc]
+                    && selected.is_empty()
+                {
+                    forms.insert(l.rva, l.instruction.clone());
+                }
                 bind_forms(src, selected, &mut forms)?;
                 ensure!(
                     forms.len() == src.instructions.len(),
@@ -93,6 +150,12 @@ impl RangeCompiler<'_, '_> {
                         "noncontiguous partial selection"
                     );
                     let form = forms.get(&pc).context("missing partial instruction")?;
+                    if whole_row && *form != loc.instruction {
+                        bail!(
+                            "changed FH3 form at {pc:#x} ({} to {form})",
+                            loc.instruction
+                        );
+                    }
                     ensure!(*form == loc.instruction, "changed partial instruction");
                     let raw = a.code_bytes(
                         pc,
@@ -112,7 +175,11 @@ impl RangeCompiler<'_, '_> {
                     .find_map(|emit| emit(form).ok().filter(|enc| enc.bytes == raw))
                     .context("no exact block encoding")?;
                     ensure!(
-                        volcanica_x64::decode_typed(&encoded.bytes, pc)? == *form,
+                        if whole_row {
+                            volcanica_x64::decode_slot(&encoded.bytes, pc)?
+                        } else {
+                            volcanica_x64::decode_typed(&encoded.bytes, pc)?
+                        } == *form,
                         "partial round trip"
                     );
                     bytes.extend(encoded.bytes);
@@ -130,6 +197,7 @@ impl RangeCompiler<'_, '_> {
             };
             match attempt() {
                 Ok(block) => result.blocks.push(block),
+                Err(e) if whole_row || rethrow => return Err(e),
                 Err(e) => {
                     result.excluded.insert(src.begin_rva, e.to_string());
                 }
@@ -164,11 +232,116 @@ pub(super) fn bind_forms(
             };
             ensure!(resolved == target, "changed transfer target");
             form.operands.clone_from(&old.operands);
+        } else if old.is_ret_imm_zero() {
+            // SSA normalizes both zero-cleanup return encodings. Bind the
+            // original immediate back only to the same selected near RET.
+            ensure!(
+                form.flow == Flow::Return
+                    && form.mnemonic == "ret"
+                    && form.modifier.is_none()
+                    && form.operands.is_empty()
+                    && code.reference.is_none(),
+                "changed return form"
+            );
+            form.operands.clone_from(&old.operands);
+        }
+        if old.is_bnd_transfer() {
+            // The fixed verifier has checked the selected predicate and target.
+            // Rebind the prefix only to the same control-flow operation.
+            ensure!(
+                form.flow == old.flow
+                    && form.mnemonic == old.mnemonic
+                    && form.modifier.is_none()
+                    && form.operands == old.operands,
+                "changed BND transfer"
+            );
+            form.modifier = old.modifier;
         }
         form.len = old.len;
         ensure!(forms.insert(*pc, form).is_none(), "duplicate selection");
     }
     Ok(())
+}
+
+/// Exact SSA re-encoding of a single runtime row in an unchanged PE.
+/// The IR models ordinary control flow in that row. Dispatch, other
+/// fragments and mutable handler tables remain external, in place.
+/// This type exposes no relocation, mutation or unwind binding operation.
+pub struct SourceFh3Body {
+    function: ir::RegionSsa,
+    bytes: Vec<u8>,
+    root_rva: u32,
+    info_rva: u32,
+    instructions: usize,
+}
+impl SourceFh3Body {
+    pub fn ssa(&self) -> &ir::RegionSsa {
+        &self.function
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn root_rva(&self) -> u32 {
+        self.root_rva
+    }
+    pub fn info_rva(&self) -> u32 {
+        self.info_rva
+    }
+    pub fn instruction_count(&self) -> usize {
+        self.instructions
+    }
+}
+
+impl StablePlacement<'_, '_, '_> {
+    /// Verify identity at the original address without specializing the
+    /// contents of writable FuncInfo. Do not join independently decoded
+    /// rows or use this result as a callable function contract.
+    pub fn compile_fh3_identity(&self, entry: u32) -> Result<SourceFh3Body> {
+        let a = self.index.image_analyzer();
+        let row = a
+            .map()
+            .lookup(entry)
+            .filter(|f| f.range.begin_rva == entry)
+            .context("expected exact FH3 row entry")?
+            .range;
+        let (proof, g) = a.fh3_source_graph(row)?;
+        ensure!(
+            g.origin == cfg::Origin::Runtime
+                && g.range.begin_rva == entry
+                && g.range.end_rva == row.end_rva
+                && g.range.unwind_rva == Some(row.unwind_rva)
+                && g.exception.is_none()
+                && g.issues.is_empty()
+                && g.unvisited.is_empty(),
+            "incomplete FH3 source graph"
+        );
+        let mut leaders = proof.leaders().clone();
+        leaders.insert(entry);
+        let function = ir::lift_slot_regions(&g, leaders)?;
+        let parts = self
+            .index
+            .select_at_source(&g, function.blocks(), Some(&proof), false)?;
+        ensure!(
+            parts.excluded.is_empty() && parts.blocks.len() == function.blocks().len(),
+            "unselected FH3 source blocks"
+        );
+        let mut next = entry;
+        let mut bytes = Vec::new();
+        for block in parts.blocks {
+            ensure!(block.begin_rva == next, "gap between FH3 blocks");
+            bytes.extend(block.bytes);
+            next = block.end_rva;
+        }
+        ensure!(next == row.end_rva, "truncated FH3 source");
+        proof.check_bytes(entry, &bytes)?;
+        Ok(SourceFh3Body {
+            function,
+            bytes,
+            root_rva: proof.root().begin_rva,
+            info_rva: proof.info_rva(),
+            instructions: g.instructions().count(),
+        })
+    }
 }
 
 /// An identity-only composition at the original image base. This does not
@@ -283,17 +456,8 @@ pub(super) fn verify_links(
     relocated: bool,
 ) -> Result<usize> {
     let root = g.range.begin_rva;
-    let probe = joined::region_probe(index.image_analyzer(), g);
-    let shared = if probe.is_none() {
-        let guard = if relocated {
-            index
-                .image_analyzer()
-                .map()
-                .lookup(root)
-                .and_then(|row| frame::EntrySplit::relocated(g, row.unwind.as_ref()?))
-        } else {
-            None
-        };
+    let (probe, guard) = joined::fixed_setup(index.image_analyzer(), g, relocated);
+    let shared = if probe.is_none() || guard.is_some() {
         frame.release_paths(g, guard)
     } else {
         None
@@ -401,11 +565,13 @@ pub(super) fn verify_links(
                     "unbalanced composition return"
                 );
                 if release.is_none() && shared.as_ref().is_none_or(|ends| !ends.contains_key(&pc)) {
-                    frame.epilogue(
+                    fixed::return_prefix(
+                        frame,
                         &b.instructions
                             .iter()
                             .map(|l| &l.instruction)
                             .collect::<Vec<_>>(),
+                        relocated,
                     )?;
                 }
             }

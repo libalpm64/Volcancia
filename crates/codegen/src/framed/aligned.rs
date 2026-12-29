@@ -4,9 +4,43 @@
 //! [F,entry_rsp). Never represent the unknown alignment padding as a constant.
 use super::*;
 use Operand::*;
+mod calls;
+mod gs;
+pub(super) use gs::aligned_cookie;
+mod scoped;
+pub use calls::AlignedContract;
+use scoped::scoped_owner;
 
 pub(super) struct Certificate {
     pub contract: Option<StackContract>,
+    pub calls: Vec<PairedCallRead>,
+    pub conditional: Option<AlignedContract>,
+}
+
+pub(super) fn call_certificate(
+    index: &RangeCompiler<'_, '_>,
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    f: &Function,
+    frame: &Frame,
+) -> Result<Option<Certificate>> {
+    let Some(first) = g.blocks.first() else {
+        return Ok(None);
+    };
+    if frame.frame_pointer.is_none() || !g.instructions().any(|l| l.instruction.flow == Flow::Call)
+    {
+        return Ok(None);
+    }
+    let start = frame.body_start(first);
+    let Some(align) = first
+        .instructions
+        .get(start)
+        .and_then(|l| alignment(&l.instruction))
+    else {
+        return Ok(None);
+    };
+    frame.check_fixed_record(u, None)?;
+    calls::prove(index, g, f, frame, start, align).map(Some)
 }
 
 fn alignment(i: &Decoded) -> Option<usize> {
@@ -43,30 +77,221 @@ fn frame_op(i: &Decoded) -> bool {
             _ => matches!(reg_num(*o), Some(4 | 5)),
         })
 }
-impl Certificate {
-    // Compare the actual transforms and their PCs, not just a net delta.
-    pub(super) fn sequence(&self, src: &cfg::Block, selected: &[Selected]) -> Result<()> {
-        let expected = src
-            .instructions
-            .iter()
-            .filter(|l| frame_op(&l.instruction))
-            .map(|l| (l.rva, &l.instruction));
-        let actual = selected
-            .iter()
-            .filter(|s| frame_op(&s.inst))
-            .map(|s| (s.sources.first().copied().unwrap_or(u32::MAX), &s.inst));
-        ensure!(
-            expected
-                .map(|(p, i)| (p, i.flow, i.mnemonic, i.modifier, &i.operands))
-                .eq(actual.map(|(p, i)| (p, i.flow, i.mnemonic, i.modifier, &i.operands))),
-            "changed aligned frame sequence at {:#x}",
-            src.begin_rva
-        );
-        Ok(())
+// A runtime-sized frame must preserve the actual transforms and their PCs.
+pub(super) fn verify_sequence(src: &cfg::Block, selected: &[Selected]) -> Result<()> {
+    let expected = src
+        .instructions
+        .iter()
+        .filter(|l| frame_op(&l.instruction))
+        .map(|l| (l.rva, &l.instruction));
+    let actual = selected
+        .iter()
+        .filter(|s| frame_op(&s.inst))
+        .map(|s| (s.sources.first().copied().unwrap_or(u32::MAX), &s.inst));
+    ensure!(
+        expected
+            .map(|(p, i)| (p, i.flow, i.mnemonic, i.modifier, &i.operands))
+            .eq(actual.map(|(p, i)| (p, i.flow, i.mnemonic, i.modifier, &i.operands))),
+        "changed aligned frame sequence at {:#x}",
+        src.begin_rva
+    );
+    Ok(())
+}
+
+// A returning catch dictates its owner's layout. Cleanup-only functions
+// have no catch metadata to classify it, so recognize the two candidate
+// stack transforms here and prove their full sequence before emission.
+pub(super) fn owner_layout(
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    p: &cfg::SourceHandler,
+) -> Option<(bool, bool)> {
+    let map = p.fh3.as_ref()?;
+    if map.frame_catch_group() {
+        let flags = (map.requires_aligned_owner(), map.requires_scoped_calls());
+        return (flags.0 || flags.1).then_some(flags);
     }
+    if u.frame_register != Some(5) || p.cookie.is_some() || !p.scopes.continuations.is_empty() {
+        return None;
+    }
+    let start = g.range.begin_rva.checked_add(u32::from(u.prologue_size))?;
+    let mut body = g.instructions().filter(|l| l.rva >= start).peekable();
+    let aligned = body
+        .peek()
+        .is_some_and(|l| alignment(&l.instruction) == Some(64));
+    let scoped = body.any(|l| {
+        l.instruction.mnemonic == "sub"
+            && matches!(
+                l.instruction.operands.as_slice(),
+                [
+                    Register {
+                        name: "rsp",
+                        bits: 64
+                    },
+                    Register {
+                        name: "rax",
+                        bits: 64
+                    }
+                ]
+            )
+    });
+    (aligned || scoped).then_some((aligned, scoped))
+}
+
+// An FH3 catch can resume in an aligned owner. The establisher F stays
+// 16-aligned and RBP = F + frame_offset. RBX and RSP both hold A = F & -64.
+// There is no constant A-F to record in the ordinary stack-depth map.
+pub(super) fn verify_catch_owner(
+    a: &Analyzer<'_>,
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    frame: &Frame,
+    owner: &cfg::SourceHandler,
+    probe: Option<allocate::Probe>,
+) -> Result<()> {
+    let map = owner.fh3.as_ref().context("missing catch owner")?;
+    let slot = map.unwind_slot();
+    let resume = map.group_continuation();
+    ensure!(
+        resume.is_some() == map.frame_catch_group(),
+        "missing FH3 continuation"
+    );
+    let (aligned, scoped) = owner_layout(g, u, owner).context("unknown FH3 owner layout")?;
+    let end = g.blocks.last().context("missing aligned epilogue")?;
+    let release = end.instructions[frame_suffix(frame, end, true)?].rva;
+    let begin = g
+        .range
+        .begin_rva
+        .checked_add(u32::from(u.prologue_size))
+        .context("aligned prologue overflow")?;
+    ensure!(
+        u.version == 1
+            && u.frame_register == Some(5)
+            && u.stack_bytes % 16 == 8
+            && frame.allocated_base("rbp") == Some(i32::from(frame.frame_offset))
+            && frame.valid_call_frame()
+            && (!aligned || frame.saved.contains(&3))
+            && frame.saved.contains(&5)
+            && u.codes.len() == frame.saved.len() + 2
+            && slot >= if aligned { 88 } else { 32 }
+            && slot.checked_add(8) == Some(frame.allocation)
+            && (probe.is_some() || u.stack_bytes + 48 <= 4096)
+            && g.unvisited.is_empty()
+            && g.issues.is_empty()
+            && end.end_rva == g.range.end_rva,
+        "unsupported aligned FH3 frame"
+    );
+    let mut pc = g.range.begin_rva;
+    for l in g.instructions() {
+        ensure!(l.rva == pc, "gap in aligned owner");
+        pc = pc
+            .checked_add(u32::from(l.instruction.len))
+            .context("aligned owner overflow")?;
+    }
+    ensure!(pc == g.range.end_rva, "incomplete aligned owner");
+    let mut body = g
+        .instructions()
+        .filter(|l| (begin..release).contains(&l.rva));
+    if aligned {
+        let mask = body.next().context("missing owner alignment")?;
+        let copy = &body.next().context("missing owner base")?.instruction;
+        let link = &body.next().context("missing frame link")?.instruction;
+        ensure!(
+            mask.rva == begin
+                && alignment(&mask.instruction) == Some(64)
+                && copy.mnemonic == "mov"
+                && copy.modifier.is_none()
+                && matches!(
+                    copy.operands.as_slice(),
+                    [
+                        Register {
+                            name: "rbx",
+                            bits: 64
+                        },
+                        Register {
+                            name: "rsp",
+                            bits: 64
+                        }
+                    ]
+                )
+                && link.mnemonic == "mov"
+                && link.modifier.is_none()
+                && matches!(link.operands.as_slice(),[Memory{base:Some("rbx"),index:None,segment:None,address_bits:64,bits:64,displacement,..},Register{name:"rbp",bits:64}] if i64::from(*displacement)==i64::from(slot)-8),
+            "invalid aligned frame link"
+        );
+    }
+    let state = &body.next().context("missing FH3 state")?.instruction;
+    ensure!(
+        state.mnemonic == "mov"
+            && state.modifier.is_none()
+            && matches!(state.operands.as_slice(),[Memory{base:Some("rbp"),index:None,segment:None,address_bits:64,bits:64,displacement,..},Immediate{raw:0xffff_fffe,encoded_bits:32,sign_extended:true}] if u.frame_offset.checked_add_signed(*displacement)==Some(slot)),
+        "invalid aligned FH3 setup"
+    );
+    if scoped {
+        return scoped_owner(a, body.collect(), frame, aligned, slot, resume, probe);
+    }
+    // Every call has at least 32 bytes below the locals. Normal execution
+    // and the single exceptional continuation share the same RBP release.
+    let mut continuation = resume.is_none();
+    for l in body {
+        continuation |= Some(l.rva) == resume;
+        let i = &l.instruction;
+        ensure!(i.modifier.is_none(), "modified aligned owner operation");
+        if i.flow == Flow::Call || i.mnemonic == "nop" {
+            continue;
+        }
+        ensure!(
+            i.flow == Flow::Next && matches!(i.mnemonic, "mov" | "lea" | "xor"),
+            "unexpected aligned owner transfer"
+        );
+        if let Some(reg) = i.operands.first().copied().and_then(reg_num) {
+            ensure!(
+                matches!(reg, 0 | 1 | 2 | 8..=11)
+                    || (matches!(reg, 6 | 7) && frame.saved.contains(&reg)),
+                "changed aligned owner base"
+            );
+        }
+        for op in &i.operands {
+            if let Memory {
+                base,
+                index,
+                address_bits,
+                segment,
+                displacement,
+                bits,
+                ..
+            } = op
+            {
+                let width = if i.mnemonic == "lea" {
+                    1
+                } else {
+                    i64::from(*bits / 8)
+                };
+                ensure!(
+                    *address_bits == 64
+                        && segment.is_none()
+                        && index.is_none()
+                        && match base {
+                            Some("rip") => i.mnemonic == "lea",
+                            Some("rbx" | "rsp") =>
+                                *displacement >= 32
+                                    && i64::from(*displacement) + width <= i64::from(slot) - 8,
+                            _ => false,
+                        },
+                    "unowned aligned owner access"
+                );
+            }
+        }
+    }
+    ensure!(continuation, "invalid aligned continuation");
+    Ok(())
 }
 
 fn suffix(frame: &Frame, b: &cfg::Block) -> Result<usize> {
+    frame_suffix(frame, b, false)
+}
+
+fn frame_suffix(frame: &Frame, b: &cfg::Block, owner: bool) -> Result<usize> {
     let mut it = b.instructions.iter().rev();
     let ret = &it.next().context("missing aligned return")?.instruction;
     ensure!(
@@ -84,11 +309,44 @@ fn suffix(frame: &Frame, b: &cfg::Block) -> Result<usize> {
     }
     let i = &it.next().context("missing frame release")?.instruction;
     ensure!(
-        i.mnemonic == "lea"
-            && i.modifier.is_none()
-            && matches!(i.operands.as_slice(),
-    [Register{name:"rsp",bits:64},Memory{base:Some("rbp"),index:None,segment:None,address_bits:64,displacement,..}]
-    if frame.frame_pointer.and_then(|fp|fp.checked_add(*displacement))==Some(-8*(frame.saved.len() as i32))),
+        i.modifier.is_none()
+            && match (i.mnemonic, i.operands.as_slice()) {
+                (
+                    "lea",
+                    [
+                        Register {
+                            name: "rsp",
+                            bits: 64,
+                        },
+                        Memory {
+                            base: Some("rbp"),
+                            index: None,
+                            segment: None,
+                            address_bits: 64,
+                            displacement,
+                            ..
+                        },
+                    ],
+                ) =>
+                    frame
+                        .frame_pointer
+                        .and_then(|fp| fp.checked_add(*displacement))
+                        == Some(-8 * (frame.saved.len() as i32)),
+                (
+                    "mov",
+                    [
+                        Register {
+                            name: "rsp",
+                            bits: 64,
+                        },
+                        Register {
+                            name: "rbp",
+                            bits: 64,
+                        },
+                    ],
+                ) if owner => frame.frame_pointer == Some(-8 * (frame.saved.len() as i32)),
+                _ => false,
+            },
         "invalid RBP frame release"
     );
     let mut saved = frame.xmm_saves().map(|p| p.0).collect::<BTreeSet<_>>();
@@ -137,6 +395,9 @@ pub(super) fn prove(
         None,
     )?;
     frame.check_fixed_record(u, None)?;
+    if let Some(cert) = call_certificate(index, g, u, f, &frame)? {
+        return Ok(Some(cert));
+    }
     let fp = frame.frame_pointer.context("missing RBP anchor")?;
     let start = frame.body_start(first);
     let alloc = &first
@@ -290,7 +551,11 @@ pub(super) fn prove(
         bail!("{reason}")
     }
     initialized(g, &body, size)?;
-    Ok(Some(Certificate { contract }))
+    Ok(Some(Certificate {
+        contract,
+        calls: vec![],
+        conditional: None,
+    }))
 }
 
 // Unsigned intervals used only for scratch indexing. Overflow, partial

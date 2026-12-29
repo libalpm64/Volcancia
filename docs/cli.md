@@ -7,6 +7,25 @@ cargo build --release --locked --bin volcanica
 g++ -std=c++17 -O2 -static tests/native/integer.cpp tests/native/integer.S -o target/integer.exe
 ```
 
+## Compare functions offline
+
+```powershell
+.\target\release\volcanica.exe functions .\target\integer.exe --entry sum64,rcl8,countdown
+.\target\release\volcanica.exe functions .\target\integer.exe --all --json > target\functions.json
+```
+
+Select exact export names or hexadecimal entry RVAs. Repeated selectors are deduplicated and sorted by RVA. A valid address inside a function appears as missing. Invalid selectors cause a command error. Use `--large` for the large-image survey limits and `--sha256` to pin the input. The command reads the PE offline.
+
+| Column | How to read it |
+|---|---|
+| Discovery | An exact recorded or inferred entry. JSON includes graph origin, blocks, issue count and unvisited spans. |
+| Structural | A relocation attempt at an image-aligned offset. The JSON reports retained instructions, pending unwind data and references. A fragment still needs linking. |
+| IR | Independent lifting and verification. A verified partial graph can stop at a call while the range compiler handles that boundary. |
+| SSA | The selected range compiler path or its blocker. JSON records rejected alternatives, emitted byte identity and selected caller or memory requirements. |
+| Observations | Empty by default. Add `--evidence path\to\functions.json` from a trusted [execution pilot](execution.md) to include reported observations for the exact image hash and entry RVA. |
+
+An observation describes a tested build and its inputs. The CLI recomputes static results and imports only observations. A different build of the same source may have a different hash. Evidence is unsigned. Results marked `program` apply to the whole call chain, so avoid adding counts across its members.
+
 ## Follow alternatives through loops and memory
 
 ```text

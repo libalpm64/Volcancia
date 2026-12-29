@@ -425,6 +425,81 @@ pub(super) fn cover_mode(
     source: &cfg::Block,
     independent: bool,
 ) -> Result<(Vec<Tile>, Option<Selected>)> {
+    cover_bound(a, b, source, independent, None)
+}
+
+// A conditional at the end of a pinned runtime row can leave the row
+// on both paths. Require both destinations to inherit the same primary.
+// Neither edge is a new entry or a relocation witness.
+fn fh3_boundary(
+    a: &Analyzer<'_>,
+    id: &cfg::Fh3SourceIdentity<'_>,
+    source: &cfg::Block,
+    pc: u32,
+    to: u32,
+) -> bool {
+    let end = source.end_rva;
+    if end != id.row().end_rva || to == end || source.edges.len() != 2 {
+        return false;
+    }
+    let edge = |kind, target| {
+        source
+            .edges
+            .iter()
+            .find(|e| e.kind == kind && e.from_rva == pc && e.target_rva == Some(i64::from(target)))
+    };
+    let same = |addr: u32, exact: bool| {
+        a.map()
+            .lookup(addr)
+            .filter(|f| !exact || addr == f.range.begin_rva)
+            .and_then(|f| a.fh3_source_identity(f.range).ok())
+            .is_some_and(|dest| dest.root() == id.root() && dest.info_rva() == id.info_rva())
+    };
+    edge(cfg::EdgeKind::Fallthrough, end).is_some_and(|e| e.resolution == cfg::Resolution::RangeEnd)
+        && edge(cfg::EdgeKind::Taken, to).is_some_and(|e| {
+            match e.resolution {
+                cfg::Resolution::OtherRange
+                | cfg::Resolution::OtherInstruction
+                | cfg::Resolution::Block => true,
+                // Discovery can miss a child block after an unconditional exit.
+                // Demand a separately witnessed, fully decoded target in that
+                // child. Never infer an entry from a byte offset alone.
+                cfg::Resolution::UnvisitedTarget => a
+                    .map()
+                    .lookup(to)
+                    .filter(|f| f.range != id.row())
+                    .and_then(|f| a.fh3_source_graph(f.range).ok())
+                    .is_some_and(|(dest, graph)| {
+                        dest.leaders().contains(&to)
+                            && graph.issues.is_empty()
+                            && graph.unvisited.is_empty()
+                            && graph.blocks.iter().any(|b| b.begin_rva == to)
+                    }),
+                _ => false,
+            }
+        })
+        && same(end, true)
+        && same(to, false)
+}
+
+pub(super) fn cover_bound(
+    a: &Analyzer<'_>,
+    b: &Block,
+    source: &cfg::Block,
+    independent: bool,
+    pinned: Option<&cfg::Fh3SourceIdentity<'_>>,
+) -> Result<(Vec<Tile>, Option<Selected>)> {
+    cover_layout(a, b, source, independent, pinned, None)
+}
+
+pub(super) fn cover_layout(
+    a: &Analyzer<'_>,
+    b: &Block,
+    source: &cfg::Block,
+    independent: bool,
+    pinned: Option<&cfg::Fh3SourceIdentity<'_>>,
+    terminal: Option<u32>,
+) -> Result<(Vec<Tile>, Option<Selected>)> {
     let mut state = b.params.clone();
     let mut tiles = Vec::new();
     let mut defs = b.definitions.as_slice();
@@ -511,6 +586,39 @@ pub(super) fn cover_mode(
                 let TargetExpr::Rva { rva } = site.frontier.target else {
                     bail!("missing conditional target")
                 };
+                // The lifter inverts the predicate if only the taken
+                // path stays local. Match that exact shape, then bind
+                // the original conditional instruction to its local edge.
+                if let Some(id) = pinned
+                    && let Some(local) = &site.continuation
+                    && rva == source.end_rva
+                    && last.direct_target() == Some(i64::from(local.rva))
+                    && source.edges.iter().any(|e| {
+                        e.kind == cfg::EdgeKind::Taken && e.resolution == cfg::Resolution::Block
+                    })
+                {
+                    ensure!(
+                        site.condition.is_some()
+                            && site.condition == predicate
+                            && site.frontier.transfer == volcanica_ir::Transfer::DirectJump
+                            && site.frontier.kind == volcanica_ir::FrontierKind::Gap
+                            && site.otherwise.is_none()
+                            && fh3_boundary(a, id, source, at, local.rva),
+                        "unbound local FH3 continuation"
+                    );
+                    check_state(&state, &local.arguments)?;
+                    return Ok((
+                        tiles,
+                        Some(branch(
+                            at,
+                            last.mnemonic,
+                            Flow::Conditional,
+                            Reference::Local {
+                                block_rva: local.rva,
+                            },
+                        )),
+                    ));
+                }
                 ensure!(
                     site.frontier.transfer == volcanica_ir::Transfer::DirectJump
                         && site.condition.is_some()
@@ -518,12 +626,25 @@ pub(super) fn cover_mode(
                         && last.direct_target() == Some(i64::from(rva)),
                     "changed conditional tail"
                 );
-                let fall = site
-                    .continuation
-                    .as_ref()
-                    .context("no conditional fallthrough")?;
-                ensure!(fall.rva == source.end_rva, "wrong conditional continuation");
-                check_state(&state, &fall.arguments)?;
+                if let Some(fall) = &site.continuation {
+                    ensure!(fall.rva == source.end_rva, "wrong conditional continuation");
+                    check_state(&state, &fall.arguments)?;
+                } else {
+                    ensure!(
+                        pinned.is_some_and(|id| fh3_boundary(a, id, source, at, rva))
+                            && site
+                                .otherwise
+                                .as_ref()
+                                .is_some_and(|edge| edge.site_rva == at
+                                    && edge.kind == volcanica_ir::FrontierKind::Gap
+                                    && edge.transfer == volcanica_ir::Transfer::DirectJump
+                                    && edge.target
+                                        == (TargetExpr::Rva {
+                                            rva: source.end_rva
+                                        })),
+                        "no conditional fallthrough"
+                    );
+                }
                 return Ok((
                     tiles,
                     Some(branch(
@@ -537,6 +658,48 @@ pub(super) fn cover_mode(
                 ));
             }
             if independent && last.flow == Flow::Next && last.mnemonic == "nop" {
+                if let Some(id) = pinned
+                    && source.end_rva == id.row().end_rva
+                    && site.frontier.kind == volcanica_ir::FrontierKind::Gap
+                    && site.frontier.target
+                        == (TargetExpr::Rva {
+                            rva: source.end_rva,
+                        })
+                    && site.condition.is_none()
+                    && site.continuation.is_none()
+                    && source.edges.iter().any(|e| {
+                        e.from_rva == at
+                            && e.kind == cfg::EdgeKind::Fallthrough
+                            && e.resolution == cfg::Resolution::RangeEnd
+                    })
+                {
+                    // Source identity keeps the selected NOP at the original
+                    // address. Only a moved block needs a synthesized jump.
+                    return Ok((tiles, None));
+                }
+                // A fixed-layout terminal proof binds this exact fallthrough.
+                // Keep the matched NOP tiles, including their original widths.
+                if terminal == Some(at)
+                    && pinned.is_none()
+                    && site.frontier.kind == volcanica_ir::FrontierKind::Gap
+                    && site.frontier.target
+                        == (TargetExpr::Rva {
+                            rva: source.end_rva,
+                        })
+                    && site.condition.is_none()
+                    && site.continuation.is_none()
+                    && (source.instructions.len() > 1 || last.len != 1)
+                    && source.instructions.iter().all(|l| {
+                        l.instruction.mnemonic == "nop" && l.instruction.flow == Flow::Next
+                    })
+                    && source.edges.iter().any(|e| {
+                        e.from_rva == at
+                            && e.kind == cfg::EdgeKind::Fallthrough
+                            && e.resolution == cfg::Resolution::RangeEnd
+                    })
+                {
+                    return Ok((tiles, None));
+                }
                 ensure!(
                     source.instructions.len() == 1
                         && site.frontier.kind == volcanica_ir::FrontierKind::Gap

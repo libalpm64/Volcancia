@@ -612,10 +612,14 @@ pub(super) fn operation<'a>(
         | Op::MaskedBytes { .. }
         | Op::SimdLane { .. }
         | Op::ScalarFloat { .. }
+        | Op::ScanString { .. }
+        | Op::ScanLast { .. }
         | Op::RepeatString { .. }
         | Op::Prefetch { .. }
         | Op::SystemBarrier { .. }
         | Op::ProcessorRead { .. }
+        | Op::WriteCr8 { .. }
+        | Op::WriteMxcsr { .. }
         | Op::ProcessorWrite { .. }
         | Op::PortIo { .. }
         | Op::ProcessorQuery { .. }

@@ -318,7 +318,10 @@ impl ObjectCache {
             let base = match regs[arg] {
                 Origin::Other => continue,
                 Origin::Stack(offset) => offset,
-                Origin::Mixed | Origin::PairedChoice | Origin::MaybeStack(_) => return,
+                Origin::Mixed
+                | Origin::PairedChoice
+                | Origin::MaybeStack(_)
+                | Origin::LocalChoice(..) => return,
             };
             let Some(e) = self.get(a, (target, arg, 3)) else {
                 return;

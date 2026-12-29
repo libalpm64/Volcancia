@@ -695,3 +695,241 @@ fn interleaved_saves_preserve_only_the_explicit_argument_bytes() {
             .is_empty()
     );
 }
+
+#[test]
+fn immediate_bit_update_stays_in_the_initialized_word() {
+    let mut state = [Origin::Other; 16];
+    state[1] = Origin::Stack(-64);
+    let mut facts = Inputs::default();
+    let check = |facts: &Inputs, code: &[u8]| {
+        facts.initialized_update(&state, &decode_typed(code, 0).unwrap())
+    };
+    facts.0.insert(-1, 7);
+    assert!(!check(&facts, &[0x0f, 0xba, 0x29, 11]));
+    facts.0.insert(-1, 15);
+    for form in [0x29, 0x31, 0x39] {
+        assert!(check(&facts, &[0x0f, 0xba, form, 31]));
+        assert!(!check(&facts, &[0x0f, 0xba, form, 32]));
+    }
+    assert!(!check(&facts, &[0x0f, 0xab, 0x11]));
+    assert!(!check(&facts, &[0xf0, 0x0f, 0xba, 0x29, 11]));
+}
+
+fn word_setup(middle: &[u8]) -> Vec<cfg::Located> {
+    let bytes = [&[0x49, 0x63, 0xc0][..], middle, &[0x4c, 0x8d, 0x3c, 0x42]].concat();
+    let mut pc = 0;
+    let mut code = vec![];
+    while pc < bytes.len() {
+        let instruction = decode_typed(&bytes[pc..], pc as u32).unwrap();
+        let rva = pc as u32;
+        pc += usize::from(instruction.len);
+        code.push(cfg::Located { rva, instruction });
+    }
+    code
+}
+
+#[test]
+fn counted_local_words_require_exact_initialized_bytes() {
+    // movsxd rax,r8d / mov ebp,[rdi] / and dword [rdi],0 / lea r15,[rdx+rax*2]
+    let code = word_setup(&[0x8b, 0x2f, 0x83, 0x27, 0]);
+    let mut state = [Origin::Other; 16];
+    let base = Origin::Stack(-56);
+    state[2] = base;
+    for n in 0..=3 {
+        assert_eq!(
+            word_endpoint(&code, &state, base, n),
+            Some((15, Origin::Stack(-56 + 2 * i32::from(n))))
+        );
+    }
+    let mut known = Inputs::default();
+    known.0.insert(-1, 0x3f << 8);
+    let read = decode_typed(&[0x45, 0x0f, 0xb7, 0x06], 0).unwrap();
+    state[15] = Origin::Stack(-50);
+    let cmp = cfg::Located {
+        rva: 0,
+        instruction: decode_typed(&[0x4d, 0x3b, 0xf7], 0).unwrap(),
+    };
+    let jne = cfg::Located {
+        rva: 3,
+        instruction: decode_typed(&[0x75, 0], 3).unwrap(),
+    };
+    let guard = [cmp, jne];
+    for at in [-56, -54, -52, -50] {
+        state[14] = Origin::Stack(at);
+        assert_eq!(home_comparison(&guard, &state), Some(at != -50));
+        assert_eq!(known.covers(&state, read.operands[1]), at != -50);
+    }
+    state[14] = Origin::Stack(-52);
+    known.0.insert(-1, 0x1f << 8);
+    assert!(!known.covers(&state, read.operands[1]));
+}
+
+#[test]
+fn counted_local_words_reject_stale_or_mismatched_bounds() {
+    let mut state = [Origin::Other; 16];
+    let base = Origin::Stack(-56);
+    state[2] = base;
+    for op in [
+        &[0x8b, 0x07][..],
+        &[0x44, 0x8b, 0x07],
+        &[0x8b, 0x17],
+        &[0x41, 0xb0, 1],
+        &[0xe8, 0, 0, 0, 0],
+    ] {
+        assert!(word_endpoint(&word_setup(op), &state, base, 3).is_none());
+    }
+    let mut gap = word_setup(&[]);
+    gap[1].rva += 1;
+    assert!(word_endpoint(&gap, &state, base, 3).is_none());
+    let code = word_setup(&[]);
+    assert!(word_endpoint(&code, &state, Origin::Stack(-54), 3).is_none());
+    state[2] = Origin::Stack(-4);
+    assert!(word_endpoint(&code, &state, state[2], 3).is_none());
+    state[2] = base;
+    state[8] = Origin::Mixed;
+    assert!(word_endpoint(&code, &state, base, 3).is_none());
+}
+
+fn call_code(bytes: &[u8]) -> Vec<cfg::Located> {
+    let mut pc = 0;
+    let mut out = vec![];
+    while (pc as usize) < bytes.len() {
+        let instruction = decode_typed(&bytes[pc as usize..], pc).unwrap();
+        let next = pc + u32::from(instruction.len);
+        out.push(cfg::Located {
+            rva: pc,
+            instruction,
+        });
+        pc = next;
+    }
+    out
+}
+
+#[test]
+fn counted_home_bytes_require_live_length_and_initialized_reads() {
+    let mut state = [Origin::Other; 16];
+    state[2] = Origin::Stack(8);
+    state[14] = Origin::Stack(8);
+    let setup = call_code(&[0x49, 0x63, 0xe8, 0x48, 0x03, 0xea]); // movsxd rbp,r8d / add rbp,rdx
+    let base = state[2];
+    assert!(preserves_count(&setup[0].instruction));
+    for n in 0..=32 {
+        assert_eq!(
+            byte_endpoint(&setup, &state, base, n),
+            Some((5, Origin::Stack(8 + i32::from(n))))
+        );
+    }
+    assert_eq!(byte_endpoint(&setup, &state, base, 33), None);
+    assert_eq!(byte_endpoint(&setup, &state, Origin::Stack(9), 3), None);
+    let mut gap = setup.clone();
+    gap[1].rva += 1;
+    assert_eq!(byte_endpoint(&gap, &state, base, 3), None);
+    for op in [
+        &[0x41, 0xb0, 1][..],
+        &[0x45, 0x31, 0xc0],
+        &[0xe8, 0, 0, 0, 0],
+        &[0x41, 0x58],
+    ] {
+        assert!(!preserves_count(&decode_typed(op, 0).unwrap()));
+    }
+    let equal = call_code(&[0x49, 0x3b, 0xee, 0x74, 0]);
+    let more = call_code(&[0x49, 0x3b, 0xee, 0x75, 0]);
+    state[5] = Origin::Stack(11);
+    let mut known = Inputs::default();
+    known.0.insert(0, 7 << 8);
+    let load = decode_typed(&[0x41, 0x8a, 0x16], 0).unwrap(); // mov dl,[r14]
+    for at in 8..=11 {
+        state[14] = Origin::Stack(at);
+        assert_eq!(home_comparison(&equal, &state), Some(at == 11));
+        assert_eq!(home_comparison(&more, &state), Some(at != 11));
+        assert_eq!(known.covers(&state, load.operands[1]), at != 11);
+    }
+    state[14] = Origin::Mixed;
+    assert_eq!(home_comparison(&equal, &state), None);
+    assert!(!known.covers(&state, load.operands[1]));
+    state[14] = Origin::Stack(8);
+    let check = |suffix: &[u8], mut budget| {
+        let bytes = [&[0x41, 0x8a, 0x16][..], suffix].concat();
+        narrow_argument(&load, &state, 3, &mut budget, |pc| {
+            decode_typed(bytes.get(pc as usize..)?, pc).ok()
+        })
+    };
+    let retry = &[
+        0x0f, 0xbe, 0xca, 0xc1, 0xe9, 12, 0x75, 0xf5, 0x48, 0x8b, 0x16, 0xc3,
+    ];
+    assert_eq!(check(retry, 16), Some(2));
+    assert_eq!(check(retry, 1), None);
+    assert_eq!(check(&[0x0f, 0xb6, 0xc6, 0xc3], 16), None); // DH
+    assert_eq!(check(&[0x48, 0x8b, 0x02, 0xc3], 16), None); // pointer
+    assert_eq!(check(&[0xc1, 0xea, 12, 0xc3], 16), None); // shr edx
+    assert_eq!(check(&[0x75, 1, 0xc3, 0x48, 0x8b, 0xc2, 0xc3], 16), None);
+    assert_eq!(check(&[0xe8, 0, 0, 0, 0, 0xc3], 16), None);
+}
+
+#[test]
+fn scratch_copy_needs_the_entire_size_register() {
+    let four = [0x41, 0xb8, 4, 0, 0, 0];
+    let setup = [0x48, 0x8d, 0x54, 0x24, 0x60, 0x4c, 0x89, 0xf9];
+    assert_eq!(
+        copy_width(&call_code(&[&four[..], &setup].concat())),
+        Some(4)
+    );
+    for suffix in [
+        &[0x41, 0xb0, 4][..],
+        &[0x49, 0xff, 0xc0],
+        &[0xe8, 0, 0, 0, 0],
+        &[0x75, 0],
+        &[0x45, 0x31, 0xc0],
+    ] {
+        assert_eq!(copy_width(&call_code(&[&four[..], suffix].concat())), None);
+    }
+    assert_eq!(copy_width(&call_code(&setup)), None);
+    assert_eq!(copy_width(&call_code(&[0x41, 0xb8, 4, 0, 0, 1])), None);
+}
+
+#[test]
+fn scratch_copy_requires_all_paths_and_a_disjoint_destination() {
+    let prefix = call_code(&[0x41, 0xb8, 4, 0, 0, 0]);
+    let mut inputs = Inputs::default();
+    let mut state = [Origin::Other; 16];
+    state[2] = Origin::Stack(40);
+    inputs.seed_incoming(15);
+    assert!(inputs.scratch_source(&prefix, &state));
+    let mut short = Inputs::default();
+    short.seed_incoming(11);
+    assert!(inputs.intersect(&short));
+    assert!(!inputs.scratch_source(&prefix, &state));
+    inputs.seed_incoming(4);
+    for r in [0, 1, 8, 9, 10, 11] {
+        state[r] = Origin::Stack(40);
+        assert!(!inputs.scratch_source(&prefix, &state));
+        state[r] = Origin::Other;
+    }
+    inputs.seed_incoming(u128::MAX);
+    for (start, ok) in [
+        (39, false),
+        (40, true),
+        (62, true),
+        (132, true),
+        (133, false),
+        (136, false),
+    ] {
+        state[2] = Origin::Stack(start);
+        assert_eq!(inputs.scratch_source(&prefix, &state), ok);
+    }
+}
+
+#[test]
+fn scratch_copy_requires_exact_runtime_import() {
+    assert!(copy_import("VCRUNTIME140D.dll!memcpy"));
+    assert!(copy_import("vcruntime140.dll!memcpy"));
+    for name in [
+        "VCRUNTIME140D.dll!memcpy_s",
+        "xVCRUNTIME140.dll!memcpy",
+        "VCRUNTIME140.dll!Memcpy",
+        "VCRUNTIME140.dll!memmove",
+        "memcpy",
+    ] {
+        assert!(!copy_import(name));
+    }
+}

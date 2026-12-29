@@ -5,6 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod dispatch;
+pub use dispatch::DispatchGuard;
+
 pub struct HandlerIndex<'a, 'data> {
     analyzer: &'a Analyzer<'data>,
     symbols: BTreeMap<u32, &'static str>,
@@ -52,7 +55,7 @@ impl<'a, 'data> HandlerIndex<'a, 'data> {
         ensure!(info.parents.is_empty(), "chained unwind");
         let h = info.handler.as_ref().context("missing handler")?;
         if let Some(scopes) = &h.scopes {
-            return self.c_table(g, h, scopes).map(Some);
+            return self.c_table(g, h, scopes, None).map(Some);
         }
         ensure!(
             h.dispatch && h.unwind && h.owner_rva == g.range.begin_rva,
@@ -428,15 +431,35 @@ struct ScopeRecord {
     unwind: bool,
     #[serde(skip)]
     bytes: Vec<u8>,
+    #[serde(skip)]
+    cookie: Option<super::CookieHandler>,
     fields: Vec<usize>,
 }
 
 impl HandlerIndex<'_, '_> {
+    /// Keep scope and cookie evidence together until the complete readonly
+    /// record, including any GS descriptor, has passed the overlap check.
+    pub fn static_c_table(
+        &self,
+        g: &Graph,
+        stable: impl Fn(u32, u32) -> bool,
+    ) -> Result<(Vec<super::Scope>, ExceptionTable)> {
+        let (scopes, cookie) = self.analyzer.static_c_proof(g, stable)?;
+        let h = g
+            .exception
+            .as_ref()
+            .and_then(|e| e.handler.as_ref())
+            .context("missing C handler")?;
+        let table = self.c_table(g, h, &scopes, cookie)?;
+        Ok((scopes, table))
+    }
+
     fn c_table(
         &self,
         g: &Graph,
         h: &super::Handler,
         scopes: &[super::Scope],
+        cookie: Option<super::CookieHandler>,
     ) -> Result<ExceptionTable> {
         let owner = g.range.begin_rva;
         let end = g.range.end_rva;
@@ -448,7 +471,7 @@ impl HandlerIndex<'_, '_> {
         let pe = &self.analyzer.pe;
         let trailer = crate::unwind::trailer_offset(pe.read(unwind, 4)?[2]);
         let data = trailer + 4;
-        let size = data + 4 + 16 * scopes.len();
+        let size = data + 4 + 16 * scopes.len() + 4 * usize::from(cookie.is_some());
         let limit = unwind
             .checked_add(u32::try_from(size)?)
             .context("C record overflow")?;
@@ -511,10 +534,15 @@ impl HandlerIndex<'_, '_> {
                 owner,
                 dispatch: h.dispatch,
                 unwind: h.unwind,
+                cookie,
                 bytes,
                 fields,
             }),
-            personality: "__C_specific_handler",
+            personality: if cookie.is_some() {
+                "__GSHandlerCheck_SEH"
+            } else {
+                "__C_specific_handler"
+            },
             handler_rva: h.target_rva,
             data_rva: unwind + data as u32,
             ranges,
@@ -523,6 +551,72 @@ impl HandlerIndex<'_, '_> {
 }
 
 impl ExceptionTable {
+    /// The direct native C personality uses a four-RVA scope per entry
+    /// and no GS trailer. Keep its original import thunk. The exception
+    /// emitter rebases only the scope and landing RVAs in the copied record.
+    pub fn native_v2_dispatch(&self, a: &Analyzer<'_>, graph: &Graph) -> Result<u32> {
+        let record = self.c_scope.as_ref().context("missing C scope proof")?;
+        let info = graph.exception.as_ref().context("missing C exception")?;
+        let h = info.handler.as_ref().context("missing C handler")?;
+        let slot = h.import_slot.context("missing C handler import")?;
+        let owner = a.map().lookup(record.owner).context("missing C owner")?;
+        let u = owner.unwind.as_ref().context("missing C unwind")?;
+        let pc = h.target_rva;
+        let end = pc.checked_add(6).context("C import overflow")?;
+        let thunk = a.pe.rx_bytes(pc, end).context("mutable C import thunk")?;
+        ensure!(
+            a.map().headers.subsystem == 1
+                && info.parents.is_empty()
+                && graph.range.begin_rva == record.owner
+                && graph.range.end_rva == owner.range.end_rva
+                && graph.range.unwind_rva == Some(owner.range.unwind_rva)
+                && u.version == 2
+                && u.chain.is_none()
+                && u.handler_rva == Some(pc)
+                && u.exception_handler
+                && !u.termination_handler
+                && !u.epilogues.is_empty()
+                && self.matches_c_handler(h)
+                && record.dispatch
+                && !record.unwind
+                && record.cookie.is_none()
+                && !self.ranges.is_empty()
+                && self
+                    .ranges
+                    .iter()
+                    .all(|s| s.landing_offset.is_some() && s.action == 1)
+                && (pc..end).all(|rva| a.map().lookup(rva).is_none())
+                && thunk.starts_with(&[0xff, 0x25])
+                && super::cookie::relative(pc, thunk, 6)? == slot
+                && slot.is_multiple_of(8)
+                && a.pe.readonly_data(slot, 8).is_some()
+                && a.imports().get(&slot).is_some_and(|name| name
+                    .split_once('!')
+                    .is_some_and(|(dll, symbol)| dll.eq_ignore_ascii_case("ntoskrnl.exe")
+                        && symbol == "__C_specific_handler")),
+            "invalid native v2 C dispatch"
+        );
+        let fields = a
+            .cached_loader_fields()
+            .context("missing C relocation evidence")?;
+        let at = owner.range.unwind_rva;
+        let limit = at
+            .checked_add(u32::try_from(record.bytes.len())?)
+            .context("C record overflow")?;
+        ensure!(
+            a.pe.readonly_data(at, record.bytes.len()) == Some(record.bytes.as_slice())
+                && [(pc, end), (at, limit)].iter().all(|&(lo, hi)| !fields
+                    .range(lo.saturating_sub(7)..hi)
+                    .any(|(&p, &width)| p + width > lo)),
+            "unstable native C evidence"
+        );
+        Ok(pc)
+    }
+
+    pub fn c_cookie(&self) -> Option<super::CookieHandler> {
+        self.c_scope.as_ref()?.cookie
+    }
+
     pub fn matches_c_handler(&self, h: &super::Handler) -> bool {
         self.c_scope.as_ref().is_some_and(|r| {
             r.owner == h.owner_rva

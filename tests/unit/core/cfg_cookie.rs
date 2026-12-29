@@ -65,9 +65,13 @@ fn adapter_requires_full_body() {
 fn fh4_pc_boundaries_and_states() {
     let check = |fields: &[u32]| {
         let mut fields = fields.iter().copied();
-        verify_ips(100, &BTreeSet::from([100, 105, 108]), 2, || {
-            fields.next().context("truncated")
-        })
+        verify_ips(
+            100,
+            &BTreeSet::from([100, 105, 108]),
+            2,
+            || fields.next().context("truncated"),
+            |_| false,
+        )
     };
     assert!(check(&[3, 0, 0, 5, 2, 3, 0]).is_ok());
     for bad in [
@@ -107,5 +111,35 @@ fn call_checker_requires_complete_frame_and_checked_transfer() {
         if !(86..90).contains(&i) {
             assert!(checker_call(100, &changed).is_err(), "byte {i}");
         }
+    }
+}
+
+#[path = "cfg_fh3_gs.rs"]
+mod fh3_gs;
+
+#[test]
+fn fh4_final_threshold_needs_a_matching_state_zero_table() {
+    let check = |fields: &[u32], proven: u32| {
+        let mut words = fields.iter().copied();
+        verify_ips(
+            100,
+            &BTreeSet::from([100, 105, 110, 132]),
+            2,
+            || words.next().context("truncated"),
+            |pc| pc == proven,
+        )
+    };
+    let map = check(&[2, 0, 0, 12, 1], 112).unwrap();
+    assert_eq!(map.get(&112), Some(&Some(0)));
+    assert!(check(&[2, 0, 0, 12, 1], 116).is_err());
+    for bad in [
+        &[2, 0, 0, 16, 1][..], // second table word
+        &[2, 0, 0, 12, 0],     // inactive
+        &[2, 0, 0, 12, 2],
+        &[2, 0, 0, 12, 3],
+        &[3, 0, 0, 12, 1, 20, 0], // not the final threshold
+        &[2, 0, 0, 12],
+    ] {
+        assert!(check(bad, 112).is_err(), "{bad:?}");
     }
 }

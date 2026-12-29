@@ -154,10 +154,11 @@ impl Reader<'_> {
                 }
                 0x3a if prefix == 0x66 => {
                     let code = self.byte()?;
-                    if matches!(code, 0x14 | 0x16 | 0x17 | 0x20 | 0x22) {
+                    if matches!(code, 0x14..=0x17 | 0x20 | 0x22) {
                         let m = self.byte()?;
                         let (name, mem_bits) = match code {
                             0x14 => ("pextrb", 8),
+                            0x15 => ("pextrw", 16),
                             0x16 if self.rex & 8 != 0 => ("pextrq", 64),
                             0x16 => ("pextrd", 32),
                             0x17 => ("extractps", 32),
@@ -184,7 +185,7 @@ impl Reader<'_> {
                     }
                     let name = match code {
                         0x0e => "pblendw",
-                        0x0f => "palignr",
+                        0x63 if self.slot_effects => "pcmpistri",
                         n => bail!("unsupported 0f 3a {n:02x}"),
                     };
                     let mut args = self.two_operands(128, 128, true)?;
@@ -203,6 +204,22 @@ impl Reader<'_> {
                         vec![self.reg_field(m, 32), self.rm(m, 128)?],
                         next,
                     ));
+                }
+                // Only canonical, register-direct CR8 transfers in exact relocation slots.
+                0x20 | 0x22
+                    if self.slot_effects
+                        && prefix == 0
+                        && matches!(self.rex, 0x44 | 0x45)
+                        && self.at == 3 =>
+                {
+                    let m = self.byte()?;
+                    ensure!(m & 0xf8 == 0xc0, "expected CR8 register transfer");
+                    ensure!(
+                        self.rex != 0x44 || m != 0xc4,
+                        "stack pointer in CR8 transfer"
+                    );
+                    let name = if op == 0x20 { "read_cr8" } else { "write_cr8" };
+                    return Ok((name, vec![self.rm(m, 64)?], next));
                 }
                 0x30 | 0x32 | 0x33 if self.slot_effects && prefix == 0 && self.rex == 0 => {
                     let name = match op {
@@ -332,6 +349,41 @@ impl Reader<'_> {
                 }
                 0xae if prefix == 0 => {
                     let name = match self.byte()? {
+                        m if self.slot_effects
+                            && m < 0xc0
+                            && matches!((m >> 3) & 7, 2 | 3)
+                            && self.rex == 0
+                            && !self.addr32
+                            && self.segment.is_none() =>
+                        {
+                            let slot = self.rm(m, 32)?;
+                            ensure!(
+                                matches!(
+                                    slot,
+                                    Operand::Memory {
+                                        base: Some("rsp"),
+                                        index: None,
+                                        ..
+                                    }
+                                ),
+                                "unsupported MXCSR slot"
+                            );
+                            if m & 8 == 0 {
+                                // Keep control loads clear of the stack-top qword.
+                                ensure!(
+                                    matches!(
+                                        slot,
+                                        Operand::Memory {
+                                            displacement: 8..,
+                                            ..
+                                        }
+                                    ),
+                                    "unsupported MXCSR source"
+                                );
+                                return Ok(("ldmxcsr", vec![slot], next));
+                            }
+                            return Ok(("stmxcsr", vec![slot], next));
+                        }
                         0xe8 => "lfence",
                         0xf0 => "mfence",
                         0xf8 => "sfence",

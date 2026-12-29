@@ -44,6 +44,14 @@ impl Selection {
     }
 }
 
+#[derive(Debug)]
+struct RelocationObligations;
+impl std::fmt::Display for RelocationObligations {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("relocation obligations")
+    }
+}
+
 fn pending_tail(t: &TailCall) -> bool {
     !t.open_successors.is_empty()
         || !t.open_continuations.is_empty()
@@ -62,8 +70,13 @@ pub struct FixedBody<S> {
     /// Reads of arbitrary initial bytes paired at the same instruction offsets.
     /// Only single-entry fixed SSA can carry this certificate.
     pub paired_reads: Vec<Access>,
+    /// A read of the return PC requires this exact caller placement.
+    /// The linker must validate the caller before publishing the body.
+    pub pinned_return: Option<PinnedReturn>,
     /// Conditional equivalence at unchanged direct calls, never a definition.
     pub paired_call_reads: Vec<PairedCallRead>,
+    /// Scratch addresses use the dynamic RSP, never a guessed entry offset.
+    pub aligned_contract: Option<AlignedContract>,
     /// Direct fixed-offset exits and their transitive incoming obligations.
     pub tails: Vec<TailCall>,
     /// Callee output evidence used to establish definite initialization.
@@ -162,10 +175,61 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         mut rejected: impl FnMut(&'static str, &anyhow::Error),
     ) -> Result<CompiledRange> {
         let mut plan = Selection::default();
-        let result = self.single_range(entry, |stage, err| {
+        let mut retry_xmm = false;
+        let mut retry_constants = false;
+        let mut result = self.single_range(entry, |stage, err| {
+            if stage == "fixed SSA" {
+                match err.to_string().as_str() {
+                    "unresolved stack arithmetic" => retry_xmm = true,
+                    "missing outgoing bytes" => retry_constants = true,
+                    _ => {}
+                }
+            }
             plan.observe(stage, err);
             rejected(stage, err);
         });
+        // Keep counter and scalar retries behind every previous product,
+        // including the saved-register implementation at its original RVA.
+        let mut final_retry = None;
+        let mut argument_retry = None;
+        let mut memory_candidate = None;
+        let relocate = |range: volcanica_core::unwind::RuntimeFunction,
+                        u: &UnwindInfo,
+                        gs_cookie: bool,
+                        retry: fixed::Retry|
+         -> Result<(CompiledRange, bool)> {
+            let layout = if gs_cookie {
+                self.image.chained_layout(&[range])?.0
+            } else {
+                self.relocation_layout(range)?
+            };
+            ensure!(
+                layout.open_tables.is_empty() && layout.terminal_site().is_none(),
+                "open relocation layout"
+            );
+            let extended = layout.graph().instructions().any(|l| {
+                l.instruction.mnemonic == "lfence" || fixed::extended_memory(&l.instruction)
+            });
+            let body = self.checked_layout(
+                layout,
+                u,
+                entry
+                    .checked_add(self.placement_delta()?)
+                    .context("placement overflow")?,
+                None,
+                Some(ReadCheck::Relocated(&plan.disputed)),
+                retry,
+            )?;
+            ensure!(
+                !body.tails.iter().any(pending_tail)
+                    && body
+                        .input_contract
+                        .as_ref()
+                        .is_none_or(|c| c.blocker.is_none()),
+                "open relocation contract"
+            );
+            Ok((CompiledRange::Fixed(Box::new(body)), extended))
+        };
         if result.is_err()
             && let Some(f) = self.analyzer.map().lookup(entry)
             && f.range.begin_rva == entry
@@ -177,6 +241,16 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     .lookup(f.range.end_rva)
                     .and_then(|n| n.unwind.as_ref())
                     .is_some_and(|u| u.chain == Some(f.range));
+            if !group
+                && plan.disputed.is_empty()
+                && f.unwind.is_none()
+                && let Ok((u, _)) = self.analyzer.rbp_cookie_caller(f.range)
+            {
+                match self.dynamic_region(f.range, &u) {
+                    Ok(body) => return Ok(body),
+                    Err(e) => rejected("dynamic frame", &e),
+                }
+            }
             let mut retry_cookie = false;
             if group
                 || self.analyzer.region_cookie_handler(f.range).is_ok()
@@ -220,8 +294,8 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     .as_ref()
                     .is_some_and(|u| u.handler_rva.is_some() && u.termination_handler)
             {
-                match self.compile_eh_regions(entry, ReadCheck::Relocated(&plan.disputed)) {
-                    Ok(body) => return Ok(CompiledRange::Regions(Box::new(body))),
+                match self.compile_eh_placement(f.range, ReadCheck::Relocated(&plan.disputed)) {
+                    Ok(body) => return Ok(body),
                     Err(e) => rejected("FH4 relative", &e),
                 }
             }
@@ -263,6 +337,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                                 } else {
                                     ReadCheck::Definite(&plan.disputed)
                                 }),
+                                fixed::Retry::default(),
                             )?;
                             ensure!(body.fragment.retained == 0, "retained residual instruction");
                             Ok(CompiledRange::Fixed(Box::new(body)))
@@ -275,36 +350,26 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                 }
                 if (!plan.layout || plan.retry_layout) && matches!(u.frame_register, None | Some(5))
                 {
-                    let attempt = || -> Result<CompiledRange> {
-                        let layout = if gs_cookie {
-                            self.image.chained_layout(&[f.range])?.0
-                        } else {
-                            self.relocation_layout(f.range)?
-                        };
-                        ensure!(
-                            layout.open_tables.is_empty() && layout.terminal_site().is_none(),
-                            "open relocation layout"
-                        );
-                        let body = self.checked_layout(
-                            layout,
-                            u,
-                            destination()?,
-                            None,
-                            Some(ReadCheck::Relocated(&plan.disputed)),
-                        )?;
-                        ensure!(
-                            !body.tails.iter().any(pending_tail)
-                                && body
-                                    .input_contract
-                                    .as_ref()
-                                    .is_none_or(|c| c.blocker.is_none()),
-                            "open relocation contract"
-                        );
-                        Ok(CompiledRange::Fixed(Box::new(body)))
-                    };
-                    match attempt() {
-                        Ok(b) => return Ok(b),
-                        Err(e) => rejected("relocation retry", &e),
+                    match relocate(f.range, u, gs_cookie, fixed::Retry::default()) {
+                        Ok((b, false)) => return Ok(b),
+                        // Keep the existing saved-register and partitioned
+                        // placements ahead of new memory forms and load fences.
+                        Ok((b, true)) => memory_candidate = Some(b),
+                        Err(e) => {
+                            if e.is::<RelocationObligations>() {
+                                if matches!(
+                                    e.root_cause().to_string().as_str(),
+                                    "missing outgoing bytes"
+                                        | "unverified caller frame"
+                                        | "alternate incoming transfer"
+                                ) {
+                                    argument_retry = Some((f.range, u, gs_cookie));
+                                }
+                                final_retry =
+                                    Some((f.range, u, gs_cookie, e.is::<fixed::UnknownIndex>()));
+                            }
+                            rejected("relocation retry", &e);
+                        }
                     }
                 }
                 if u.handler_rva.is_none() && plan.layout && plan.disputed.is_empty() {
@@ -343,6 +408,17 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     Err(e) => rejected("cookie relocation", &e),
                 }
             }
+            // Preserve every existing selection. A disjoint chain has a
+            // distinct placement map and must prove the whole group.
+            if plan.disputed.is_empty()
+                && let Ok(primary) = self.primary_row(f.range)
+                && self.image.has_split_chain_candidate(primary)
+            {
+                match self.place_chain(entry, ReadCheck::Normal, true) {
+                    Ok(body) => return Ok(body),
+                    Err(e) => rejected("split chain", &e),
+                }
+            }
         }
         if result.is_err()
             && self.analyzer.map().lookup(entry).is_none()
@@ -363,6 +439,157 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                 Ok(body) => return Ok(CompiledRange::Independent(Box::new(body), None)),
                 Err(e) => rejected("frameless tail", &e),
             }
+        }
+        if result
+            .as_ref()
+            .is_err_and(|e| e.is::<homes::ExtendedExit>())
+            && plan.disputed.is_empty()
+            && self
+                .image
+                .fixed_layout(entry)
+                .is_ok_and(|l| !l.has_region_roots())
+        {
+            // Repeat caller inference at the minimum proven width. Do
+            // not use an unbound product or infer any callee effects.
+            let retry = || -> Result<CompiledRange> {
+                let (body, contract) = self.callers.attempt(entry, |a, at, n| {
+                    independent::compile_bound(
+                        a,
+                        at,
+                        n,
+                        true,
+                        true,
+                        Evidence::default(),
+                        (Some(self), independent::Boundary::HomeCalls),
+                    )
+                })?;
+                if let Some(reason) = contract.as_ref().and_then(|c| c.blocker) {
+                    bail!(reason);
+                }
+                let body = body.context("missing saved-register caller proof")?;
+                ensure!(!body.calls.is_empty(), "missing local call continuation");
+                Ok(CompiledRange::Independent(Box::new(body), contract))
+            };
+            result = retry().inspect_err(|e| rejected("saved-register calls", e));
+        }
+        if result.is_err()
+            && let Some((range, u, gs_cookie, reloads)) = final_retry
+        {
+            // Keep existing placements first. Rebuild the proof from
+            // scratch and try definite reloads before any scalar pairing.
+            for scalar in [false, true] {
+                if !scalar && !reloads {
+                    continue;
+                }
+                if let Ok((body, _)) = relocate(
+                    range,
+                    u,
+                    gs_cookie,
+                    fixed::Retry {
+                        scalar,
+                        reloads,
+                        ..Default::default()
+                    },
+                ) {
+                    return Ok(body);
+                }
+            }
+        }
+        if result.is_err()
+            && let Some(body) = memory_candidate
+        {
+            return Ok(body);
+        }
+        // Each retry must start with fresh slot, alias and caller ledgers.
+        let retry_fixed = |retry| -> Result<_> {
+            let row = self
+                .analyzer
+                .map()
+                .lookup(entry)
+                .context("missing fixed owner")?;
+            let unwind = row.unwind.as_ref().context("missing fixed unwind")?;
+            let layout = self.image.fixed_layout(entry)?;
+            ensure!(!layout.has_region_roots(), "multiple fixed roots");
+            let destination = entry
+                .checked_add(self.placement_delta()?)
+                .context("placement overflow")?;
+            let body = self.checked_layout(layout, unwind, destination, None, None, retry)?;
+            ensure!(!body.tails.iter().any(pending_tail), "open fixed tail");
+            Ok(CompiledRange::Fixed(Box::new(body)))
+        };
+        if result.is_err()
+            && retry_xmm
+            && let Ok(body) = retry_fixed(fixed::Retry {
+                xmm: true,
+                ..Default::default()
+            })
+        {
+            return Ok(body);
+        }
+        if result.is_err()
+            && plan.disputed.is_empty()
+            && let Some(parent) = self.analyzer.fh3_catch_candidate(entry)
+        {
+            match self.compile_rethrows(parent, entry) {
+                Ok(group) => return Ok(group),
+                Err(e) => rejected("FH3 catch group", &e),
+            }
+        }
+        // Additional caller evidence must never replace a previous
+        // product. Retry both verification modes with fresh ledgers.
+        if result.is_err()
+            && let Some((range, u, gs_cookie)) = argument_retry
+        {
+            for scalar in [false, true] {
+                if let Ok((body, _)) = relocate(
+                    range,
+                    u,
+                    gs_cookie,
+                    fixed::Retry {
+                        arguments: true,
+                        scalar,
+                        ..Default::default()
+                    },
+                ) {
+                    return Ok(body);
+                }
+            }
+        }
+        if result.is_err()
+            && plan.disputed.is_empty()
+            && let Some(f) = self
+                .analyzer
+                .map()
+                .lookup(entry)
+                .filter(|f| f.range.begin_rva == entry)
+            && let Some(u) = f.unwind.as_ref().filter(|u| {
+                u.termination_handler && u.chain.is_none() && u.frame_register.is_none()
+            })
+            && entry
+                .checked_add(u32::from(u.prologue_size))
+                .and_then(|p| p.checked_add(5).map(|q| (p, q)))
+                .is_some_and(|(p, q)| {
+                    q <= f.range.end_rva
+                        && self
+                            .analyzer
+                            .code_bytes(p, q)
+                            .is_ok_and(|b| b.starts_with(&[0x48, 0x89, 0x64, 0x24]))
+                })
+        {
+            if let Ok(group) = self.c_unwind_group(entry, u) {
+                return Ok(group);
+            }
+        }
+        // Keep previously selected products, including their paired inputs.
+        // Replay constant stores only after every earlier selection failed.
+        if result.is_err()
+            && retry_constants
+            && let Ok(body) = retry_fixed(fixed::Retry {
+                arguments: true,
+                ..Default::default()
+            })
+        {
+            return Ok(body);
         }
         result
     }
@@ -568,6 +795,139 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         self.finish_regions(layout, ssa, u, destination, None)
     }
 
+    // Validate exactly one restored sibling exit. Re-enter only the fixed
+    // verifier with argument retries disabled, so the owner cannot build
+    // its own input contract by recursively requesting this proof.
+    pub(super) fn fixed_tail_caller(
+        &self,
+        owner: u32,
+        site: u32,
+        entry: u32,
+    ) -> Option<FixedBody<ir::Function>> {
+        let a = self.image_analyzer();
+        let row = a.map().lookup(owner)?;
+        let u = row.unwind.as_ref()?;
+        if row.range.begin_rva != owner
+            || owner == entry
+            || u.chain.is_some()
+            || u.handler_rva.is_some()
+            || a.map()
+                .lookup(row.range.end_rva)
+                .and_then(|n| n.unwind.as_ref())
+                .is_some_and(|n| n.chain == Some(row.range))
+            || a.cookie_failure_jump(owner).is_some()
+        {
+            return None;
+        }
+        let layout = self.relocation_layout(row.range).ok()?;
+        if layout.has_region_roots()
+            || !layout.open_tables.is_empty()
+            || layout.terminal_site().is_some()
+        {
+            return None;
+        }
+        let g = layout.graph();
+        if g.edges().any(|e| e.kind == cfg::EdgeKind::Call) {
+            return None;
+        }
+        {
+            let mut exits = g.edges().filter(|e| e.resolution != cfg::Resolution::Block);
+            let edge = exits.next()?;
+            if !tail::is_direct(edge)
+                || edge.from_rva != site
+                || edge.target_rva != Some(i64::from(entry))
+                || exits.next().is_some()
+            {
+                return None;
+            }
+        }
+        let body = self
+            .checked_layout(
+                layout,
+                u,
+                owner.checked_add(self.placement_delta().ok()?)?,
+                None,
+                Some(ReadCheck::Relocated(&BTreeSet::new())),
+                fixed::Retry::default(),
+            )
+            .ok()?;
+        let [tail] = body.tails.as_slice() else {
+            return None;
+        };
+        if !body.paired_reads.is_empty()
+            || !body.paired_call_reads.is_empty()
+            || body.aligned_contract.is_some()
+            || body.pinned_return.is_some()
+            || pending_tail(tail)
+            || !tail.return_reads.is_empty()
+            || tail.site_rva != site
+            || tail.target_rva != entry
+            || tail.rsp_delta != 0
+        {
+            return None;
+        }
+        Some(body)
+    }
+
+    // The checker has no stack effects on either path. Its failure jump still
+    // targets the original reporter, which sees the exact incoming return PC.
+    // Use the reporter's independent proof only for this specific edge.
+    pub(super) fn diagnostic_tail(
+        &self,
+        entry: u32,
+        site: u32,
+        target: u32,
+        budget: &mut usize,
+    ) -> Option<Vec<u32>> {
+        let a = self.image_analyzer();
+        // A fixed caller may itself jump to this unchanged checker after
+        // restoring its frame. Follow at most this one recognized leaf.
+        let (checker, jump, reporter) = if a.cookie_failure_jump(entry) == Some(site) {
+            (entry, site, target)
+        } else {
+            let jump = a.cookie_failure_jump(target)?;
+            let bytes = a.code_bytes(jump, jump.checked_add(5)?).ok()?;
+            let i = volcanica_x64::decode_typed(bytes, jump).ok()?;
+            (target, jump, u32::try_from(i.direct_target()?).ok()?)
+        };
+
+        let row = a.map().lookup(reporter)?;
+        let u = row.unwind.as_ref()?;
+        if row.range.begin_rva != reporter || u.chain.is_some() || u.handler_rva.is_some() {
+            return None;
+        }
+        let layout = self.relocation_layout(row.range).ok()?;
+        // Reject outgoing tails before re-entering the fixed verifier.
+        if layout.has_region_roots()
+            || !layout.open_tables.is_empty()
+            || layout.terminal_site().is_some()
+            || layout
+                .graph()
+                .edges()
+                .any(|e| e.kind != cfg::EdgeKind::Call && e.resolution != cfg::Resolution::Block)
+        {
+            return None;
+        }
+        *budget = budget.checked_sub(layout.graph().instructions().count())?;
+        let body = self
+            .checked_layout(
+                layout,
+                u,
+                reporter.checked_add(self.placement_delta().ok()?)?,
+                None,
+                Some(ReadCheck::Relocated(&BTreeSet::new())),
+                fixed::Retry::default(),
+            )
+            .ok()?;
+        let pin = body.pinned_return?;
+        (body.tails.is_empty()
+            && body.input_contract.is_none()
+            && pin.is_tail()
+            && pin.caller_rva() == checker
+            && pin.call_rva() == jump)
+            .then(|| pin.read_rvas().to_vec())
+    }
+
     pub(super) fn single_layout(
         &self,
         layout: structural::StructuralIr<'_>,
@@ -575,7 +935,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         destination: u32,
         input: Option<stable::ReturnInput>,
     ) -> Result<FixedBody<ir::Function>> {
-        self.checked_layout(layout, u, destination, input, None)
+        self.checked_layout(layout, u, destination, input, None, fixed::Retry::default())
     }
     fn checked_layout(
         &self,
@@ -584,6 +944,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         destination: u32,
         input: Option<stable::ReturnInput>,
         replay: Option<ReadCheck<'_>>,
+        retry: fixed::Retry,
     ) -> Result<FixedBody<ir::Function>> {
         let residual = replay.is_some();
         layout.relocated_forms = matches!(replay, Some(ReadCheck::Relocated(_)));
@@ -637,7 +998,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
             None
         };
         let u = setup.as_ref().unwrap_or(u);
-        let (fragment, allocation, frame) = self.emit_regions(
+        let (mut fragment, allocation, frame) = self.emit_regions(
             &layout,
             &ssa.blocks,
             u,
@@ -685,15 +1046,41 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
             }
         }
         if matches!(replay, Some(ReadCheck::Relocated(_))) {
-            ensure!(aligned.is_none(), "aligned relocation");
+            ensure!(
+                aligned.as_ref().is_none_or(|c| c.conditional.is_some()),
+                "aligned relocation"
+            );
+            equivalence::repair::emit(self, &layout, &mut fragment)?;
             equivalence::verify_relocation(self, &layout, &ssa, &frame, &fragment)?;
         }
+        let pinned_return = if matches!(replay, Some(ReadCheck::Relocated(_)))
+            && layout.terminal_site().is_none()
+            && layout.open_tables.is_empty()
+            && !layout.has_region_roots()
+            && fragment.retained == 0
+        {
+            PinnedReturn::prove(self, graph, &ssa, &frame, destination)
+        } else {
+            None
+        };
         let mut tails = tail::FixedTransfers::default();
+        let mut aligned_contract = None;
         let (input_contract, paired_reads, stack_writes, paired_call_reads) = if let Some(cert) =
             aligned
         {
-            ensure!(!residual, "unverified aligned replay");
-            (cert.contract, vec![], vec![], vec![])
+            if let Some(contract) = cert.conditional {
+                ensure!(
+                    matches!(replay,Some(ReadCheck::Relocated(required)) if required.is_subset(&contract.checked_reads))
+                        && !cert.calls.is_empty()
+                        && pinned_return.is_none()
+                        && !layout.has_region_roots(),
+                    "aligned calls require relocation replay"
+                );
+                aligned_contract = Some(contract);
+            } else {
+                ensure!(!residual, "unverified aligned replay");
+            }
+            (cert.contract, vec![], vec![], cert.calls)
         } else {
             let verify = |input, check, tails: &mut tail::FixedTransfers| {
                 super::fixed::verify(
@@ -702,23 +1089,59 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     graph,
                     &ssa,
                     &frame,
-                    (layout.terminal_site(), check),
+                    (layout.terminal_site(), check, pinned_return.as_ref(), retry),
                     tails,
                 )
             };
             if let Some(ReadCheck::Relocated(required)) = replay {
-                let proof = verify(None, ReadCheck::Relocated(required), &mut tails)
-                    .context("relocation obligations")?;
+                let mut proof = verify(None, ReadCheck::Relocated(required), &mut tails)
+                    .context(RelocationObligations)?;
+                // A completed scalar walk can be paired by a residual
+                // read even without an opaque call. Require actual
+                // evidence before adding pins or replaying padding.
+                if retry.scalar {
+                    ensure!(
+                        !proof.1.is_empty() || !proof.3.is_empty(),
+                        "missing paired scalar obligation"
+                    );
+                }
+                if let Some(pin) = &pinned_return {
+                    ensure!(tails.calls.is_empty(), "return observer tail");
+                    proof.1.extend(pin.accesses());
+                }
                 ensure!(
                     !tails.calls.iter().any(pending_tail),
                     "open relocation tail"
                 );
-                if proof.1.is_empty() && proof.3.is_empty() {
+                // Padding certifies layout only. A paired read can sometimes
+                // be discharged by the definite replay's callee summaries.
+                // Start that replay from scratch, never carrying paired call,
+                // tail or return-observer assumptions into the new proof.
+                let padded = graph
+                    .unvisited
+                    .last()
+                    .is_some_and(|gap| gap.end_rva == graph.range.end_rva)
+                    && layout.relocation_tables()?.is_empty();
+                let retry = padded && !proof.1.is_empty();
+                if padded {
+                    ensure!(
+                        proof.3.is_empty()
+                            && (!retry || (pinned_return.is_none() && tails.calls.is_empty())),
+                        "conditional memory before return padding"
+                    );
+                }
+                if retry || (proof.1.is_empty() && proof.3.is_empty()) {
                     tails = tail::FixedTransfers::default();
                     let definite = verify(None, ReadCheck::RelocatedDefinite(required), &mut tails)
-                        .context("relocation ordinary replay")?;
+                        .context(if retry {
+                            "conditional memory before return padding"
+                        } else {
+                            "relocation ordinary replay"
+                        })?;
                     ensure!(
-                        definite.1.is_empty() && definite.3.is_empty(),
+                        definite.1.is_empty()
+                            && definite.3.is_empty()
+                            && (!retry || tails.calls.is_empty()),
                         "unresolved relocation replay"
                     );
                     definite
@@ -767,13 +1190,16 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                 &fragment,
                 &paired_call_reads,
                 &frame,
+                aligned_contract.is_none() && matches!(replay, Some(ReadCheck::Relocated(_))),
             )?;
         }
         Ok(FixedBody {
+            aligned_contract,
             paired_call_reads,
             tails: tails.calls,
             input_contract,
             paired_reads,
+            pinned_return,
             stack_writes,
             ssa,
             fragment,
@@ -813,7 +1239,10 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
             destination,
             releases,
         )?;
-        if let Some(map) = proof.and_then(|p| p.fh3.as_ref()) {
+        if let Some(map) = proof
+            .and_then(|p| p.fh3.as_ref())
+            .filter(|m| !m.has_returning_catches())
+        {
             ensure!(
                 fragment.pending_unwind.is_none() && fragment.runtime.is_some(),
                 "conflicting cleanup record"
@@ -830,7 +1259,9 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         Ok(CompiledRange::Regions(Box::new(FixedBody {
             input_contract: None,
             paired_call_reads: vec![],
+            aligned_contract: None,
             paired_reads: vec![],
+            pinned_return: None,
             tails: vec![],
             stack_writes: vec![],
             ssa,
@@ -912,7 +1343,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
 
     pub fn compile_exception(&self, entry: u32, destination: u32) -> Result<ExceptionBody> {
         let a = self.analyzer;
-        let layout = self.image.lift(entry).or_else(|original| {
+        let mut layout = self.image.lift(entry).or_else(|original| {
             if destination != entry
                 && matches!(
                     original.to_string().as_str(),
@@ -943,6 +1374,20 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
             .lookup(entry)
             .and_then(|f| f.unwind.as_ref())
             .context("missing unwind")?;
+        if destination != entry {
+            layout.bind_local_unwind(a);
+        }
+        self.emit_exception_layout(layout, u, destination)
+    }
+
+    pub(super) fn emit_exception_layout(
+        &self,
+        layout: structural::StructuralIr<'_>,
+        u: &UnwindInfo,
+        destination: u32,
+    ) -> Result<ExceptionBody> {
+        let a = self.analyzer;
+        let entry = layout.graph().range.begin_rva;
         let ssa = layout.lift_exception_ssa()?;
         let emit = |frame| {
             self.emit_regions(
@@ -981,7 +1426,9 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         Ok(FixedBody {
             input_contract: None,
             paired_call_reads: vec![],
+            aligned_contract: None,
             paired_reads: vec![],
+            pinned_return: None,
             tails: vec![],
             stack_writes: vec![],
             open_tables: layout.open_tables,
@@ -1012,7 +1459,32 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         let a = self.analyzer;
         let graph = layout.graph();
         let joined = releases.is_some();
-        let probe = joined::region_probe(a, graph);
+        let fixed_replay = layout.relocated_forms
+            && !joined
+            && !layout.has_region_roots()
+            && handler.is_none()
+            && aligned.is_none()
+            && proof.is_none()
+            && destination != graph.range.begin_rva
+            && u.version == 1
+            && u.handler_rva.is_none()
+            && u.chain.is_none()
+            && u.frame_register.is_none()
+            && graph.unvisited.is_empty();
+        let guarded = if fixed_replay {
+            joined::guarded_fixed_probe(a, graph, u)
+        } else {
+            None
+        };
+        let probe = joined::region_probe(a, graph)
+            .or(guarded.map(|(p, _)| p))
+            .or_else(|| {
+                if joined {
+                    joined::guarded_region_probe(a, graph, u)
+                } else {
+                    None
+                }
+            });
         let inherited = u.prologue_size == 0 && !u.codes.is_empty();
         let mut physical;
         let original_u = u;
@@ -1022,7 +1494,10 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     && handler.is_none()
                     && (destination == graph.range.begin_rva
                         || (p.scopes.contributions.len() == 1
-                            && p.scopes.contributions.contains_key(&graph.range.begin_rva)))
+                            && p.scopes.contributions.contains_key(&graph.range.begin_rva))
+                        || p.fh3.as_ref().is_some_and(|m| {
+                            m.permits_group(graph.range.begin_rva, destination, &p.scopes)
+                        }))
                     && u.handler_rva == Some(p.handler_rva),
                 "unverified handler placement"
             );
@@ -1035,11 +1510,11 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         } else {
             u
         };
-        let cookie = joined && u.handler_rva.is_some();
-        let gs = proof.and_then(|p| p.cookie);
+        let cookie = (joined || layout.biased_cookie.is_some()) && u.handler_rva.is_some();
+        let gs = proof.and_then(|p| p.cookie).or_else(|| layout.c_cookie());
         let delayed = || {
             if joined {
-                homes::split_region(graph, u)
+                homes::split_region(graph, u, probe)
             } else {
                 homes::decode_split(graph, u)
             }
@@ -1048,7 +1523,53 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
             .and_then(|p| p.fh3.as_ref())
             .map(|m| m.unwind_slot())
             .filter(|_| destination != graph.range.begin_rva && u.frame_register.is_none());
-        let frame = if let (Some(slot), Some(c)) = (fh3_slot, gs) {
+        let anchored_owner = proof.filter(|p| aligned::owner_layout(graph, u, p).is_some());
+        let frame = if let Some(owner) = anchored_owner {
+            ensure!(
+                joined && !cookie && gs.is_none() && destination != graph.range.begin_rva,
+                "invalid aligned owner placement"
+            );
+            let frame = Frame::decode_frame(
+                graph.instructions().map(|l| &l.instruction),
+                u.codes.len(),
+                probe.map(|p| p.bytes),
+            )?;
+            aligned::verify_catch_owner(a, graph, u, &frame, owner, probe)?;
+            frame
+        } else if let Some(offsets) = proof.and_then(|p| p.cookie_alignment) {
+            ensure!(
+                joined && destination != graph.range.begin_rva && !cookie && handler.is_none(),
+                "unsupported aligned cookie placement"
+            );
+            aligned::aligned_cookie(
+                a,
+                graph,
+                u,
+                probe,
+                gs.context("missing aligned cookie")?,
+                offsets,
+            )?
+        } else if let Some(c) = layout.biased_cookie {
+            ensure!(
+                !joined
+                    && cookie
+                    && proof.is_none()
+                    && destination != graph.range.begin_rva
+                    && aligned.is_none()
+                    && handler.is_none()
+                    && original_u.handler_rva == Some(c.handler_rva),
+                "invalid dynamic placement"
+            );
+            dynamic::prove(a, graph, original_u, c)?
+        } else if let (Some(map), Some(c), Some(5)) =
+            (proof.and_then(|p| p.fh3.as_ref()), gs, u.frame_register)
+        {
+            ensure!(
+                destination != graph.range.begin_rva && probe.is_none(),
+                "unsupported GS FH3 placement"
+            );
+            joined::scheduled_cookie(graph, u, c, Some(map.unwind_slot()))?
+        } else if let (Some(slot), Some(c)) = (fh3_slot, gs) {
             joined::gs_cleanup_frame(a, graph, u, probe, c, slot)?
         } else if let Some(c) = gs {
             let row = a
@@ -1058,7 +1579,18 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                 .range;
             joined::checked_cookie_frame(a, graph, original_u, probe, row, c)?
         } else if cookie {
-            joined::cookie_frame(a, graph, u, probe)?
+            joined::cookie_frame(a, graph, u, probe).or_else(|original| {
+                if destination == graph.range.begin_rva || probe.is_some() {
+                    return Err(original);
+                }
+                let row = a
+                    .map()
+                    .lookup(graph.range.begin_rva)
+                    .context("missing GS owner")?
+                    .range;
+                let c = a.region_cookie_handler(row)?;
+                joined::scheduled_cookie(graph, u, c, None).map_err(|_| original)
+            })?
         } else if inherited {
             Frame::inherited_record(
                 u,
@@ -1067,10 +1599,32 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     .any(|i| i.instruction.flow == Flow::Call),
                 handler,
             )?
+        } else if let Some((_, split)) = guarded {
+            let frame = homes::decode(graph, u, probe, true)?;
+            frame
+                .release_paths(graph, Some(split))
+                .context("incomplete guarded probe release")?;
+            frame
         } else if let Some(base) = relocated_base {
             base
+        } else if layout.relocated_forms
+            && !joined
+            && !layout.has_region_roots()
+            && handler.is_none()
+            && let Some(frame) = homes::scalar_setup(graph, u, probe)
+        {
+            frame
         } else if let Some(slot) = fh3_slot
             && let Ok(frame) = homes::cleanup_setup(graph, u, probe, slot)
+        {
+            frame
+        } else if fh3_slot.is_some()
+            && let Some(frame) = homes::scalar_cleanup_prefix(graph, u, probe)
+        {
+            frame
+        } else if fh3_slot.is_some()
+            && probe.is_none()
+            && let Some(frame) = homes::working_cleanup_prefix(graph, u)
         {
             frame
         } else if !joined
@@ -1106,8 +1660,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
             } else {
                 homes::argument_prefix(graph, u, probe.map(|p| p.bytes)).or_else(|err| {
                     if handler.is_none()
-                        && probe.is_none()
-                        && (joined || !layout.has_region_roots())
+                        && (joined || probe.is_none() && !layout.has_region_roots())
                         && u.codes
                             .iter()
                             .any(|c| matches!(c.op, Operation::SaveXmm { .. }))
@@ -1138,11 +1691,16 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                     .take_while(|l| l.rva - graph.range.begin_rva < u32::from(u.prologue_size))
                     .any(|l| l.instruction.mnemonic == "lea"))
             && let Ok(frame) = homes::decode(graph, u, probe, joined).or_else(|err|{
-                if probe.is_none() && (joined || !layout.has_region_roots()) && u.version==1{
+                if u.version == 1 && (joined || probe.is_none() && !layout.has_region_roots()) {
                     delayed()
                 }else{Err(err)}
             })
         {
+            frame
+        } else if fixed_replay && let Ok(frame) = homes::split_region(graph, u, probe) {
+            // A save can follow a call or a short return path. Check every
+            // incoming edge against the saves completed at its target PC.
+            // The fixed verifier still checks the intervening body.
             frame
         } else {
             Frame::decode_frame(
@@ -1153,7 +1711,15 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
         };
         if !cookie && gs.is_none() {
             frame
-                .check_fixed_record(original_u, handler.or_else(|| proof.map(|p| p.handler_rva)))?;
+                .check_fixed_record(original_u, handler.or_else(|| proof.map(|p| p.handler_rva)))
+                .or_else(|original| {
+                    if let (Some(slot), Some(p)) = (fh3_slot, proof) {
+                        homes::cleanup_trailer(graph, &frame, original_u, slot, p.handler_rva)
+                            .map_err(|_| original)
+                    } else {
+                        Err(original)
+                    }
+                })?;
         }
         let mut allocation = Allocation {
             frame_pointer: frame.frame_pointer.is_some(),
@@ -1193,7 +1759,8 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                 }
                 ensure!(homes.is_empty(), "unverified joined home restores");
             }
-            let (tiles, exit) = select::cover_mode(a, block, src, true)?;
+            let (tiles, exit) =
+                select::cover_layout(a, block, src, true, None, layout.terminal_site())?;
             // Lockstep allocation forbids copy folding. Padding NOPs have no
             // values, but still need encoder output at the source PC.
             for t in &tiles {
@@ -1244,13 +1811,15 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
             }
             let release = if let Some(releases) = releases {
                 releases.get(&src.begin_rva).copied()
+            } else if handler.is_some() && layout.c_cookie().is_some() {
+                frame.scoped_home_release(src)
             } else if handler.is_none() && !layout.has_region_roots() {
                 frame.home_release(src).map(|proof| proof.delta())
             } else {
                 None
             };
-            if let Some(cert) = aligned {
-                cert.sequence(src, &selected)?;
+            if aligned.is_some() || anchored_owner.is_some() || layout.biased_cookie.is_some() {
+                aligned::verify_sequence(src, &selected)?;
             } else {
                 allocate::verify_fixed_sequence(src, &selected, probe, release)?;
             }

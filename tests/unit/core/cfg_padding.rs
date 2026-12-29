@@ -26,3 +26,22 @@ fn only_complete_canonical_nops() {
         assert!(!canonical_nops(bytes));
     }
 }
+
+#[test]
+fn inline_breakpoint_requires_exact_alignment_fill() {
+    use super::inline_break;
+    for suffix in [&[][..], &[0x90], &[0x66, 0x90], &[0x0f, 0x1f, 0]] {
+        let data = [&[0xcc], suffix].concat();
+        assert!(inline_break(&data, 0x1020));
+        assert!(!inline_break(&data, 0x1021));
+    }
+    for invalid in [
+        &[][..],
+        &[0xcc, 0xcc],
+        &[0xcc, 0x0f, 0x1f],
+        &[0xcc, 0xc3],
+        &[0xcc, 0x90, 0x90, 0x90, 0x90],
+    ] {
+        assert!(!inline_break(invalid, 0x1020));
+    }
+}

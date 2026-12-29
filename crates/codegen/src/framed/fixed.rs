@@ -3,11 +3,57 @@
 use super::*;
 use cfg::{EdgeKind, Resolution};
 
+#[path = "home_outputs.rs"]
+mod home_outputs;
+#[path = "fixed_indexed.rs"]
+mod indexed;
+
+// VZEROUPPER has no stack effect. Only exact-offset replay can keep it
+// between the last restore and RET, including its original unwind position.
+// Exclude it from the stack pattern alone. SSA and encoding still cover it.
+pub(super) fn return_prefix(frame: &Frame, code: &[&Decoded], relocated: bool) -> Result<usize> {
+    if relocated
+        && let [prior @ .., zero, ret] = code
+        && prior.last().is_some_and(|i| i.mnemonic == "pop")
+        && zero.mnemonic == "vzeroupper"
+        && zero.len == 3
+        && zero.flow == Flow::Next
+        && zero.modifier.is_none()
+        && zero.operands.is_empty()
+    {
+        let mut stack_code = prior.to_vec();
+        stack_code.push(ret);
+        return frame.epilogue(&stack_code);
+    }
+    frame.epilogue(code)
+}
+
 pub(super) fn lift_relocated(g: &cfg::Graph) -> Result<Function> {
     if !g
         .instructions()
         .any(|l| matches!(l.instruction.mnemonic, "cpuid" | "xgetbv"))
     {
+        if g.instructions()
+            .any(|l| l.instruction.mnemonic == "pcmpistri")
+        {
+            // The implicit ECX result must never preserve a stack alias or
+            // serve as evidence for a previously bounded stack index.
+            ensure!(
+                g.exception.is_none()
+                    && g.edges().all(|e| e.resolution == Resolution::Block)
+                    && g.instructions()
+                        .all(|l| external_repeat_frame(&l.instruction)
+                            && !l.instruction.operands.iter().any(|op| matches!(
+                                op,
+                                Operand::Memory {
+                                    base: Some("rsp" | "rbp"),
+                                    index: Some(_),
+                                    ..
+                                }
+                            ))),
+                "open string comparison frame"
+            );
+        }
         if g.instructions().any(|l| l.instruction.is_streaming_store()) {
             ensure!(
                 g.exception.is_none()
@@ -18,7 +64,12 @@ pub(super) fn lift_relocated(g: &cfg::Graph) -> Result<Function> {
             );
             return ir::lift_slot_effects(g);
         }
-        if g.instructions().any(|l| l.instruction.is_system_effect()) {
+        if g.instructions().any(|l| {
+            l.instruction.is_bnd_transfer()
+                || l.instruction.is_system_effect()
+                || l.instruction.mnemonic == "pcmpistri"
+                || l.instruction.scan_width().is_some()
+        }) {
             return ir::lift_slot_effects(g);
         }
         return ir::lift_independent(g);
@@ -112,12 +163,133 @@ fn external_repeat_frame(i: &Decoded) -> bool {
     })
 }
 
+// A stackless REP leaf can temporarily borrow RSI/RDI by saving them
+// in volatile registers. Track full-width copies through one basic block,
+// including the implicit definitions of the string operation. No edge may
+// enter midway, and the ordinary pointer and repeat checks still run.
+fn register_saved_copy(body: &[&Decoded]) -> bool {
+    let mut source = std::array::from_fn::<_, 16, _>(|n| n as u8);
+    let mut copied = false;
+    for i in body {
+        if !copied && i.repeat_width().is_some() && i.mnemonic.starts_with("movs") {
+            for r in [1, 6, 7] {
+                source[r] = u8::MAX;
+            }
+            copied = true;
+            continue;
+        }
+        let [
+            dst @ Operand::Register { bits: 64, .. },
+            src @ Operand::Register { bits: 64, .. },
+        ] = i.operands.as_slice()
+        else {
+            return false;
+        };
+        let (Some(to), Some(from)) = (reg_num(*dst), reg_num(*src)) else {
+            return false;
+        };
+        if i.flow != Flow::Next
+            || i.modifier.is_some()
+            || i.mnemonic != "mov"
+            || !matches!(to, 0..=2 | 6..=11)
+            || from == 4
+            || from > 15
+        {
+            return false;
+        }
+        source[to as usize] = source[from as usize];
+    }
+    copied && source[6] == 6 && source[7] == 7
+}
+
+// The fixed frame decoder validates setup and the R11 release separately.
+// A direct LEA in the body enters the origin walk like any other local
+// pointer. That walk is mandatory for REP and checks the implicit operands
+// on every incoming path, including pointers reloaded from spills.
+fn repeat_frame(g: &cfg::Graph, frame: &Frame) -> bool {
+    let entry = g.range.begin_rva;
+    for b in &g.blocks {
+        let release = frame.home_release(b);
+        let prefix = if b.begin_rva == entry {
+            frame.body_start(b)
+        } else {
+            0
+        };
+        for (n, l) in b.instructions.iter().enumerate() {
+            let i = &l.instruction;
+            if release.as_ref().is_some_and(|r| r.stack_transfer(l.rva)) {
+                continue;
+            }
+            if l.rva == entry
+                && prefix > 0
+                && frame.homes().next().is_some()
+                && homes::captures_entry(g)
+            {
+                continue;
+            }
+            if frame.frame_pointer.is_some() {
+                if n < prefix
+                    && matches!(i.mnemonic, "mov" | "lea")
+                    && matches!(
+                        i.operands.as_slice(),
+                        [
+                            Operand::Register {
+                                name: "rbp",
+                                bits: 64
+                            },
+                            _
+                        ]
+                    )
+                {
+                    continue;
+                }
+                if !matches!(i.mnemonic, "pop" | "push")
+                    && i.operands.iter().any(|op| match op {
+                        Operand::Register {
+                            name: "rbp" | "ebp" | "bp" | "bpl",
+                            ..
+                        } => true,
+                        Operand::Memory {
+                            base,
+                            index: Some(index),
+                            ..
+                        } if i.mnemonic == "lea" => {
+                            matches!(base, Some("rbp" | "ebp")) || matches!(*index, "rbp" | "ebp")
+                        }
+                        _ => false,
+                    })
+                {
+                    return false;
+                }
+            }
+            if !external_repeat_frame(i)
+                && !(i.mnemonic == "lea"
+                    && i.modifier.is_none()
+                    && n >= prefix
+                    && matches!(i.operands.as_slice(),[dst @ Operand::Register{bits:64,..},base_mem!("rsp",_,_)] if reg_num(*dst)!=Some(4)))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // New memory forms remain eligible only at identical instruction offsets,
 // with identical decoded operands, order and modifiers. Fixed stack slots
 // still require the ordinary bounds and initialization checks.
+pub(super) fn extended_memory(i: &Decoded) -> bool {
+    slots::indexed_bit_word(i) || paired_calls::extended_exchange(i)
+}
+
 fn access(frame: &Frame, loc: &cfg::Located, argc: u8, slot_proof: bool) -> Result<Option<Access>> {
     let i = &loc.instruction;
     if frame.home_restore(i).is_some() {
+        return Ok(None);
+    }
+    // The prefixed short branch has only a relative operand. The RET
+    // remains part of the checked epilogue.
+    if slot_proof && i.flow == Flow::Conditional && i.is_bnd_transfer() {
         return Ok(None);
     }
     if i.mnemonic == "pause" && i.operands.is_empty() {
@@ -142,10 +314,20 @@ fn access(frame: &Frame, loc: &cfg::Located, argc: u8, slot_proof: bool) -> Resu
         if i.modifier == Some("lock")
             && !stack
             && matches!(i.operands.first(), Some(Operand::Memory { .. }))
-            && matches!(
-                i.mnemonic,
-                "cmpxchg" | "xadd" | "add" | "sub" | "or" | "xor" | "and" | "inc" | "dec" | "xchg"
-            )
+            && (i.locked_bit_update()
+                || matches!(
+                    i.mnemonic,
+                    "cmpxchg"
+                        | "xadd"
+                        | "add"
+                        | "sub"
+                        | "or"
+                        | "xor"
+                        | "and"
+                        | "inc"
+                        | "dec"
+                        | "xchg"
+                ))
         {
             if matches!(i.mnemonic, "xadd" | "xchg")
                 && let Some(reg) = i.operands.get(1).and_then(|r| reg_num(*r))
@@ -171,12 +353,26 @@ fn access(frame: &Frame, loc: &cfg::Located, argc: u8, slot_proof: bool) -> Resu
 // Classify only the eight-byte memory read before CALL pushes the return PC.
 // Selection, SSA effects and the actual instruction remain unchanged.
 pub(super) fn call_slot(frame: &Frame, loc: &cfg::Located, argc: u8) -> Result<Access> {
+    checked_call_slot(frame, loc, argc, &[])
+}
+
+// Slot offsets use the entry stack pointer even when the instruction
+// uses a biased RBP. A home is usable only after a full argument save.
+// The read still needs a definite witness in the final stack check.
+fn checked_call_slot(
+    frame: &Frame,
+    loc: &cfg::Located,
+    argc: u8,
+    arguments: &[Access],
+) -> Result<Access> {
     let i = &loc.instruction;
     ensure!(
         i.mnemonic == "call"
             && i.flow == Flow::Call
             && i.modifier.is_none()
-            && matches!(i.operands.as_slice(), [base_mem!("rsp", _, 64)]),
+            && (matches!(i.operands.as_slice(), [base_mem!("rsp", _, 64)])
+                || frame.frame_pointer.is_some()
+                    && matches!(i.operands.as_slice(), [base_mem!("rbp", _, 64)])),
         "invalid indirect slot"
     );
     let mut view = loc.clone();
@@ -195,6 +391,14 @@ pub(super) fn call_slot(frame: &Frame, loc: &cfg::Located, argc: u8) -> Result<A
             && !op.write
             && op.bytes == 8
             && (op.entry_offset >= 40
+                || (matches!(op.entry_offset, 8 | 16 | 24 | 32)
+                    && equivalence::paired_home(frame, op.entry_offset, op.entry_offset + 8)
+                    && arguments.iter().any(|a| a.entry_offset == op.entry_offset
+                        && a.bytes == 8
+                        && a.write
+                        && !a.read
+                        && !a.preserves_bytes
+                        && a.source_rva < loc.rva))
                 || frame.owns_local(
                     op.entry_offset,
                     op.entry_offset.checked_add(8).context("slot overflow")?
@@ -204,7 +408,128 @@ pub(super) fn call_slot(frame: &Frame, loc: &cfg::Located, argc: u8) -> Result<A
     Ok(op)
 }
 
-// Only bounded stores into unsaved home bytes may cross an opaque call.
+// A zero definition may dominate an unsigned divide through several
+// direct blocks. Walk every incoming edge backwards, stopping only at
+// a full EDX/RDX zero definition. Never assume a value at an entry.
+fn inherited_zero_high(g: &cfg::Graph, block: &cfg::Block, n: usize) -> bool {
+    use Operand::*;
+    let div = &block.instructions[n].instruction;
+    if div.mnemonic != "div"
+        || !matches!(
+            div.operands.as_slice(),
+            [Register { bits: 32 | 64, .. } | Memory { bits: 32 | 64, .. }]
+        )
+        || g.exception.is_some()
+        || !g.issues.is_empty()
+        || g.edges()
+            .any(|e| e.resolution == Resolution::Indirect && e.kind != EdgeKind::Call)
+    {
+        return false;
+    }
+    let mut incoming = BTreeMap::<_, Vec<_>>::new();
+    for b in &g.blocks {
+        for e in &b.edges {
+            if e.resolution == Resolution::Block && e.kind != EdgeKind::Call {
+                let Some(target) = e.target_rva.and_then(|x| u32::try_from(x).ok()) else {
+                    return false;
+                };
+                incoming.entry(target).or_default().push(b);
+            }
+        }
+    }
+    let mut todo = vec![(block, n)];
+    let mut seen = BTreeSet::new();
+    let mut producer = false;
+    'path: while let Some((b, stop)) = todo.pop() {
+        for loc in b.instructions[..stop].iter().rev() {
+            let i = &loc.instruction;
+            if matches!(i.flow, Flow::Jump | Flow::Conditional) && i.mnemonic.starts_with("j") {
+                continue;
+            }
+            if preserves_dividend(i, false) {
+                continue;
+            }
+            if i.flow == Flow::Next
+                && i.modifier.is_none()
+                && matches!(
+                    i.operands.first(),
+                    Some(Register {
+                        name: "edx" | "rdx",
+                        ..
+                    })
+                )
+                && match (i.mnemonic, i.operands.as_slice()) {
+                    ("xor" | "sub", [a, b]) => a == b,
+                    ("mov", [_, Immediate { raw: 0, .. }]) => true,
+                    _ => false,
+                }
+            {
+                producer = true;
+                continue 'path;
+            }
+            return false;
+        }
+        if b.begin_rva == g.range.begin_rva {
+            return false;
+        }
+        let Some(preds) = incoming.get(&b.begin_rva) else {
+            return false;
+        };
+        for &p in preds {
+            if seen.insert(p.begin_rva) {
+                todo.push((p, p.instructions.len()))
+            }
+        }
+    }
+    producer
+}
+// The index solver has already checked the full hull. Pair only private
+// scalar array accesses outside the call home area and the save slots.
+// A variable store must stay a may-write, never a source of initialization.
+// The ordinary provenance walk still checks the index and live spills.
+fn opaque_private_array(frame: &Frame, i: &Decoded, access: &Access) -> bool {
+    if i.flow != Flow::Next
+        || i.modifier.is_some()
+        || access.write
+        || access.preserves_bytes
+        || access.bytes == 0
+        || access.entry_offset < 32 - frame.size()
+        || access
+            .entry_offset
+            .checked_add(i32::from(access.bytes))
+            .is_none_or(|end| end > frame.private_end())
+    {
+        return false;
+    }
+    let Some(Operand::Memory {
+        base: Some("rsp" | "rbp"),
+        index: Some(_),
+        address_bits: 64,
+        segment: None,
+        bits,
+        ..
+    }) = slots::memory_operand(i)
+    else {
+        return false;
+    };
+    match (i.mnemonic, i.operands.as_slice()) {
+        (
+            "mov" | "movsxd" | "movzx" | "movsx",
+            [Operand::Register { .. }, Operand::Memory { .. }],
+        ) => access.read,
+        ("cmp" | "test", [_, _]) => access.read,
+        (
+            "mov",
+            [
+                Operand::Memory { .. },
+                Operand::Immediate { .. } | Operand::Register { .. },
+            ],
+        ) => matches!(bits, 8 | 16 | 32) && !access.read && access.bytes > bits / 8,
+        _ => false,
+    }
+}
+
+// Bounded stores into unsaved home bytes may also cross an opaque call.
 // They carry no read obligation and establish no definite initialization.
 fn opaque_home_store(access: &Access) -> bool {
     !access.read
@@ -216,6 +541,22 @@ fn opaque_home_store(access: &Access) -> bool {
             .entry_offset
             .checked_add(i32::from(access.bytes))
             .is_some_and(|end| end <= 40)
+}
+
+#[derive(Debug)]
+pub(super) struct UnknownIndex;
+impl std::fmt::Display for UnknownIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unverified indexed frame")
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Retry {
+    pub xmm: bool,
+    pub scalar: bool,
+    pub reloads: bool,
+    pub arguments: bool,
 }
 
 // Validate all usual operand/ABI checks at the lowest address. The
@@ -235,23 +576,26 @@ fn bounded_access(
         .or_else(|| {
             let loc = &b.instructions[n];
             let i = &loc.instruction;
+            let scalar = indexed::scalar_read(i);
             if i.modifier.is_some()
-                || !(matches!(
-                    i.mnemonic,
-                    "mov"
-                        | "movzx"
-                        | "movsx"
-                        | "movsxd"
-                        | "cmp"
-                        | "test"
-                        | "and"
-                        | "or"
-                        | "xor"
-                        | "add"
-                        | "sub"
-                        | "inc"
-                        | "dec"
-                ) || slots::caller_vector_move(i.mnemonic))
+                || !(scalar
+                    || matches!(
+                        i.mnemonic,
+                        "mov"
+                            | "movzx"
+                            | "movsx"
+                            | "movsxd"
+                            | "cmp"
+                            | "test"
+                            | "and"
+                            | "or"
+                            | "xor"
+                            | "add"
+                            | "sub"
+                            | "inc"
+                            | "dec"
+                    )
+                    || slots::caller_vector_move(i.mnemonic))
             {
                 return None;
             }
@@ -276,7 +620,46 @@ fn bounded_access(
                     .checked_add(displacement)?,
                 _ => return None,
             };
-            let (lo, hi) = bounds.range(g, loc.rva, relocated)?;
+            let direct = bounds.range(g, loc.rva, relocated);
+            let (lo, hi) =
+                if relocated && direct.is_none_or(|(_, hi)| hi > u64::from(frame.usable())) {
+                    let reload = bounds.reloaded(g, loc.rva);
+                    if reload.is_none_or(|(_, hi)| hi > u64::from(frame.usable())) {
+                        let early = bounds.early_iterations(g, loc.rva);
+                        if early.is_none_or(|(_, hi)| hi > u64::from(frame.usable())) {
+                            let previous = bounds
+                                .local_iterations(g, loc.rva)
+                                .or(early)
+                                .or(reload)
+                                .or(direct);
+                            if previous.is_none_or(|(_, hi)| hi > u64::from(frame.usable())) {
+                                bounds
+                                    .guarded(compiler.image_analyzer(), g, loc.rva)
+                                    .or(previous)?
+                            } else {
+                                previous?
+                            }
+                        } else {
+                            early?
+                        }
+                    } else {
+                        reload?
+                    }
+                } else {
+                    direct?
+                };
+            // A negative displacement can still address private bytes.
+            // The ordinary path must prove the full normalized interval.
+            if scalar || (!relocated && rsp_offset < 0) {
+                return indexed::private_span(frame, rsp_offset, bits, scale, (lo, hi));
+            }
+            // Only a single proven private address can initialize a slot.
+            // A non-singleton is still handled below as a may-access.
+            if let Some(shift) =
+                indexed::private_singleton(frame, rsp_offset, bits, scale, (lo, hi))
+            {
+                return Some((shift, 0));
+            }
             let scale_u64 = u64::from(scale);
             let hi_bytes = hi.checked_mul(scale_u64)?;
             let (shift, extra) = if rsp_offset >= 0 {
@@ -296,20 +679,19 @@ fn bounded_access(
                 .ok()?
                 .checked_add(extra)?
                 .checked_add(u64::from(bits / 8))?;
+            // Both verified frame bases are now relative to RSP. Check
+            // the entire home interval against unwind saves. The event
+            // keeps read obligations and never credits a home write.
             if end > u64::from(frame.usable()) {
                 let first = rsp_offset.checked_sub(frame.size())?;
                 let last = i32::try_from(end).ok()?.checked_sub(frame.size())?;
                 if !relocated
-                    || base != "rsp"
                     || shift != 0
-                    || i.mnemonic != "mov"
                     || !matches!(
-                        i.operands.first(),
-                        Some(Operand::Memory {
-                            bits: 8 | 16 | 32 | 64,
-                            ..
-                        })
+                        i.mnemonic,
+                        "mov" | "movzx" | "movsx" | "movsxd" | "cmp" | "test"
                     )
+                    || !matches!(bits, 8 | 16 | 32 | 64)
                     || !equivalence::paired_home(frame, first, last)
                 {
                     return None;
@@ -317,39 +699,8 @@ fn bounded_access(
             }
             Some((shift, u32::try_from(extra).ok()?))
         })
-        .context("unverified indexed frame")?;
-    let mut low = cfg::Located {
-        rva: b.instructions[n].rva,
-        instruction: b.instructions[n].instruction.clone(),
-    };
-    for op in &mut low.instruction.operands {
-        if let Operand::Memory {
-            index,
-            scale,
-            displacement,
-            ..
-        } = op
-        {
-            *index = None;
-            *scale = 1;
-            if shift != 0 {
-                *displacement = displacement
-                    .checked_add(shift)
-                    .context("indexed displacement overflow")?;
-            }
-        }
-    }
-    let mut event = access(frame, &low, 4, false)?.context("missing indexed access")?;
-    if extra != 0 || event.entry_offset >= 8 {
-        event.bytes = event
-            .bytes
-            .checked_add(extra.try_into()?)
-            .context("indexed span overflow")?;
-        // Check every possibly read byte. A variable store is retained by
-        // the selector but initializes no definite byte in this analysis.
-        event.write = false;
-    }
-    Ok(event)
+        .context(UnknownIndex)?;
+    indexed::event(frame, &b.instructions[n], shift, extra)
 }
 
 pub(super) fn terminal_encoding(i: &Decoded, relocated: bool) -> Option<&'static [u8]> {
@@ -452,7 +803,7 @@ pub(super) fn verified_breakpoint(
 // aliasing atomic event, including via a backedge. A plain RIP-relative
 // operand wholly inside the mapped image cannot name a stack byte.
 #[path = "fixed_invariants.rs"]
-mod invariants;
+pub(super) mod invariants;
 #[path = "fixed_provenance.rs"]
 mod provenance;
 #[allow(clippy::too_many_arguments)]
@@ -513,10 +864,34 @@ pub(super) fn atomic_trace<const PATHS: bool>(
     provenance::after_barriers(f, events, reads, &barriers, PATHS.then_some(-frame.size()))
 }
 
-fn constant_update(i: &Decoded) -> bool {
+// A merged pointer can select different locations on different paths.
+// The normalized operand describes only the lowest address. Both the
+// discovery walk and the caller-contract replay must charge the whole
+// interval, including gaps, to the same read site.
+fn choice_read(frame: &Frame, mut op: Access, extra: u16) -> Result<Access> {
+    ensure!(
+        op.read && !op.write && !op.preserves_bytes,
+        "invalid choice read"
+    );
+    op.bytes = op
+        .bytes
+        .checked_add(extra)
+        .context("choice extent overflow")?;
+    let lo = op.entry_offset;
+    let hi = lo
+        .checked_add(i32::from(op.bytes))
+        .context("choice offset overflow")?;
+    ensure!(
+        frame.owns_local(lo, hi) || equivalence::paired_home(frame, lo, hi),
+        "unpaired choice access"
+    );
+    Ok(op)
+}
+
+pub(super) fn constant_update(i: &Decoded) -> bool {
     let [
         Operand::Memory {
-            bits: width @ (32 | 64),
+            bits: width @ (8 | 16 | 32 | 64),
             index: None,
             address_bits: 64,
             segment: None,
@@ -533,7 +908,7 @@ fn constant_update(i: &Decoded) -> bool {
     };
     i.modifier.is_none()
         && i.flow == Flow::Next
-        && matches!(encoded_bits, 8 | 32)
+        && matches!(encoded_bits, 8 | 16 | 32)
         && match i.mnemonic {
             "and" => *raw == 0,
             "or" => {
@@ -565,7 +940,17 @@ pub(super) fn verify(
     g: &cfg::Graph,
     f: &Function,
     frame: &Frame,
-    (terminal_site, check): (Option<u32>, ReadCheck<'_>),
+    (
+        terminal_site,
+        check,
+        pin,
+        Retry {
+            scalar,
+            reloads,
+            arguments,
+            xmm,
+        },
+    ): (Option<u32>, ReadCheck<'_>, Option<&PinnedReturn>, Retry),
     tails: &mut tail::FixedTransfers,
 ) -> Result<Verified> {
     let residual = matches!(check, ReadCheck::Paired | ReadCheck::Relocated(_));
@@ -585,23 +970,26 @@ pub(super) fn verify(
         ReadCheck::Relocated(_) | ReadCheck::RelocatedDefinite(_)
     );
     let mut call_slots = BTreeSet::new();
+    // Share the same verified prefix between discovery and contract replay.
+    let call_arguments = std::cell::OnceCell::new();
+    let verified_call = |loc: &cfg::Located, argc: u8| {
+        let args = call_arguments.get_or_init(|| {
+            let entry = &g.blocks[0];
+            homes::argument_events(entry, frame.body_start(entry))
+        });
+        checked_call_slot(frame, loc, argc, args)
+    };
     let mut indirect_tails = BTreeSet::new();
-    let repeat = slot_proof
+    let scan = slot_proof
         && g.instructions()
-            .any(|l| l.instruction.repeat_width().is_some());
+            .any(|l| l.instruction.scan_width().is_some());
+    let repeat = scan
+        || slot_proof
+            && g.instructions()
+                .any(|l| l.instruction.repeat_width().is_some());
     if repeat {
         ensure!(
-            g.exception.is_none()
-                && frame.frame_pointer.is_none()
-                && g.instructions().all(|l| {
-                    // The origin walk seeds the captured register at entry and
-                    // rejects any stack value reaching a string operand.
-                    external_repeat_frame(&l.instruction)
-                        || (l.rva == g.range.begin_rva
-                            && homes::captures_entry(g)
-                            && frame.body_start(&g.blocks[0]) > 0
-                            && frame.homes().next().is_some())
-                }),
+            g.exception.is_none() && repeat_frame(g, frame),
             "stack address in repeat frame"
         );
     }
@@ -622,29 +1010,63 @@ pub(super) fn verify(
         }
     }
     let processor = slot_proof
-        && g.instructions()
-            .any(|l| l.instruction.reads_processor_pair() || l.instruction.mnemonic == "wrmsr");
-    let mut check_origins = repeat || processor;
+        && g.instructions().any(|l| {
+            l.instruction.reads_processor_pair()
+                || matches!(l.instruction.mnemonic, "wrmsr" | "read_cr8" | "write_cr8")
+        });
+    // The home-slot fast path can omit provenance entirely when there are
+    // no incoming saves. A vector address through an ordinary GPR can still
+    // alias a private save, including one reached through a copied RSP.
+    // Force the full origin walk before accepting external vector memory.
+    let vector_memory = slot_proof
+        && g.instructions().any(|l| {
+            let i = &l.instruction;
+            i.mnemonic.starts_with('v')
+                && slots::memory_operand(i).is_some()
+                && frame.restore(i).is_none()
+        });
+    let barrier_leaf = slot_proof
+        && frame.size() == 0
+        && frame.prologue.is_empty()
+        && g.exception.is_none()
+        && g.edges().all(|e| e.resolution == Resolution::Block)
+        && g.instructions().all(|loc| {
+            let i = &loc.instruction;
+            i.flow != Flow::Call
+                && (slots::identity_barrier(i)
+                    || i.operands.iter().all(|op| match op {
+                        Operand::Register {
+                            name: "rsp" | "esp" | "sp" | "spl",
+                            ..
+                        } => false,
+                        Operand::Memory { base, index, .. } => ![base, index]
+                            .into_iter()
+                            .any(|r| matches!(r, Some("rsp" | "esp"))),
+                        _ => true,
+                    }))
+        });
+    // A SIB component or an exchange base can be a copy of RSP even
+    // in a leaf without home saves. Require provenance for these forms.
+    let mut check_origins = repeat
+        || processor
+        || vector_memory
+        || (slot_proof && g.instructions().any(|l| extended_memory(&l.instruction)));
+    let mut outgoing_stores = BTreeSet::new();
     let a = index.image_analyzer();
     let entry = g.range.begin_rva;
     let relocated = return_input.is_none();
     let mut pending_input = return_input.map(|v| v.site());
+    let mut pending_pin = pin.map_or(&[][..], PinnedReturn::read_rvas);
     let mut blocks = BTreeMap::new();
     let mut breakpoints = BTreeSet::new();
     let mut active_exits = BTreeSet::new();
     let mut events = BTreeMap::new();
     let mut indexed = BTreeSet::new();
     let mut indexed_homes_only = true;
-    let bounds = invariants::Bounds::default();
-    let probe = joined::region_probe(a, g);
-    let guard = if slot_proof && probe.is_none() {
-        a.map()
-            .lookup(entry)
-            .and_then(|row| frame::EntrySplit::relocated(g, row.unwind.as_ref()?))
-    } else {
-        None
-    };
-    let shared = if probe.is_none() {
+    let mut private_array = reloads && pin.is_none() && g.exception.is_none();
+    let bounds = invariants::Bounds::new(reloads);
+    let (probe, guard) = joined::fixed_setup(a, g, slot_proof);
+    let shared = if probe.is_none() || guard.is_some() {
         frame.release_paths(g, guard)
     } else {
         None
@@ -658,22 +1080,33 @@ pub(super) fn verify(
     for b in &g.blocks {
         let pc = b.begin_rva;
         let start = if let Some(probe) = probe {
+            // Delayed saves extend SizeOfProlog past live code. Start
+            // checking accesses immediately after allocation in that case.
+            let last = frame.prologue.last().context("empty probe frame")?;
+            let setup_end = if slot_proof
+                && matches!(last.op, Operation::Save { .. } | Operation::SaveXmm { .. })
+            {
+                frame
+                    .prologue
+                    .iter()
+                    .find(|c| matches!(c.op, Operation::Allocate { .. }))
+                    .context("missing probe allocation")?
+            } else {
+                last
+            };
             let end = entry
-                .checked_add(u32::from(
-                    frame
-                        .prologue
-                        .last()
-                        .context("empty probe frame")?
-                        .end_offset,
-                ))
+                .checked_add(u32::from(setup_end.end_offset))
                 .context("wrapped probe")?;
             ensure!(
-                pc == entry || pc == probe.subtract || pc >= end,
+                pc == entry
+                    || guard.is_some_and(|s| pc == s.setup)
+                    || pc == probe.subtract
+                    || pc >= end,
                 "split fixed probe"
             );
             b.instructions.partition_point(|l| l.rva < end)
-        } else if guard.is_some_and(|s| pc == s.setup) {
-            frame.prologue.len()
+        } else if let Some(split) = guard.filter(|s| pc == s.setup) {
+            frame.prologue.len() + usize::from(split.captured)
         } else if pc == entry {
             frame.body_start(b)
         } else {
@@ -693,7 +1126,7 @@ pub(super) fn verify(
             end = match (release, &shared) {
                 (Some(index), _) => index,
                 (_, Some(ends)) => ends[&pc],
-                _ => frame.epilogue(&code)?,
+                _ => return_prefix(frame, &code, slot_proof)?,
             };
         } else if last.flow == Flow::Trap {
             if verified_breakpoint(
@@ -761,7 +1194,7 @@ pub(super) fn verify(
                                 check_origins = true;
                                 continue;
                             }
-                            Some("rsp") => {
+                            Some("rsp" | "rbp") => {
                                 call_slots.insert(edge.from_rva);
                                 continue;
                             }
@@ -841,14 +1274,35 @@ pub(super) fn verify(
             .map(|l| Selected::new(l.rva, l.instruction.clone()))
             .collect();
         let mut accesses = if pc == entry {
+            check_origins |= homes::pushed_capture(&b.instructions[..start]).is_some();
             homes::argument_events(b, start)
         } else {
             Vec::new()
         };
+        let saved_copy = repeat
+            && frame.size() == 0
+            && frame.saved.is_empty()
+            && start == 0
+            && end + 1 == code.len()
+            && last.flow == Flow::Return
+            && register_saved_copy(&code[..end]);
         for (n, loc) in b.instructions.iter().enumerate().take(end).skip(start) {
+            if saved_copy {
+                continue;
+            }
+            if pending_pin.first() == Some(&loc.rva) {
+                // This exact load is certified separately from every local
+                // and home byte. It cannot seed initialization or a spill.
+                ensure!(
+                    relocated && matches!(check, ReadCheck::Relocated(_)),
+                    "unpaired return observation"
+                );
+                pending_pin = &pending_pin[1..];
+                continue;
+            }
             if pending_input == Some(loc.rva) {
                 ensure!(
-                    pc == entry
+                    (pc == entry || matches!(check, ReadCheck::Relocated(_)))
                         && frame.size() > 0
                         && matches!(loc.instruction.operands.as_slice(),
                     [Operand::Register{bits:64,..},Operand::Memory{displacement,..}] if *displacement==frame.size()),
@@ -867,9 +1321,14 @@ pub(super) fn verify(
             }
             if matches!(loc.instruction.mnemonic, "div" | "idiv") {
                 ensure!(
-                    dividend_prepared(&selected[..n], &loc.instruction),
+                    dividend_prepared(&selected[..n], &loc.instruction)
+                        || inherited_zero_high(g, b, n),
                     "unproven high half"
                 );
+            }
+            if slot_proof && homes::zero_index_lea(frame, &b.instructions[start..=n]).is_some() {
+                check_origins = true;
+                continue;
             }
             if matches!(
                 slots::memory_operand(&loc.instruction),
@@ -885,6 +1344,12 @@ pub(super) fn verify(
                             ReadCheck::Relocated(_) | ReadCheck::RelocatedDefinite(_)
                         ))
             ) {
+                if pin.is_some()
+                    && let Some(event) = return_pc::observers::constant_store(frame, b, n)
+                {
+                    accesses.push(event);
+                    continue;
+                }
                 indexed.insert(loc.rva);
                 let event = bounded_access(
                     index,
@@ -899,11 +1364,12 @@ pub(super) fn verify(
                     ),
                 )?;
                 indexed_homes_only &= opaque_home_store(&event);
+                private_array &= opaque_private_array(frame, &loc.instruction, &event);
                 accesses.push(event);
                 continue;
             }
             if call_slots.contains(&loc.rva) {
-                accesses.push(call_slot(frame, loc, 16)?);
+                accesses.push(verified_call(loc, 16)?);
                 continue;
             }
             // The relocation audit already matched every inline slot to
@@ -931,10 +1397,42 @@ pub(super) fn verify(
                 );
                 continue;
             }
+            if slot_proof
+                && probe.is_none()
+                && !repeat
+                && !processor
+                && g.exception.is_none()
+                && let Some(stores) = homes::outgoing_capture(frame, g, &b.instructions[n..end])
+            {
+                check_origins = true;
+                outgoing_stores.extend(stores);
+                continue;
+            }
+            if barrier_leaf && let Some(op) = slots::leaf_barrier(g, b, f, loc) {
+                accesses.push(op);
+                continue;
+            }
             if let Some(op) = access(frame, loc, 16, slot_proof)? {
                 accesses.push(op);
             }
         }
+        // Both instructions still passed the ordinary slot, register and
+        // encoding checks. Only the origin walk may omit the dead RBP value.
+        let start = if pc == entry
+            && slot_proof
+            && start == 2
+            && frame.saved == [5]
+            && frame.frame_pointer.is_none()
+            && frame.allocation == 32
+        {
+            a.map()
+                .lookup(entry)
+                .and_then(|row| row.unwind.as_ref())
+                .and_then(|u| homes::unused_aligned_rbp(g, u))
+                .unwrap_or(start)
+        } else {
+            start
+        };
         ensure!(start <= end, "split fixed frame");
         bodies.insert(pc, start..end);
         events.insert(pc, accesses);
@@ -948,10 +1446,11 @@ pub(super) fn verify(
                 && indirect_tails.is_empty()
                 && g.blocks
                     .iter()
-                    .all(|b| b.instructions.iter().enumerate().all(|(pos, l)| l
+                    .all(|b| b.instructions.iter().enumerate().all(|(pos, l)| (l
                         .instruction
                         .repeat_width()
                         .is_none()
+                        && l.instruction.scan_width().is_none())
                         || bodies[&b.begin_rva].contains(&pos))),
             "unverified repeat frame"
         );
@@ -962,6 +1461,7 @@ pub(super) fn verify(
         "indexed slot across processor access"
     );
     ensure!(pending_input.is_none(), "missing source return input");
+    ensure!(pending_pin.is_empty(), "missing pinned return input");
     ensure!(exits > 0, "no verified fixed exit");
     active_exits.extend(&breakpoints);
     frame.verify_restores(f, &blocks, &active_exits, &release_vectors)?;
@@ -972,13 +1472,88 @@ pub(super) fn verify(
         .filter(|c| c.blocker.is_none());
     let linked = witness.is_some();
     let mut paired_calls = vec![];
+    let mut choice_spans = BTreeMap::new();
+    let mut variable_spans = BTreeMap::new();
     let mut possible_reads = BTreeSet::new();
     let mut borrowed_inputs = 0u128;
+    // These direct entry loads already require the full caller extent.
+    // Collect before adding any normalized pointer views or inferred facts.
+    let entry_dwords = events
+        .get(&entry)
+        .into_iter()
+        .flatten()
+        .filter(|op| {
+            op.read
+                && !op.write
+                && !op.preserves_bytes
+                && matches!(op.bytes, 4 | 8)
+                && (40..=132).contains(&op.entry_offset)
+                && op.entry_offset % 8 == 0
+        })
+        .fold(0u128, |m, op| m | arguments::bytes(op.entry_offset - 40, 4));
+    let mut scratch_replay = false;
     let aliases = if homes::verify_guarded(frame, g, f, &events, &active_exits, guard)?
         || check_origins
     {
+        let borrowed_mask = &mut borrowed_inputs;
         let aliases =
-            match homes::resolve(a, frame, g, f, &bodies, Some((index, &mut borrowed_inputs))) {
+            match homes::resolve(a, frame, g, f, &bodies, Some((index, borrowed_mask, xmm)))
+                .or_else(|original| {
+                    // An incoming scalar can become a temporary buffer after its
+                    // last use. Start empty and track only explicit store bytes.
+                    if relocated
+                        && slot_proof
+                        && g.exception.is_none()
+                        && probe.is_none()
+                        && indexed.is_empty()
+                        && terminal_site.is_none()
+                        && tails.calls.is_empty()
+                        && pin.is_none()
+                        && paired_calls::closed_relocated(g, &indirect_tails, gs_cookie, scalar)
+                    {
+                        let extent = events
+                            .iter()
+                            .flat_map(|(&pc, ops)| ops.iter().map(move |op| (pc, op)))
+                            .filter(|&(pc, op)| scalar_overwrite(g, frame, pc, op))
+                            .fold(0, |m, (_, op)| {
+                                m | arguments::bytes(op.entry_offset - 40, op.bytes)
+                            });
+                        if extent != 0
+                            && let Ok(v) =
+                                homes::resolve_scratch(index, frame, g, f, &bodies, extent)
+                        {
+                            scratch_replay = true;
+                            return Ok(v);
+                        }
+                    }
+                    if scalar
+                        && matches!(check, ReadCheck::Relocated(_))
+                        && relocated
+                        && probe.is_none()
+                        && indexed.is_empty()
+                        && terminal_site.is_none()
+                        && tails.calls.is_empty()
+                        && g.blocks.iter().any(|b| {
+                            b.edges.iter().any(|e| {
+                                e.kind == EdgeKind::Taken
+                                    && e.target_rva == Some(i64::from(b.begin_rva))
+                            })
+                        })
+                        && paired_calls::closed_relocated(g, &indirect_tails, gs_cookie, scalar)
+                        && let Ok(v) = homes::resolve_copies(
+                            index,
+                            frame,
+                            g,
+                            f,
+                            &bodies,
+                            (&mut variable_spans, &mut paired_calls),
+                            linked,
+                        )
+                    {
+                        return Ok(v);
+                    }
+                    Err(original)
+                }) {
                 Ok(v) => v,
                 Err(original)
                     if matches!(
@@ -992,36 +1567,104 @@ pub(super) fn verify(
                         && indexed.is_empty()
                         && tails.calls.is_empty() =>
                 {
-                    homes::compose(index, frame, g, f, &bodies, &original).or_else(|e| {
-                        if !matches!(check, ReadCheck::Relocated(_))
-                            || !paired_calls::closed_relocated(g, &indirect_tails, gs_cookie)
-                        {
-                            return Err(e);
-                        }
-                        if homes::missing_read(&e)
-                            && indirect_tails.is_empty()
-                            && let Ok(v) = homes::resolve_paired(
+                    homes::compose(index, frame, g, f, &bodies, &original, slot_proof).or_else(
+                        |e| {
+                            if !matches!(check, ReadCheck::Relocated(_))
+                                || !paired_calls::closed_relocated(
+                                    g,
+                                    &indirect_tails,
+                                    gs_cookie,
+                                    scalar,
+                                )
+                            {
+                                return Err(e);
+                            }
+                            if homes::missing_read(&e)
+                                && indirect_tails.is_empty()
+                                && let Ok(v) = homes::resolve_paired(
+                                    index,
+                                    frame,
+                                    g,
+                                    f,
+                                    &bodies,
+                                    &mut paired_calls,
+                                    (linked, true, xmm),
+                                )
+                            {
+                                return Ok(v);
+                            }
+                            homes::resolve_opaque_relocated(
                                 index,
                                 frame,
                                 g,
                                 f,
                                 &bodies,
-                                &mut paired_calls,
-                                (linked, true),
+                                (&mut paired_calls, &mut choice_spans),
+                                (
+                                    linked,
+                                    homes::BarrierScope::Incoming(borrowed_mask),
+                                    pin,
+                                    entry_dwords,
+                                    scalar,
+                                ),
                             )
+                        },
+                    )?
+                }
+                // The probe is part of frame setup. No paired call
+                // obligation can rely on its effects or precede completion
+                // of the fixed allocation. Only retry pointer obligations:
+                // decoder, nested probe and frame failures remain fatal.
+                Err(original)
+                    if matches!(check, ReadCheck::Relocated(_))
+                        && relocated
+                        && terminal_site.is_none()
+                        && probe.is_some()
+                        && indexed.is_empty()
+                        && tails.calls.is_empty()
+                        && (original.is::<homes::LiveSpill>()
+                            || homes::probe_pointer_obligation(&original, frame))
+                        && paired_calls::closed_relocated(g, &indirect_tails, gs_cookie, false) =>
+                {
+                    let mut calls = vec![];
+                    let mut reads = BTreeMap::new();
+                    match homes::resolve_opaque_relocated(
+                        index,
+                        frame,
+                        g,
+                        f,
+                        &bodies,
+                        (&mut calls, &mut reads),
+                        (
+                            linked,
+                            if homes::probe_pointer_obligation(&original, frame) {
+                                homes::BarrierScope::ProbePointers
+                            } else {
+                                homes::BarrierScope::General
+                            },
+                            pin,
+                            entry_dwords,
+                            scalar,
+                        ),
+                    ) {
+                        Ok(views)
+                            if reads.is_empty()
+                                && !calls.is_empty()
+                                && pin.is_none()
+                                && g.exception.is_none()
+                                && probe.is_some_and(|p| post_probe_calls(g, frame, p, &calls)) =>
                         {
-                            return Ok(v);
+                            paired_calls = calls;
+                            views
                         }
-                        homes::resolve_opaque_relocated(
-                            index,
-                            frame,
-                            g,
-                            f,
-                            &bodies,
-                            (&mut paired_calls, &mut possible_reads),
-                            (linked, true),
-                        )
-                    })?
+                        Err(error) => {
+                            return Err(match error.downcast::<MixedRead>() {
+                                Ok(read) => original.context(read),
+                                Err(_) => original,
+                            });
+                        }
+                        _ => return Err(original),
+                    }
                 }
                 Err(_)
                     if matches!(check, ReadCheck::Relocated(_))
@@ -1031,14 +1674,14 @@ pub(super) fn verify(
                         && (if indexed.is_empty() {
                             !tails.calls.is_empty()
                         } else {
-                            indexed_homes_only && tails.calls.is_empty()
+                            (indexed_homes_only || private_array) && tails.calls.is_empty()
                         })
                         && tails.calls.iter().all(|t| {
                             t.open_successors.is_empty()
                                 && t.open_continuations.is_empty()
                                 && t.open_dispatches.is_empty()
                         })
-                        && paired_calls::closed_relocated(g, &indirect_tails, gs_cookie) =>
+                        && paired_calls::closed_relocated(g, &indirect_tails, gs_cookie, false) =>
                 {
                     homes::resolve_opaque_relocated(
                         index,
@@ -1046,8 +1689,14 @@ pub(super) fn verify(
                         g,
                         f,
                         &bodies,
-                        (&mut paired_calls, &mut possible_reads),
-                        (linked, true),
+                        (&mut paired_calls, &mut choice_spans),
+                        (
+                            linked,
+                            homes::BarrierScope::General,
+                            pin,
+                            entry_dwords,
+                            scalar,
+                        ),
                     )?
                 }
                 Err(original)
@@ -1066,7 +1715,7 @@ pub(super) fn verify(
                         f,
                         &bodies,
                         &mut paired_calls,
-                        (linked, false),
+                        (linked, false, xmm),
                     )
                     .map_err(|reason| if residual { reason } else { original })?
                 }
@@ -1086,8 +1735,33 @@ pub(super) fn verify(
                             && frame.home_restore(&view.instruction).is_none(),
                         "ambiguous alias restore"
                     );
-                    let op =
+                    let mut op =
                         access(frame, view, 16, slot_proof)?.context("unclassified stack alias")?;
+                    if let Some(&extra) = variable_spans.get(&loc.rva) {
+                        ensure!(
+                            op.bytes == 16 && !op.preserves_bytes && op.read != op.write,
+                            "unexpected copy effect"
+                        );
+                        op.bytes = op.bytes.checked_add(extra).context("copy width overflow")?;
+                        op.write = false;
+                        if op.read {
+                            choice_spans.insert(loc.rva, extra);
+                            possible_reads.insert(loc.rva);
+                        }
+                    } else if let Some(&extra) = choice_spans.get(&loc.rva) {
+                        ensure!(
+                            op.read != op.write && !op.preserves_bytes,
+                            "invalid choice access"
+                        );
+                        if op.write {
+                            ensure!(extra != 0, "missing choice store extent");
+                            op = indexed::event(frame, view, 0, u32::from(extra))?;
+                            variable_spans.insert(loc.rva, extra);
+                        } else {
+                            possible_reads.insert(loc.rva);
+                            op = choice_read(frame, op, extra)?;
+                        }
+                    }
                     let at = ops
                         .binary_search_by_key(&loc.rva, |x| x.source_rva)
                         .err()
@@ -1101,6 +1775,10 @@ pub(super) fn verify(
     } else {
         BTreeMap::new()
     };
+    ensure!(
+        outgoing_stores.iter().all(|pc| aliases.contains_key(pc)),
+        "unclassified outgoing store"
+    );
     allocate::fixed_stack(f, &blocks, 0, probe, &releases)?;
     // The 16-slot discovery window is never itself a binding contract.
     // Count writes too, since the caller must own all touched bytes.
@@ -1117,9 +1795,25 @@ pub(super) fn verify(
             ReadCheck::Relocated(_) | ReadCheck::RelocatedDefinite(_)
         ) {
             index.callers.relocated_contract(index, entry, mask)
+        } else if arguments {
+            index.callers.fixed_constant_contract(entry, mask)
         } else {
             index.callers.fixed_contract(entry, mask)
         };
+        // A switch can reveal additional direct callers only during frame
+        // replay. Recheck every site against the live inputs, retaining the
+        // original slot capacity even for bytes overwritten before any read.
+        if scratch_replay
+            && full.blocker == Some("unverified caller frame")
+            && let Some(need) = incoming_reads(g, f, &events, tails.mask | borrowed_inputs)
+            && need != mask
+            && need & !mask == 0
+            && let retry = index.callers.relocated_contract(index, entry, need)
+            && retry.blocker.is_none()
+            && retry.minimum_slots == full.minimum_slots
+        {
+            return retry;
+        }
         if full.blocker == Some("missing outgoing bytes")
             && g.exception.is_none()
             && let Some(need) = incoming_reads(g, f, &events, tails.mask | borrowed_inputs)
@@ -1177,6 +1871,28 @@ pub(super) fn verify(
             paired_args.clear()
         }
     }
+    // Relocated callers can have a proven allocation but incomplete
+    // definite writes. Keep this witness local to incoming reads. It
+    // cannot establish home slots, pointer effects or a tail contract.
+    let mut replayed_inputs = false;
+    if matches!(check, ReadCheck::Relocated(_))
+        && borrowed_inputs == 0
+        && tails.calls.is_empty()
+        && tails.mask == 0
+        && indexed.is_empty()
+        && probe.is_none()
+        && let Some(c) = &mut contract
+        && let Some(sites) = c.pair_replayed_reads(
+            mask,
+            events.iter().flat_map(|(&pc, ops)| {
+                ops.iter()
+                    .filter(move |op| !scalar_overwrite(g, frame, pc, op))
+            }),
+        )
+    {
+        paired_args = sites;
+        replayed_inputs = true;
+    }
     let mut abi_indirect = false;
     if matches!(check, ReadCheck::Relocated(_))
         && contract.as_ref().is_some_and(|c| {
@@ -1184,29 +1900,52 @@ pub(super) fn verify(
                 && c.callers.is_empty()
                 && c.tail_callers.is_empty()
         })
-        && index.callers.address_taken(entry)
+        && (index.callers.address_taken(entry)
+            || index.callers.stored_callback(entry)
+            || index.recovered_call(entry, mask))
         && borrowed_inputs == 0
         && indexed.is_empty()
-        && probe.is_none()
-        && paired_calls::closed_relocated(g, &indirect_tails, gs_cookie)
+        && probe.is_none_or(|p| {
+            index.callers.address_taken(entry)
+                && tails.mask == 0
+                && paired_calls.is_empty()
+                && choice_spans.is_empty()
+                && probed_inputs(g, frame, p, &events, mask)
+        })
+        && paired_calls::closed_relocated(g, &indirect_tails, gs_cookie, false)
     {
-        let mut ok = true;
-        let mut sites_in = BTreeSet::new();
-        for op in events.values().flatten().filter(|op| op.entry_offset >= 40) {
-            let end = op.entry_offset.checked_add(i32::from(op.bytes));
-            if !op.read || op.write || op.preserves_bytes || end.is_none_or(|e| e > 136) {
-                ok = false;
-                break;
-            }
-            sites_in.insert(op.source_rva);
-        }
-        if ok && !sites_in.is_empty() {
+        if let Some(sites_in) = indirect_reads(g, frame, &events, f)
+            && !sites_in.is_empty()
+        {
             paired_args.extend(sites_in);
             if let Some(c) = &mut contract {
                 c.blocker = None;
             }
             abi_indirect = true;
         }
+    }
+    if scalar
+        && matches!(check, ReadCheck::Relocated(_))
+        && let Some(c) = &mut contract
+    {
+        let _ = arguments::constant_arguments(a, c);
+    }
+    if arguments
+        && slot_proof
+        && mask != 0
+        && contract.as_ref().is_some_and(|c| {
+            matches!(
+                c.blocker,
+                Some(
+                    "missing outgoing bytes"
+                        | "unverified caller frame"
+                        | "alternate incoming transfer"
+                )
+            )
+        })
+        && let Some(verified) = index.callers.combined_contract(index, entry, mask)
+    {
+        contract = Some(verified);
     }
     if let Some(reason) = contract.as_ref().and_then(|c| c.blocker) {
         bail!("{reason}")
@@ -1228,7 +1967,21 @@ pub(super) fn verify(
                 }
                 ensure!(
                     if call_slots.contains(&op.source_rva) {
-                        call_slot(frame, &block.instructions[pos], argc)? == *op
+                        verified_call(&block.instructions[pos], argc)? == *op
+                    } else if pin.is_some()
+                        && let Some(event) = return_pc::observers::constant_store(frame, block, pos)
+                    {
+                        event == *op
+                    } else if let Some(&extra) = variable_spans.get(&op.source_rva) {
+                        let view = aliases
+                            .get(&op.source_rva)
+                            .context("missing variable access view")?;
+                        indexed::event(frame, view, 0, u32::from(extra))? == *op
+                    } else if let Some(&extra) = choice_spans.get(&op.source_rva) {
+                        let view = aliases.get(&op.source_rva).context("missing choice view")?;
+                        let low = access(frame, view, argc, slot_proof)?
+                            .context("missing choice read")?;
+                        choice_read(frame, low, extra)? == *op
                     } else if indexed.contains(&op.source_rva) {
                         bounded_access(
                             index,
@@ -1262,6 +2015,16 @@ pub(super) fn verify(
     // Annotate only after replaying the original byte footprint. Preserve
     // both events and never infer initialization from the RMW.
     let register_barriers = slots::proven_barriers(g, f);
+    let zero_updates = if matches!(check, ReadCheck::Relocated(_))
+        && events
+            .values()
+            .flatten()
+            .any(|op| op.read && op.write && (8..40).contains(&op.entry_offset))
+    {
+        slots::zero_updates(g, f)
+    } else {
+        BTreeSet::new()
+    };
     let mut constant_updates = BTreeSet::new();
     for block in &g.blocks {
         for op in events
@@ -1278,7 +2041,8 @@ pub(super) fn verify(
                 && op.read
                 && op.write
                 && (8..40).contains(&op.entry_offset)
-                && constant_update(&block.instructions[pos].instruction)
+                && (constant_update(&block.instructions[pos].instruction)
+                    || zero_updates.contains(&op.source_rva))
             {
                 constant_updates.insert(op.source_rva);
             }
@@ -1315,6 +2079,19 @@ pub(super) fn verify(
             "missing compact read witness"
         );
     }
+    // Only the outer fixed trace checks locked updates. Never carry
+    // callee read obligations through that relaxation. Local reads still
+    // pass atomic_trace below, including the path-sensitive alias check.
+    if scalar
+        && g.instructions().any(|l| {
+            l.instruction.modifier == Some("lock") && !slots::identity_barrier(&l.instruction)
+        })
+    {
+        ensure!(
+            paired_calls.iter().all(|read| read.opaque_barrier),
+            "residual callee read across atomic update"
+        );
+    }
     let args = BTreeMap::from([(entry, argc)]);
     let mut sites = BTreeSet::new();
     slots::check_reads(f, frame, &args, &events, &[], Some(&mut sites))?;
@@ -1331,7 +2108,9 @@ pub(super) fn verify(
         );
     }
     sites.extend(&paired_args);
-    sites.extend(&possible_reads);
+    // Only loads require a paired read witness. Variable stores have
+    // already been widened and contribute no definite writes.
+    sites.extend(possible_reads);
     if sites.is_empty() {
         return Ok((contract, vec![], vec![], paired_calls));
     }
@@ -1340,7 +2119,7 @@ pub(super) fn verify(
     let mut augmented = events.clone();
     let mut proven_writes = vec![];
     if paired_args.is_empty()
-        && possible_reads.is_empty()
+        && choice_spans.is_empty()
         && indexed.is_empty()
         && probe.is_none()
         && let Ok(writes) = outputs::recover_until(
@@ -1424,7 +2203,7 @@ pub(super) fn verify(
     ) {
         // Retry from the original observations. No facts from the failed
         // summary or a speculative caller can enter the new proof.
-        if !possible_reads.is_empty()
+        if !choice_spans.is_empty()
             || !paired_args.is_empty()
             || !indexed.is_empty()
             || probe.is_some()
@@ -1570,22 +2349,350 @@ pub(super) fn verify(
             c0.blocker != Some("public entry")
                 && (!c0.callers.is_empty()
                     || index.callers.address_taken(entry)
+                    || abi_indirect
                     || (mask == 0
                         && reads.iter().any(|op| op.entry_offset >= 8)
-                        && index.callers.restored_home(entry)))
+                        && (index.callers.restored_home(entry)
+                            // An exact callback field is independent entry
+                            // evidence only. Keep every home read paired.
+                            || (c0.blocker == Some("no independent direct caller")
+                                && c0.tail_callers.is_empty()
+                                && (index.callers.stored_callback(entry)
+                                    || index.recovered_call(entry, 0)))))
+                    || (mask == 0
+                        && (c0.blocker == Some("no independent direct caller")
+                            || (c0.blocker == Some("alternate incoming transfer")
+                                && constant_updates.is_empty()
+                                && index.callers.private_home_wrapper(entry)))
+                        && g.exception.is_none()
+                        && tails.calls.is_empty()
+                        && (home_outputs::covers(a, g, f, frame, &reads, &constant_updates)
+                            || home_outputs::paired_homes(
+                                g,
+                                f,
+                                frame,
+                                &reads,
+                                &constant_updates,
+                                &paired_calls,
+                                a.imports(),
+                            ))))
         };
     ensure!(
         reads.iter().all(|op| op.entry_offset < 0
             || ((linked || indirect_home)
                 && (8..40).contains(&op.entry_offset)
                 && (!op.write || constant_updates.contains(&op.source_rva)))
-            || ((linked || abi_indirect || indirect_home)
-                && !op.write
+            || ((linked || abi_indirect || indirect_home || replayed_inputs)
+                && (!op.write || abi_indirect)
                 && op.entry_offset >= 40
                 && paired_args.contains(&op.source_rva))),
         "uninitialized caller home slot"
     );
     Ok((contract, reads, proven_writes, paired_calls))
+}
+
+// MOV overwrites the addressed bytes without consuming them. Keep the
+// store in the fixed footprint and require the full incoming extent.
+// Only other reads can discharge the paired-byte obligation.
+fn scalar_overwrite(g: &cfg::Graph, frame: &Frame, block: u32, op: &Access) -> bool {
+    if !op.write || g.exception.is_some() {
+        return false;
+    }
+    let Ok(n) = g.blocks.binary_search_by_key(&block, |b| b.begin_rva) else {
+        return false;
+    };
+    let code = &g.blocks[n].instructions;
+    let Ok(j) = code.binary_search_by_key(&op.source_rva, |i| i.rva) else {
+        return false;
+    };
+    scalar_store(frame, &code[j].instruction, op)
+}
+
+fn scalar_store(frame: &Frame, i: &Decoded, op: &Access) -> bool {
+    if !op.write
+        || op.read
+        || op.preserves_bytes
+        || !matches!(op.bytes, 1 | 2 | 4)
+        || op.entry_offset < 40
+        || op.entry_offset > 136 - i32::from(op.bytes)
+    {
+        return false;
+    }
+    if i.flow != Flow::Next || i.mnemonic != "mov" || i.modifier.is_some() {
+        return false;
+    }
+    let [base_mem!(base, d, width), src] = i.operands.as_slice() else {
+        return false;
+    };
+    *width == op.bytes * 8
+        && frame.entry_base(base).and_then(|x| x.checked_add(*d)) == Some(op.entry_offset)
+        && (matches!(src, Operand::Immediate { .. })
+            || matches!(src,Operand::Register{bits,..} if bits==width))
+}
+
+// Only exact, aligned, scalar accesses can reuse a callback input.
+// A read-modify-write remains a paired read, including the flags.
+fn paired_update(frame: &Frame, i: &Decoded, at: i32, read: bool) -> bool {
+    let [mem, src] = i.operands.as_slice() else {
+        return false;
+    };
+    let offset = match mem {
+        base_mem!("rsp", d, 32) => d.checked_sub(frame.size()),
+        base_mem!("rbp", d, 32) => frame.frame_pointer.and_then(|base| base.checked_add(*d)),
+        _ => None,
+    };
+    (40..=132).contains(&at)
+        && at % 8 == 0
+        && offset == Some(at)
+        && i.flow == Flow::Next
+        && i.modifier.is_none()
+        && matches!(
+            (read, i.mnemonic, src),
+            (false, "mov", Operand::Register { bits: 32, .. })
+                | (true, "add", Operand::Immediate { .. })
+        )
+}
+
+// A smaller MOV may reuse the low bytes of an incoming argument.
+// Require the original, unindexed frame operand. The all-path check
+// below still has to establish a prior full-width read of this slot.
+fn narrow_update(frame: &Frame, i: &Decoded, op: &Access) -> bool {
+    let [mem, Operand::Register { bits, .. }] = i.operands.as_slice() else {
+        return false;
+    };
+    let offset = match mem {
+        base_mem!("rsp", d, w) if w == bits => d.checked_sub(frame.size()),
+        base_mem!("rbp", d, w) if w == bits => frame.frame_pointer.and_then(|b| b.checked_add(*d)),
+        _ => None,
+    };
+    !op.read
+        && op.write
+        && !op.preserves_bytes
+        && matches!(op.bytes, 1 | 2)
+        && *bits == op.bytes * 8
+        && (40..=128).contains(&op.entry_offset)
+        && op.entry_offset % 8 == 0
+        && offset == Some(op.entry_offset)
+        && i.flow == Flow::Next
+        && i.mnemonic == "mov"
+        && i.modifier.is_none()
+}
+
+// Only the probe continuation may enter the allocation sequence. No
+// backedge may bypass the checked size or repeat the subtraction.
+fn post_probe_calls(
+    g: &cfg::Graph,
+    frame: &Frame,
+    p: allocate::Probe,
+    calls: &[PairedCallRead],
+) -> bool {
+    let Some(end) = probed_body_start(g, frame, p) else {
+        return false;
+    };
+    calls
+        .iter()
+        .all(|c| c.opaque_barrier && c.callee_rva != 0 && c.call_rva >= end)
+        && g.edges()
+            .filter(|e| e.resolution == cfg::Resolution::Block)
+            .all(|e| {
+                e.target_rva.is_some_and(|to| {
+                    to >= i64::from(end)
+                        || (e.from_rva == p.call
+                            && to == i64::from(p.subtract)
+                            && e.kind == cfg::EdgeKind::Continuation)
+                })
+            })
+}
+
+fn probed_body_start(g: &cfg::Graph, frame: &Frame, probe: allocate::Probe) -> Option<u32> {
+    let end = frame
+        .prologue
+        .last()
+        .and_then(|c| g.range.begin_rva.checked_add(u32::from(c.end_offset)))?;
+    if frame.allocation != probe.bytes
+        || probe.bytes == 0
+        || probe.call >= probe.subtract
+        || probe.subtract >= end
+        || !g
+            .blocks
+            .get(1)
+            .is_some_and(|b| b.begin_rva == probe.subtract && b.end_rva >= end)
+    {
+        return None;
+    }
+    Some(end)
+}
+
+// A checked probe touches the new allocation below the caller. It does
+// not supply any incoming bytes. Pair only explicit reads after setup,
+// keeping the exact extent and the conditional ABI obligation.
+fn probed_inputs(
+    g: &cfg::Graph,
+    frame: &Frame,
+    probe: allocate::Probe,
+    events: &BTreeMap<u32, Vec<Access>>,
+    mask: u128,
+) -> bool {
+    let Some(end) = probed_body_start(g, frame, probe) else {
+        return false;
+    };
+    let mut reads = 0;
+    for op in events.values().flatten().filter(|op| op.entry_offset >= 40) {
+        if !op.read
+            || op.write
+            || op.preserves_bytes
+            || op.source_rva < end
+            || !matches!(op.bytes, 1 | 2 | 4 | 8)
+            || op.entry_offset > 136 - i32::from(op.bytes)
+        {
+            return false;
+        }
+        reads |= arguments::bytes(op.entry_offset - 40, op.bytes);
+    }
+    reads != 0 && reads == mask
+}
+
+// Keep the full extent obligation even when a loop updates an incoming
+// argument. A dword update normally requires an earlier matching read.
+// For a countdown, the ADD itself pairs the incoming read and write.
+// A higher aligned argument must already have been read on every path,
+// proving the extent without claiming the counter is initialized.
+// Wider stores still require the straight-line witness.
+fn indirect_reads(
+    g: &cfg::Graph,
+    frame: &Frame,
+    events: &BTreeMap<u32, Vec<Access>>,
+    f: &Function,
+) -> Option<BTreeSet<u32>> {
+    let mut updates = BTreeMap::new();
+    let mut sites = BTreeSet::new();
+    let mut counters = BTreeSet::new();
+    for (&pc, ops) in events {
+        let mut reads = BTreeMap::new();
+        for op in ops.iter().filter(|op| op.entry_offset >= 40) {
+            let start = op.entry_offset;
+            if op.preserves_bytes || op.bytes == 0 || start.checked_add(op.bytes.into())? > 136 {
+                return None;
+            }
+            if op.read && !op.write {
+                sites.insert(op.source_rva);
+                reads.insert((start, op.bytes), op.source_rva);
+                continue;
+            }
+            if op.write && matches!(op.bytes, 1 | 2 | 4) && start % 8 == 0 && g.exception.is_none()
+            {
+                let b = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+                let i = &b.instructions[b
+                    .instructions
+                    .binary_search_by_key(&op.source_rva, |l| l.rva)
+                    .ok()?]
+                .instruction;
+                if narrow_update(frame, i, op) {
+                    updates.insert(op.source_rva, arguments::bytes(start - 40, op.bytes));
+                    continue;
+                }
+                if op.bytes == 4 && paired_update(frame, i, start, op.read) {
+                    updates.insert(op.source_rva, arguments::bytes(start - 40, 4));
+                    if op.read
+                        && matches!(
+                            i.operands.last(),
+                            Some(Operand::Immediate {
+                                raw: 255,
+                                encoded_bits: 8,
+                                sign_extended: true
+                            })
+                        )
+                        && let [.., decrement, branch] = b.instructions.as_slice()
+                        && decrement.rva == op.source_rva
+                        && branch.instruction.flow == Flow::Conditional
+                        && matches!(branch.instruction.mnemonic, "jne" | "jnz")
+                        && branch
+                            .instruction
+                            .direct_target()
+                            .is_some_and(|to| to < i64::from(op.source_rva))
+                    {
+                        counters.insert(op.source_rva);
+                    }
+                    if op.read {
+                        sites.insert(op.source_rva);
+                    }
+                    continue;
+                }
+            }
+            if op.read
+                || !op.write
+                || !matches!(op.bytes, 4 | 8)
+                || start % 8 != 0
+                || g.exception.is_some()
+            {
+                return None;
+            }
+            let prior = reads.remove(&(start, op.bytes))?;
+            let block = g.blocks.iter().find(|b| b.begin_rva == pc)?;
+            let at = |rva| {
+                block
+                    .instructions
+                    .binary_search_by_key(&rva, |l| l.rva)
+                    .ok()
+            };
+            let (lo, hi) = (at(prior)?, at(op.source_rva)?);
+            let code = block.instructions.get(lo..=hi)?;
+            let load = &code.first()?.instruction;
+            let store = &code.last()?.instruction;
+            let disp = start.checked_add(frame.size())?;
+            if load.mnemonic != "mov"
+                || store.mnemonic != "mov"
+                || load.modifier.is_some()
+                || store.modifier.is_some()
+                || !matches!(load.operands.as_slice(), [Operand::Register {..}, base_mem!("rsp", d, bits)] if *d == disp && *bits == op.bytes * 8)
+                || !matches!(store.operands.as_slice(), [base_mem!("rsp", d, bits), Operand::Register {..}] if *d == disp && *bits == op.bytes * 8)
+                || !code.iter().all(|l| l.instruction.flow == Flow::Next)
+            {
+                return None;
+            }
+        }
+    }
+    if !updates.is_empty() {
+        let mut flow = Worklist::new(g.range.begin_rva, (0u128, 0u128), |old, new| {
+            let before = *old;
+            old.0 &= new.0;
+            old.1 &= new.1;
+            *old != before
+        });
+        let mut budget = cfg::MAX_INSTRUCTIONS * 8;
+        while let Some(pc) = flow.pop() {
+            let (mut read, mut full) = flow.state(pc);
+            let ops = events.get(&pc)?;
+            budget = budget.checked_sub(1 + ops.len())?;
+            for op in ops {
+                if let Some(mask) = updates.get(&op.source_rva)
+                    && mask & !(if op.bytes < 4 { full } else { read }) != 0
+                    && !(counters.contains(&op.source_rva)
+                        && read.leading_zeros() < mask.leading_zeros())
+                {
+                    return None;
+                }
+                if op.read
+                    && !op.write
+                    && op.entry_offset >= 40
+                    && op.entry_offset % 8 == 0
+                    && matches!(op.bytes, 4 | 8)
+                {
+                    if op.bytes == 4 {
+                        read |= arguments::bytes(op.entry_offset - 40, 4);
+                    }
+                    full |= arguments::bytes(op.entry_offset - 40, op.bytes);
+                }
+            }
+            for edge in f.blocks.get(&pc)?.exit.edges(None) {
+                flow.send(edge.rva, &(read, full));
+            }
+        }
+        if flow.len() != events.len() || !events.keys().all(|pc| flow.reached(*pc)) {
+            return None;
+        }
+    }
+    Some(sites)
 }
 
 /// Separate caller storage capacity from initialization. Only unconditional

@@ -3,6 +3,10 @@
 pub mod bounds;
 mod cookie;
 mod fh3;
+#[doc(hidden)]
+pub mod image_facts;
+pub use fh3::audit::{Fh3DescriptorReport, Fh3Member, Fh3MetadataReport, Fh3Table, Fh3Threshold};
+pub use fh3::identity::Fh3SourceIdentity;
 mod fh4;
 pub use fh4::{Catch, ScopeMap, TryRegion};
 mod discovery;
@@ -15,9 +19,15 @@ pub type CaseWalk<'a> = dyn Fn(&BTreeSet<u32>) -> Result<(Graph, BTreeSet<u32>)>
 /// A compiler may replay bounded dispatches before the final IP map check.
 pub type EhExpansion<'a> =
     dyn FnMut(&mut Graph, &BTreeSet<u32>, &BTreeSet<u32>, &CaseWalk<'_>) -> Result<()> + 'a;
+mod local_unwind;
+pub use local_unwind::group::CUnwindGroup;
 mod lsda;
-pub use lsda::{ExceptionTable, HandlerIndex, ProtectedRange};
+pub use lsda::{DispatchGuard, ExceptionTable, HandlerIndex, ProtectedRange};
 mod fragment;
+mod partial;
+mod split_chain;
+pub use partial::{PartialAnalysis, UnknownEffect};
+pub use split_chain::{MAX_CHAIN_DEPTH, MAX_SPLIT_ROWS};
 
 pub use discovery::{Candidate, Discovery, Evidence, Origin, Rejection};
 pub use discovery::{preserves_frame, region_step};
@@ -42,6 +52,8 @@ pub const SURVEY_INSTRUCTIONS: usize = 6 * MAX_INSTRUCTIONS;
 
 struct IndirectEntries {
     entries: BTreeSet<u32>,
+    guard_only: BTreeSet<u32>,
+    xfg: BTreeSet<u32>,
     stubs: BTreeSet<u32>,
 }
 
@@ -242,6 +254,19 @@ impl<'a> Analyzer<'a> {
         self.indirect_targets().entries.contains(&rva)
     }
 
+    /// A Guard CF entry marked for XFG. This identifies metadata only,
+    /// without certifying the function body or permission to move it.
+    pub fn has_xfg_prefix(&self, rva: u32) -> bool {
+        self.indirect_targets().xfg.contains(&rva)
+    }
+
+    /// Guard CF lists this target, with no export or loader pointer to it.
+    /// This is PE metadata only. It does not exclude references from code
+    /// or permit moving the original indirect target.
+    pub fn is_guard_table_only(&self, rva: u32) -> bool {
+        self.indirect_targets().guard_only.contains(&rva)
+    }
+
     /// DIR64 pointers to possible rel32 stubs in executable gaps. A pointer
     /// alone proves neither the stub boundary nor its destination.
     pub fn indirect_jump_stubs(&self) -> &BTreeSet<u32> {
@@ -252,20 +277,28 @@ impl<'a> Analyzer<'a> {
         self.indirect_entries.get_or_init(|| {
             let mut stubs = BTreeSet::new();
             let mut set: BTreeSet<u32> = self.map.exports.keys().copied().collect();
-            if let Some(cf) = self.pe.guard_cf_functions() {
-                set.extend(cf);
-            }
+            let (mut guard_only, xfg) = self.pe.guard_cf_functions().unwrap_or_default();
+            set.extend(guard_only.iter().copied());
+            guard_only.retain(|rva| {
+                !self.map.exports.contains_key(rva) && *rva != self.map.headers.entry_rva
+            });
             if let Ok(fields) = self.loader_fields() {
                 let base = self.map.headers.preferred_base;
                 for (slot, width) in fields {
-                    if width != 8 || self.map.headers.section(slot).is_none_or(|s| s.executable) {
+                    if width != 8 {
+                        guard_only.clear();
                         continue;
                     }
                     let Ok(bytes) = self.pe.read(slot, 8) else {
+                        guard_only.clear();
                         continue;
                     };
                     let va = u64::from_le_bytes(bytes.try_into().unwrap());
                     if let Some(target) = va.checked_sub(base).and_then(|v| u32::try_from(v).ok()) {
+                        guard_only.remove(&target);
+                        if self.map.headers.section(slot).is_none_or(|s| s.executable) {
+                            continue;
+                        }
                         match self.map.lookup(target) {
                             Some(row) if row.range.begin_rva == target => {
                                 set.insert(target);
@@ -277,9 +310,13 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                 }
+            } else {
+                guard_only.clear();
             }
             IndirectEntries {
                 entries: set,
+                guard_only,
+                xfg,
                 stubs,
             }
         })
@@ -327,8 +364,27 @@ impl<'a> Analyzer<'a> {
     /// Read only bounded tables in the owning RX interval. Never expose
     /// executable bytes to unbounded scans or metadata readers.
     pub fn inline_slots(&self, g: &Graph, p: bounds::Proof) -> Option<Vec<u32>> {
-        if !(1..=16384).contains(&p.slots) || !p.table.is_multiple_of(4) {
+        if !(1..=16384).contains(&p.slots) {
             return None;
+        }
+        // x64 allows a packed dword load. An unaligned table needs the
+        // actual guarded image load and an exact boundary immediately
+        // following its terminating jump. Never infer it from raw words.
+        if !p.table.is_multiple_of(4) {
+            let load = p.image_load?;
+            if p.branch.is_none()
+                || p.remap.is_some()
+                || !g.unvisited.iter().any(|gap| gap.begin_rva == p.table)
+                || !g.blocks.iter().any(|b| {
+                    b.end_rva == p.table
+                        && b.instructions
+                            .last()
+                            .is_some_and(|l| l.instruction.flow == Flow::Jump)
+                        && b.instructions.iter().any(|l| l.rva == load)
+                })
+            {
+                return None;
+            }
         }
         let words = p.table.checked_add((4 * p.slots) as u32)?;
         let end = words.checked_add(p.remap.map_or(0, |(_, n)| n))?;
@@ -377,6 +433,12 @@ impl<'a> Analyzer<'a> {
     /// File-backed executable bytes, bounded by a half-open RVA interval.
     pub fn code_bytes(&self, begin: u32, end: u32) -> Result<&'a [u8]> {
         self.pe.code(begin, end)
+    }
+
+    /// File-backed code in a section marked readable, executable and
+    /// non-writable. This is an on-disk check, not a runtime guarantee.
+    pub fn rx_code_bytes(&self, begin: u32, end: u32) -> Option<&'a [u8]> {
+        self.pe.rx_bytes(begin, end)
     }
 
     /// Loader-patched fields, indexed by start RVA with byte widths.
@@ -532,6 +594,66 @@ impl<'a> Analyzer<'a> {
         self.check_spans(graph, extended, preserve, &BTreeMap::new())
     }
 
+    /// Keep dead C cleanup copies in their original slots. A validated C
+    /// table supplies all the exceptional edges. This does not add a root,
+    /// relax generic padding, or contribute any initialization facts.
+    pub fn preserved_c_gaps(&self, g: &Graph, table: &ExceptionTable) -> Result<u32> {
+        let info = g.exception.as_ref().context("missing C owner")?;
+        let h = info.handler.as_ref().context("missing C handler")?;
+        let entry = g.range.begin_rva;
+        anyhow::ensure!(
+            g.origin == Origin::Runtime
+                && info.parents.is_empty()
+                && h.owner_rva == entry
+                && table.matches_c_handler(h)
+                && !table.ranges.is_empty()
+                && g.issues.is_empty()
+                && !g.unvisited.is_empty()
+                && !g
+                    .edges()
+                    .any(|e| e.resolution == Resolution::Indirect && e.kind != EdgeKind::Call),
+            "open C control flow"
+        );
+        let u = self
+            .map
+            .lookup(entry)
+            .and_then(|r| r.unwind.as_ref())
+            .context("missing C unwind")?;
+        let mut slots = u.codes.iter().filter_map(|c| match c.op {
+            crate::unwind::Operation::Allocate { bytes } => Some(bytes),
+            _ => None,
+        });
+        let allocation = slots.next().context("missing C allocation")?;
+        anyhow::ensure!(
+            slots.next().is_none()
+                && u.chain.is_none()
+                && u.codes.iter().all(|c| match c.op {
+                    crate::unwind::Operation::Save { offset, .. }
+                    | crate::unwind::Operation::SaveXmm { offset, .. } => offset >= allocation,
+                    crate::unwind::Operation::MachineFrame { .. } => false,
+                    _ => true,
+                }),
+            "ambiguous C frame"
+        );
+        for site in &table.ranges {
+            if let Some(offset) = site.landing_offset {
+                let target = entry.checked_add(offset).context("C landing overflow")?;
+                anyhow::ensure!(
+                    g.blocks
+                        .binary_search_by_key(&target, |b| b.begin_rva)
+                        .is_ok(),
+                    "missing C landing"
+                );
+            }
+        }
+        self.check_span_window(
+            (g.range, &g.blocks, &g.unvisited),
+            true,
+            true,
+            &BTreeMap::new(),
+            Some(allocation),
+        )
+    }
     pub fn preserved_dispatch_bytes(
         &self,
         g: &Graph,
@@ -570,6 +692,36 @@ impl<'a> Analyzer<'a> {
         scopes: &ScopeMap,
         proofs: &BTreeMap<u32, bounds::Proof>,
     ) -> Result<u32> {
+        self.check_eh_gaps(g, scopes, proofs, None)
+    }
+
+    /// Only a verified handler owner can certify a final table threshold.
+    /// Generic scope maps keep the strict no-interior-states rule.
+    pub fn preserved_handler_gaps(
+        &self,
+        g: &Graph,
+        handler: &SourceHandler,
+        proofs: &BTreeMap<u32, bounds::Proof>,
+    ) -> Result<u32> {
+        let terminal = match &handler.fh3 {
+            Some(m)
+                if handler.scopes.regions.is_empty() && handler.scopes.continuations.is_empty() =>
+            {
+                m.terminal_table(self, g)
+            }
+            Some(_) => None,
+            None => self.fh4_terminal_table(g, handler),
+        };
+        self.check_eh_gaps(g, &handler.scopes, proofs, terminal)
+    }
+
+    fn check_eh_gaps(
+        &self,
+        g: &Graph,
+        scopes: &ScopeMap,
+        proofs: &BTreeMap<u32, bounds::Proof>,
+        terminal: Option<(u32, bounds::Proof)>,
+    ) -> Result<u32> {
         let states = scopes
             .contributions
             .get(&g.range.begin_rva)
@@ -580,7 +732,16 @@ impl<'a> Analyzer<'a> {
             anyhow::ensure!(
                 lo < hi
                     && scopes.continuations.range(lo..hi).next().is_none()
-                    && states.range(lo + 1..hi).next().is_none(),
+                    && states.range(lo + 1..hi).all(|(&pc, state)| {
+                        // An IP map may end at the first word of a
+                        // proved terminal table. Require the same proof
+                        // from the structural replay before preserving it.
+                        state == &Some(0)
+                            && states.last_key_value().is_some_and(|(&last, _)| last == pc)
+                            && terminal.is_some_and(|(block, p)| {
+                                p.table == pc && proofs.get(&block) == Some(&p)
+                            })
+                    }),
                 "FH4 target inside gap"
             );
         }
@@ -594,13 +755,31 @@ impl<'a> Analyzer<'a> {
         preserve: bool,
         tables: &BTreeMap<u32, u32>,
     ) -> Result<u32> {
+        self.check_span_window(
+            (graph.range, &graph.blocks, &graph.unvisited),
+            extended,
+            preserve,
+            tables,
+            None,
+        )
+    }
+
+    fn check_span_window(
+        &self,
+        (range, blocks, spans): (CodeRange, &[Block], &[Span]),
+        extended: bool,
+        preserve: bool,
+        tables: &BTreeMap<u32, u32>,
+        c_allocation: Option<u32>,
+    ) -> Result<u32> {
+        let mut earlier = BTreeSet::new();
         let mut total = 0;
-        for span in &graph.unvisited {
+        for span in spans {
             let lo = span.begin_rva;
             let hi = span.end_rva;
             anyhow::ensure!(
-                lo > graph.range.begin_rva
-                    && (hi < graph.range.end_rva || (extended && hi == graph.range.end_rva))
+                lo > range.begin_rva
+                    && (hi < range.end_rva || (extended && hi == range.end_rva))
                     && lo < hi
                     && (if extended {
                         hi - lo <= 255 || tables.range(lo..hi).next().is_some()
@@ -609,11 +788,10 @@ impl<'a> Analyzer<'a> {
                     }),
                 "unclassified gap"
             );
-            let prior = graph
-                .blocks
+            let prior = blocks
                 .binary_search_by_key(&lo, |b| b.end_rva)
                 .map_err(|_| anyhow::anyhow!("missing pre-gap block"))?;
-            let last = graph.blocks[prior]
+            let last = blocks[prior]
                 .instructions
                 .last()
                 .context("empty pre-gap block")?;
@@ -621,7 +799,7 @@ impl<'a> Analyzer<'a> {
             // independently bounded table suffix can follow it here.
             let trap_table = preserve
                 && extended
-                && hi == graph.range.end_rva
+                && hi == range.end_rva
                 && last.instruction.flow == Flow::Trap
                 && last.instruction.mnemonic == "int3"
                 && last.instruction.len == 1
@@ -630,11 +808,8 @@ impl<'a> Analyzer<'a> {
                     .next_back()
                     .is_some_and(|(_, &end)| end == hi);
             anyhow::ensure!(
-                (graph
-                    .blocks
-                    .get(prior + 1)
-                    .is_some_and(|b| b.begin_rva == hi)
-                    || (extended && hi == graph.range.end_rva && prior + 1 == graph.blocks.len()))
+                (blocks.get(prior + 1).is_some_and(|b| b.begin_rva == hi)
+                    || (extended && hi == range.end_rva && prior + 1 == blocks.len()))
                     && (trap_table
                         || matches!(last.instruction.flow, Flow::Jump | Flow::Return)
                         || (extended
@@ -649,7 +824,13 @@ impl<'a> Analyzer<'a> {
                     base >= cursor
                         && end <= hi
                         && base - cursor <= 15
-                        && (base == cursor || canonical_nops(self.pe.code(cursor, base)?)),
+                        && (base == cursor
+                            || canonical_nops(self.pe.code(cursor, base)?)
+                            || (preserve
+                                && extended
+                                && cursor == lo
+                                && matches!(last.instruction.flow, Flow::Jump | Flow::Return)
+                                && inline_break(self.pe.code(cursor, base)?, base))),
                     "overlapping or unaligned inline table"
                 );
                 cursor = end;
@@ -660,13 +841,57 @@ impl<'a> Analyzer<'a> {
             }
             anyhow::ensure!(hi - cursor <= 255, "unclassified gap");
             let bytes = self.pe.code(cursor, hi)?;
+            if let Some(allocation) = c_allocation
+                && cursor == lo
+                && hi < range.end_rva
+                && last.instruction.flow == Flow::Jump
+                && last.instruction.direct_target().is_some()
+                && !self.discovery()?.gap_edge_in(lo, hi)
+                && self
+                    .indirect_targets()
+                    .entries
+                    .range(lo..hi)
+                    .next()
+                    .is_none()
+                && c_cleanup_gap(blocks, bytes, lo, allocation, &earlier)
+            {
+                earlier.insert(lo);
+                total += hi - lo;
+                continue;
+            }
+            // A private return clone is code, never consumable NOP space.
+            // Require a terminating predecessor, no independent entry and
+            // the same position-independent restore sequence as that exit.
+            if preserve
+                && extended
+                && cursor == lo
+                && hi < range.end_rva
+                && tables.is_empty()
+                && c_allocation.is_none()
+                && last.instruction.flow == Flow::Return
+                && vector_return_clone(&blocks[prior].instructions, bytes, lo).is_some()
+                && !self.discovery()?.gap_edge_in(lo, hi)
+                && self
+                    .indirect_targets()
+                    .entries
+                    .range(lo..hi)
+                    .next()
+                    .is_none()
+            {
+                total += hi - lo;
+                continue;
+            }
             let retained_breaks = preserve
                 && matches!(last.instruction.flow, Flow::Jump | Flow::Return)
                 && bytes.iter().all(|&byte| byte == 0xcc);
             anyhow::ensure!(
                 retained_breaks
                     || canonical_nops(bytes)
-                    || (preserve && hi.is_multiple_of(16) && long_nop_alignment(bytes)),
+                    || (preserve && hi.is_multiple_of(16) && long_nop_alignment(bytes))
+                    || (preserve
+                        && hi < range.end_rva
+                        && matches!(last.instruction.flow, Flow::Jump | Flow::Return)
+                        && padded_nop_run(bytes)),
                 "non-alignment bytes"
             );
             total += hi - lo;
@@ -947,6 +1172,12 @@ impl<'a> Analyzer<'a> {
     /// Retry a single runtime entry with exact-slot effects. Newly decoded
     /// calls never become witnesses for a different function or a sibling.
     pub fn relocation_graph(&self, entry: u32) -> Result<Graph> {
+        self.relocation_graph_with_cases(entry, &BTreeSet::new())
+    }
+
+    /// Decode additional in-range leaders for switch replay. The caller
+    /// must validate the table, incoming edges and final set of leaders.
+    pub fn relocation_graph_with_cases(&self, entry: u32, cases: &BTreeSet<u32>) -> Result<Graph> {
         let row = self
             .map
             .lookup(entry)
@@ -968,11 +1199,18 @@ impl<'a> Analyzer<'a> {
             unvisited: vec![],
         };
         let bytes = self.pe.code(entry, row.range.end_rva)?;
+        anyhow::ensure!(
+            cases.len() <= 65536
+                && cases
+                    .iter()
+                    .all(|&pc| (entry..row.range.end_rva).contains(&pc)),
+            "invalid slot case"
+        );
         graph.walk(
             bytes,
             &self.map,
             Some(index),
-            &BTreeSet::new(),
+            cases,
             SURVEY_INSTRUCTIONS,
             x64::decode_slot,
         );
@@ -1156,12 +1394,197 @@ fn trap_sequence(mut bytes: &[u8], mut at: u32) -> Option<Vec<u32>> {
     Some(pcs)
 }
 
+// A compiler may leave an unused scalar result path between aligned exits.
+// Decode and reproduce the entire path. Only the result in volatile XMM0
+// can differ from the preceding exit, with no new address or stack inputs.
+fn vector_return_clone(prior: &[Located], bytes: &[u8], lo: u32) -> Option<()> {
+    use x64::Operand::{Immediate, Memory, Register};
+    let pad = (lo.checked_next_multiple_of(16)? - lo) as usize;
+    if pad == 0 || !padded_nop_run(bytes.get(..pad)?) {
+        return None;
+    }
+    let mut rest = bytes.get(pad..)?;
+    let op = x64::decode_typed(rest, 0).ok()?;
+    if op.mnemonic != "vaddss"
+        || op.modifier.is_some()
+        || op.operands.len() != 3
+        || !op.operands.iter().all(|arg| {
+            matches!(
+                arg,
+                Register {
+                    name: "xmm0",
+                    bits: 128
+                }
+            )
+        })
+    {
+        return None;
+    }
+    let enc = x64::encode::encode(&op).ok()?;
+    if enc.bytes.len() != usize::from(op.len) || enc.field.is_some() {
+        return None;
+    }
+    rest = rest.strip_prefix(enc.bytes.as_slice())?;
+    let [before @ .., adjust, ret] = prior else {
+        return None;
+    };
+    if adjust.instruction.mnemonic != "add"
+        || !matches!(
+            adjust.instruction.operands.as_slice(),
+            [
+                Register {
+                    name: "rsp",
+                    bits: 64
+                },
+                Immediate {
+                    raw: 1..=0x7fff_ffff,
+                    ..
+                }
+            ]
+        )
+        || ret.instruction.mnemonic != "ret"
+        || !ret.instruction.operands.is_empty()
+    {
+        return None;
+    }
+    let saved = before
+        .iter()
+        .rev()
+        .take_while(|l| {
+            let i = &l.instruction;
+            i.mnemonic == "vmovdqa"
+                && matches!(
+                    i.operands.as_slice(),
+                    [
+                        Register { bits: 128, .. },
+                        Memory {
+                            bits: 128,
+                            base: Some("rsp"),
+                            index: None,
+                            segment: None,
+                            address_bits: 64,
+                            ..
+                        }
+                    ]
+                )
+        })
+        .count();
+    if saved == 0 {
+        return None;
+    }
+    for loc in &prior[before.len() - saved..] {
+        let i = x64::decode_typed(rest, 0).ok()?;
+        if i != loc.instruction || i.modifier.is_some() {
+            return None;
+        }
+        let enc = x64::encode::encode(&i).ok()?;
+        if enc.bytes.len() != usize::from(i.len) {
+            return None;
+        }
+        rest = rest.strip_prefix(enc.bytes.as_slice())?;
+    }
+    padded_nop_run(rest).then_some(())
+}
+
+// MSVC sometimes emits a second loop update or a redundant jump
+// after an unconditional branch. The source and copy must contain
+// the same complete instructions. Accept only a private dword update,
+// a local direct jump or the two together. A backward jump to another
+// gap must land on the start of an already checked sequence.
+fn c_cleanup_gap(
+    blocks: &[Block],
+    mut bytes: &[u8],
+    mut pc: u32,
+    allocation: u32,
+    earlier: &BTreeSet<u32>,
+) -> bool {
+    use x64::Operand::{Immediate, Memory, Register};
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let mut ops = Vec::new();
+    while !bytes.is_empty() {
+        let Ok(i) = x64::decode_typed(bytes, pc) else {
+            return false;
+        };
+        if i.modifier.is_some() || i.len == 0 {
+            return false;
+        }
+        let Ok(enc) = x64::encode::encode(&i) else {
+            return false;
+        };
+        if enc.bytes.len() != usize::from(i.len) || !bytes.starts_with(&enc.bytes) {
+            return false;
+        }
+        pc += u32::from(i.len);
+        bytes = &bytes[usize::from(i.len)..];
+        if i.flow == Flow::Jump && i.mnemonic == "jmp" && bytes.is_empty() {
+            let Some(t) = i.direct_target().and_then(|t| u32::try_from(t).ok()) else {
+                return false;
+            };
+            let pos = blocks.partition_point(|b| b.end_rva <= t);
+            if !earlier.contains(&t)
+                && !blocks
+                    .get(pos)
+                    .is_some_and(|b| b.instructions.binary_search_by_key(&t, |l| l.rva).is_ok())
+            {
+                return false;
+            }
+            if ops.is_empty() {
+                return true;
+            }
+            break;
+        }
+        if i.flow != Flow::Next || ops.len() >= 3 {
+            return false;
+        }
+        ops.push(i);
+    }
+    let [load, change, store] = ops.as_slice() else {
+        return false;
+    };
+    let [
+        dst @ Register { name, bits: 32 },
+        src @ Memory {
+            base: Some("rsp"),
+            index: None,
+            segment: None,
+            address_bits: 64,
+            bits: 32,
+            displacement,
+            ..
+        },
+    ] = load.operands.as_slice()
+    else {
+        return false;
+    };
+    load.mnemonic == "mov"
+        && store.mnemonic == "mov"
+        && x64::integer_view(name, 32).is_some_and(|(r, _)| matches!(r,0..=2|8..=11))
+        && *displacement >= 32
+        && displacement % 4 == 0
+        && (*displacement as u32) + 4 <= allocation
+        && store.operands.as_slice() == [*src, *dst]
+        && match (change.mnemonic, change.operands.as_slice()) {
+            ("inc" | "dec", [r]) | ("add" | "sub", [r, Immediate { .. }]) => r == dst,
+            _ => false,
+        }
+}
+
 // MSVC can use two or three operand-size prefixes on a long NOP.
 // Limit recognition to the full zero-displacement SIB form, optionally
 // preceded by a separately verified NOP. Never strip prefixes from code.
 fn long_nop_alignment(bytes: &[u8]) -> bool {
     if bytes.len() > 15 {
         return false;
+    }
+    // A single 12..=15 byte NOP can end an aligned runtime row.
+    // Require one complete canonical zero-displacement tile.
+    if let Some(prefix) = bytes.strip_suffix(&[0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0])
+        && (4..=7).contains(&prefix.len())
+        && prefix.iter().all(|b| *b == 0x66)
+    {
+        return true;
     }
     let Some(prefix) = bytes.strip_suffix(&[0x66, 0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0]) else {
         return false;
@@ -1173,6 +1596,40 @@ fn long_nop_alignment(bytes: &[u8]) -> bool {
 #[cfg(test)]
 #[path = "../../../../tests/unit/core/cfg_fh4_alignment.rs"]
 mod fh4_alignment_tests;
+
+// Older x64 toolchains tile interior alignment with repeated operand-size
+// prefixes. Recognize only complete, bounded NOP tiles in unreachable spans.
+// These bytes are preserved verbatim, never treated as decoded instructions.
+fn padded_nop_run(mut bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 31 {
+        return false;
+    }
+    while !bytes.is_empty() {
+        let n = bytes.iter().take_while(|&&b| b == 0x66).count();
+        let tail = &bytes[n..];
+        let width = match tail {
+            [0x90, ..] if n <= 3 => 1,
+            [0x0f, 0x1f, 0, ..] if n <= 1 => 3,
+            [0x0f, 0x1f, 0x40, 0, ..] if n <= 1 => 4,
+            [0x0f, 0x1f, 0x44, 0, 0, ..] if n <= 1 => 5,
+            [0x0f, 0x1f, 0x80, 0, 0, 0, 0, ..] if n <= 1 => 7,
+            [0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, ..] if n <= 7 => 8,
+            _ => return false,
+        };
+        bytes = &tail[width..];
+    }
+    true
+}
+
+// A retained breakpoint can separate a terminator from an inline
+// switch table. Require the exact NOP fill to the first aligned dword.
+// The caller excludes incoming references to the entire gap.
+fn inline_break(bytes: &[u8], base: u32) -> bool {
+    let Some(fill) = bytes.strip_prefix(&[0xcc]) else {
+        return false;
+    };
+    base.is_multiple_of(4) && fill.len() < 4 && (fill.is_empty() || canonical_nops(fill))
+}
 
 fn canonical_nops(mut bytes: &[u8]) -> bool {
     if bytes.is_empty() {
@@ -1405,3 +1862,35 @@ impl Graph {
 #[cfg(test)]
 #[path = "../../../../tests/unit/core/cfg_padding.rs"]
 mod padding_tests;
+
+#[cfg(test)]
+#[test]
+fn isolated_vector_exit_requires_exact_restores() {
+    let mut bytes = vec![0x66, 0x0f, 0x1f, 0x44, 0, 0, 0xc5, 0xfa, 0x58, 0xc0];
+    let suffix = [
+        0xc5, 0xf9, 0x6f, 0x7c, 0x24, 0x30, 0xc5, 0xf9, 0x6f, 0x74, 0x24, 0x20, 0x48, 0x83, 0xc4,
+        0x68, 0xc3,
+    ];
+    bytes.extend(suffix);
+    bytes.extend([0x66, 0x66, 0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0]);
+    let mut prior = Vec::new();
+    let mut offset = 0;
+    while offset < suffix.len() {
+        let rva = 0x1009 + offset as u32;
+        let instruction = x64::decode_typed(&suffix[offset..], rva).unwrap();
+        offset += usize::from(instruction.len);
+        prior.push(Located { rva, instruction });
+    }
+    assert_eq!(vector_return_clone(&prior, &bytes, 0x101a), Some(()));
+    for k in [0, 6, 9, 15, 21, 25, 26, 37] {
+        let mut changed = bytes.clone();
+        changed[k] ^= 1;
+        assert_eq!(
+            vector_return_clone(&prior, &changed, 0x101a),
+            None,
+            "byte {k}"
+        );
+    }
+    assert_eq!(vector_return_clone(&prior[..3], &bytes, 0x101a), None);
+    assert_eq!(vector_return_clone(&prior, &bytes, 0x101b), None);
+}

@@ -96,7 +96,7 @@ fn emit_with_symbols(name: &str, body: &Independent, symbols: &[(u32, &str)], ou
             };
             writeln!(out, ".long {symbol} - . - 4").unwrap();
         }
-        if prologue
+        while prologue
             .peek()
             .is_some_and(|p| u32::from(p.end_offset) == end)
         {
@@ -110,6 +110,13 @@ fn emit_with_symbols(name: &str, body: &Independent, symbols: &[(u32, &str)], ou
                 }
                 Operation::SaveXmm { register, offset } => {
                     writeln!(out, ".seh_savexmm xmm{register},{offset}")
+                }
+                Operation::Save { register, offset } => {
+                    writeln!(
+                        out,
+                        ".seh_savereg {},{offset}",
+                        register_name(register).unwrap()
+                    )
                 }
                 _ => panic!("unsupported frame"),
             }
@@ -681,7 +688,9 @@ mod prefetch;
 mod stack_mix;
 
 mod frame_memory;
+mod home_calls;
 mod instructions;
+mod leaf_barrier;
 mod read_proof;
 mod simd;
 
@@ -691,7 +700,9 @@ mod conditional;
 
 mod zstd;
 
+mod doubles;
 mod external;
+mod implicit_strings;
 
 mod origins;
 
@@ -755,6 +766,24 @@ fn memory_equivalence_keeps_unknown_bytes_and_aliases() {
     }
 }
 
+mod cross_calls;
+mod cross_indirect;
+mod differential;
+#[path = "../common/functions.rs"]
+mod functions;
+mod partial;
+
+const HOME_READER: &str = r#"
+.globl read_home
+.seh_proc read_home
+read_home:
+.seh_endprologue
+mov %cl,10(%rsp)
+mov 8(%rsp),%rax
+ret
+.seh_endproc
+"#;
+
 #[test]
 fn native_home_bytes_survive_a_partial_store() {
     use volcanica::codegen::framed::CallerIndex;
@@ -775,16 +804,7 @@ add $40,%rsp
 ret
 .seh_endproc
 "#;
-    let reader = r#"
-.globl read_home
-.seh_proc read_home
-read_home:
-.seh_endprologue
-mov %cl,10(%rsp)
-mov 8(%rsp),%rax
-ret
-.seh_endproc
-"#;
+    let reader = HOME_READER;
     fs::write(dir.join("seed.s"), format!("{wrapper}{reader}")).unwrap();
     fs::write(
         dir.join("check.c"),

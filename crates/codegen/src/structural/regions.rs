@@ -3,9 +3,171 @@
 //! selection, caller inference or the independent dispatch proof.
 use super::*;
 use std::sync::Mutex;
+use volcanica_core::cfg::{MAX_CHAIN_DEPTH, MAX_SPLIT_ROWS};
 
 #[derive(Default)]
 pub(super) struct CleanupIndex(Mutex<BTreeMap<u32, BTreeMap<u32, u8>>>);
+
+// Index immediate children once. Key by the parent start, but compare
+// the complete descriptor during traversal so a stale end or xdata RVA
+// invalidates the group instead of silently dropping a child.
+#[derive(Default)]
+pub(super) struct ChainIndex(BTreeMap<u32, Vec<(RuntimeFunction, RuntimeFunction)>>);
+
+impl ChainIndex {
+    fn collect(&self, primary: RuntimeFunction) -> Result<Vec<RuntimeFunction>> {
+        let mut rows = vec![primary];
+        let mut depths = [0usize; MAX_SPLIT_ROWS];
+        let mut next = 0;
+        while next < rows.len() {
+            let parent = rows[next];
+            if let Some(children) = self.0.get(&parent.begin_rva) {
+                for &(link, child) in children {
+                    ensure!(
+                        link == parent
+                            && child.begin_rva >= parent.end_rva
+                            && child.end_rva > child.begin_rva
+                            && rows.len() < MAX_SPLIT_ROWS
+                            && depths[next] < MAX_CHAIN_DEPTH,
+                        "invalid split chain link"
+                    );
+                    depths[rows.len()] = depths[next] + 1;
+                    rows.push(child);
+                }
+            }
+            next += 1;
+        }
+        rows.sort_unstable_by_key(|r| r.begin_rva);
+        ensure!(
+            primary.begin_rva < primary.end_rva
+                && rows.windows(2).all(|p| p[0].end_rva <= p[1].begin_rva)
+                && rows.windows(2).any(|p| p[0].end_rva < p[1].begin_rva),
+            "expected disjoint runtime rows"
+        );
+        Ok(rows)
+    }
+}
+
+impl<'data> Image<'_, 'data> {
+    fn chain_index(&self) -> &ChainIndex {
+        self.chains.get_or_init(|| {
+            let mut index = ChainIndex::default();
+            for f in &self.analyzer.map().functions {
+                if let Some(parent) = f.unwind.as_ref().and_then(|u| u.chain) {
+                    index
+                        .0
+                        .entry(parent.begin_rva)
+                        .or_default()
+                        .push((parent, f.range));
+                }
+            }
+            index
+        })
+    }
+
+    pub(crate) fn has_split_chain_candidate(&self, primary: RuntimeFunction) -> bool {
+        let index = self.chain_index();
+        index.0.contains_key(&primary.begin_rva) && index.collect(primary).is_ok()
+    }
+
+    pub(crate) fn split_chain_rows(
+        &self,
+        primary: RuntimeFunction,
+    ) -> Result<Vec<RuntimeFunction>> {
+        let rows = self.chain_index().collect(primary)?;
+        let a = self.analyzer;
+        let root = a
+            .map()
+            .lookup(primary.begin_rva)
+            .and_then(|f| f.unwind.as_ref())
+            .context("missing split primary")?;
+        for (n, &row) in rows.iter().enumerate() {
+            let member = a.map().lookup(row.begin_rva).context("missing split row")?;
+            let u = member.unwind.as_ref().context("missing split unwind")?;
+            ensure!(
+                member.range == row
+                    && !self.findings.contains(&row.begin_rva)
+                    && u.version == root.version
+                    && (u.handler_rva.is_none() || n == 0)
+                    && match u.chain {
+                        None => n == 0,
+                        Some(parent) => rows[..n].contains(&parent),
+                    },
+                "invalid split chain membership"
+            );
+            let end = a.split_unwind_end(row)?;
+            ensure!(
+                !self
+                    .fields
+                    .range(row.unwind_rva.saturating_sub(7)..end)
+                    .any(|(&p, &width)| p + width > row.unwind_rva),
+                "relocated split unwind"
+            );
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn split_chain_layout(
+        &self,
+        rows: &[RuntimeFunction],
+    ) -> Result<(StructuralIr<'data>, BTreeSet<u32>)> {
+        let primary = *rows.first().context("empty split chain")?;
+        ensure!(
+            self.split_chain_rows(primary)? == rows,
+            "incomplete split chain"
+        );
+        let (graph, resumes) = self.analyzer.split_chain_slots(rows)?;
+        verify_split_spans(&graph, rows)?;
+        // split_unwind_end verified the complete primary descriptor.
+        // Carry its identity through the ordinary v2 prologue checks.
+        let handler = self
+            .analyzer
+            .map()
+            .lookup(primary.begin_rva)
+            .and_then(|f| f.unwind.as_ref())
+            .and_then(|u| u.handler_rva);
+        let layout = self.runtime_layout(
+            rows,
+            graph,
+            &resumes,
+            (handler, Landings::Relocated),
+            None,
+            BTreeMap::new(),
+        )?;
+        Ok((layout, resumes))
+    }
+}
+
+// The graph range is only an envelope. Every byte consumed by the slot
+// encoder, including retained alignment, must belong to exactly one row.
+// Do not turn the intervening image bytes into alignment or a new root.
+fn verify_split_spans(graph: &Graph, rows: &[RuntimeFunction]) -> Result<()> {
+    let mut blocks = graph.blocks.iter().peekable();
+    let mut gaps = graph.unvisited.iter().peekable();
+    for row in rows {
+        let mut pc = row.begin_rva;
+        ensure!(
+            blocks.peek().is_some_and(|b| b.begin_rva == pc),
+            "missing split row leader"
+        );
+        while pc < row.end_rva {
+            let end = if let Some(b) = blocks.next_if(|b| b.begin_rva == pc) {
+                b.end_rva
+            } else if let Some(g) = gaps.next_if(|g| g.begin_rva == pc) {
+                g.end_rva
+            } else {
+                bail!("missing split bytes");
+            };
+            ensure!(pc < end && end <= row.end_rva, "split span crosses row");
+            pc = end;
+        }
+    }
+    ensure!(
+        blocks.next().is_none() && gaps.next().is_none(),
+        "unowned split bytes"
+    );
+    Ok(())
+}
 
 struct Partition {
     starts: BTreeSet<u32>,
@@ -636,7 +798,7 @@ impl Image<'_, '_> {
                 };
                 sites.push(format!("{:#x} {reason}", last.rva));
             }
-            bail!("open dispatch in disconnected owner: {}", sites.join(", "));
+            bail!(UnresolvedSwitches(sites));
         }
         let tables = proofs.values().map(|p| p.table).collect();
         let p = self.partition_code(graph, Some(&tables))?;
@@ -729,3 +891,7 @@ impl Image<'_, '_> {
         Ok(p.detached)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/codegen/structural_regions.rs"]
+mod tests;

@@ -361,12 +361,21 @@ pub(super) fn stack_adjustment(i: &Decoded) -> Option<i64> {
     }
 }
 
-/// Only for a byte-verified helper and a uniquely reached SUB RSP,RAX.
+/// Only for a byte-verified helper and a uniquely reached stack subtraction.
 #[derive(Clone, Copy)]
 pub(super) struct Probe {
     pub call: u32,
     pub subtract: u32,
     pub bytes: u32,
+}
+
+// Some compilers repeat the probe size as a signed immediate. The
+// register and immediate forms must subtract exactly the verified size.
+pub(super) fn probe_subtraction(i: &Decoded, bytes: u32) -> bool {
+    i.mnemonic == "sub"
+        && i.modifier.is_none()
+        && (i.operands == [reg("rsp", 64), reg("rax", 64)]
+            || stack_adjustment(i) == Some(-i64::from(bytes)))
 }
 
 pub(super) fn delta(
@@ -385,12 +394,7 @@ pub(super) fn delta(
         return Ok(amount);
     }
     if let Some(p) = probe.filter(|p| p.subtract == pc) {
-        ensure!(
-            i.mnemonic == "sub"
-                && i.operands == [reg("rsp", 64), reg("rax", 64)]
-                && i.modifier.is_none(),
-            "changed probe subtraction"
-        );
+        ensure!(probe_subtraction(i, p.bytes), "changed probe subtraction");
         return Ok(-i64::from(p.bytes));
     }
     match (i.mnemonic, i.operands.as_slice()) {
@@ -433,21 +437,59 @@ pub(super) fn verify_fixed_sequence(
     probe: Option<Probe>,
     release: Option<(u32, i64)>,
 ) -> Result<()> {
+    compare_sequence(src, code, probe, release, false)
+}
+
+/// Compare a frame-based restore symbolically in a source-pinned row.
+/// RBP is inherited from this row's physical unwind owner. No numeric
+/// stack delta or frame fact may be exported from this equality check.
+pub(super) fn verify_source_sequence(
+    src: &volcanica_core::cfg::Block,
+    code: &[Selected],
+    rbp: bool,
+) -> Result<()> {
+    compare_sequence(src, code, None, None, rbp)
+}
+
+fn compare_sequence(
+    src: &volcanica_core::cfg::Block,
+    code: &[Selected],
+    probe: Option<Probe>,
+    release: Option<(u32, i64)>,
+    rbp: bool,
+) -> Result<()> {
+    let stack_effect = |i: &Decoded, pc| -> Result<Option<(u32, Option<i64>, Option<Operand>)>> {
+        if rbp
+            && i.mnemonic == "lea"
+            && i.flow == Flow::Next
+            && i.modifier.is_none()
+            && let [
+                Register {
+                    name: "rsp",
+                    bits: 64,
+                },
+                mem @ Memory {
+                    base: Some("rbp"),
+                    index: None,
+                    segment: None,
+                    address_bits: 64,
+                    ..
+                },
+            ] = i.operands.as_slice()
+        {
+            return Ok(Some((pc, None, Some(*mem))));
+        }
+        let d = delta(i, pc, probe, release)?;
+        let mix = stack_xor(i);
+        Ok((d != 0 || mix).then(|| (pc, Some(d), mix.then(|| i.operands[0]))))
+    };
     let mut expected = Vec::new();
     for loc in &src.instructions {
-        let d = delta(&loc.instruction, loc.rva, probe, release)?;
-        let mix = stack_xor(&loc.instruction);
-        if d != 0 || mix {
-            expected.push((loc.rva, d, mix.then(|| loc.instruction.operands[0])));
-        }
+        expected.extend(stack_effect(&loc.instruction, loc.rva)?);
     }
     let mut actual = Vec::new();
     for s in code {
-        let d = delta(&s.inst, s.sources[0], probe, release)?;
-        let mix = stack_xor(&s.inst);
-        if d != 0 || mix {
-            actual.push((s.sources[0], d, mix.then(|| s.inst.operands[0])));
-        }
+        actual.extend(stack_effect(&s.inst, s.sources[0])?);
     }
     ensure!(expected == actual, "changed RSP sequence");
     Ok(())
@@ -494,20 +536,75 @@ pub(super) fn fixed_stack(
     probe: Option<Probe>,
     releases: &BTreeMap<u32, i64>,
 ) -> Result<BTreeMap<u32, i64>> {
+    walk_stack(f, blocks, inherited, |s, _| {
+        delta(
+            &s.inst,
+            s.sources[0],
+            probe,
+            releases
+                .get_key_value(&s.sources[0])
+                .map(|(&pc, &amount)| (pc, amount)),
+        )
+    })
+}
+
+pub(super) fn rbp_release(i: &Decoded) -> Option<i32> {
+    match (i.mnemonic, i.operands.as_slice()) {
+        (
+            "lea",
+            [
+                Register {
+                    name: "rsp",
+                    bits: 64,
+                },
+                Memory {
+                    base: Some("rbp"),
+                    index: None,
+                    segment: None,
+                    address_bits: 64,
+                    bits: 0,
+                    displacement,
+                    ..
+                },
+            ],
+        ) if i.modifier.is_none() && i.flow == Flow::Next => Some(*displacement),
+        _ => None,
+    }
+}
+
+/// Only called after validating the return suffix and comparing both
+/// streams. LEA is an absolute restore relative to the established RBP.
+pub(super) fn frame_stack(
+    f: &Function,
+    blocks: &BTreeMap<u32, Vec<Selected>>,
+    frame: &framed::Frame,
+) -> Result<BTreeMap<u32, i64>> {
+    let fp = i64::from(frame.frame_pointer.context("missing frame pointer")?);
+    let alloc = i64::from(frame.allocation);
+    let saved = 8 * frame.saved.len() as i64;
+    walk_stack(f, blocks, 0, |s, sp| {
+        if let Some(disp) = rbp_release(&s.inst) {
+            ensure!(
+                sp == -alloc - saved && fp + i64::from(disp) == -saved,
+                "inconsistent RBP release"
+            );
+            return Ok(alloc);
+        }
+        delta(&s.inst, s.sources[0], None, None)
+    })
+}
+
+fn walk_stack(
+    f: &Function,
+    blocks: &BTreeMap<u32, Vec<Selected>>,
+    inherited: i64,
+    effect: impl Fn(&Selected, i64) -> Result<i64>,
+) -> Result<BTreeMap<u32, i64>> {
     let mut exits = BTreeMap::new();
     let mut pending = VecDeque::from([(f.range.begin_rva, 0i64)]);
     while let Some((at, mut sp)) = pending.pop_front() {
         for s in &blocks[&at] {
-            sp = sp
-                .checked_add(delta(
-                    &s.inst,
-                    s.sources[0],
-                    probe,
-                    releases
-                        .get_key_value(&s.sources[0])
-                        .map(|(&pc, &amount)| (pc, amount)),
-                )?)
-                .context("RSP overflow")?;
+            sp = sp.checked_add(effect(s, sp)?).context("RSP overflow")?;
         }
         if let Some(other) = exits.insert(at, sp) {
             ensure!(other == sp, "incompatible RSP deltas at {at:#x}");

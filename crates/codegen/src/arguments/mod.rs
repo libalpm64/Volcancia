@@ -8,7 +8,9 @@ use std::collections::VecDeque;
 type Mask = u128;
 pub(super) mod binding;
 mod context;
+mod home_calls;
 mod incoming;
+pub(super) use incoming::{positive_adjustments, rbp_setup};
 mod landings;
 mod outgoing;
 pub(super) mod switches;
@@ -112,12 +114,56 @@ pub struct CallerIndex<'a, 'image> {
     // Preserve the original target for consumers that require an
     // immediate edge. Only byte-mask contracts follow these relays.
     relays: BTreeMap<u32, BTreeSet<u32>>,
+    // Defer rebuilding switch and chained layouts until an unbound
+    // relocated function needs evidence for its incoming slots.
+    home_candidates: BTreeSet<u32>,
+    home_calls: std::sync::OnceLock<BTreeMap<u32, home_calls::Evidence>>,
     materialized: BTreeSet<u32>,
+    // Object-field addresses discovered in a proven leaf initializer are
+    // only witnesses for conditional ABI pairing, never direct call sites.
+    stored_callbacks: BTreeSet<u32>,
     alternate: BTreeSet<u32>,
     transfers: BTreeMap<u32, Vec<(u32, u32)>>,
 }
 
 impl<'a, 'image> CallerIndex<'a, 'image> {
+    pub(super) fn stored_callback(&self, entry: u32) -> bool {
+        self.stored_callbacks.contains(&entry)
+    }
+    pub(super) fn sole_transfer(&self, entry: u32) -> Option<(u32, u32)> {
+        let mut found = match self.transfers.get(&entry).map(Vec::as_slice) {
+            None => None,
+            Some([edge]) => Some(*edge),
+            _ => return None,
+        };
+        // Generic decoding can stop at the first BND branch. Only the
+        // exact, independently checked comparator can supply that edge.
+        // Do not turn this evidence into an ordinary argument contract.
+        for f in &self.image.map().functions {
+            let row = f.range;
+            if row.begin_rva.checked_add(33) != Some(row.end_rva)
+                || !self.image.matches_code(row.begin_rva, &[0x48, 0x3b, 0x0d])
+                || !self.image.matches_code(row.begin_rva + 7, &[0xf2])
+            {
+                continue;
+            }
+            let pc = row.end_rva - 5;
+            if self.image.cookie_failure_jump(row.begin_rva) != Some(pc) {
+                continue;
+            }
+            let code = self.image.code_bytes(pc, row.end_rva).ok()?;
+            let jump = volcanica_x64::decode_typed(code, pc).ok()?;
+            if jump.direct_target() == Some(i64::from(entry)) {
+                let edge = (row.begin_rva, pc);
+                if found.is_some_and(|other| other != edge) {
+                    return None;
+                }
+                found = Some(edge);
+            }
+        }
+        found
+    }
+
     pub fn build(image: &'a Analyzer<'image>) -> Result<Self> {
         Self::with_layout(image, &crate::structural::Image::new(image)?)
     }
@@ -131,7 +177,10 @@ impl<'a, 'image> CallerIndex<'a, 'image> {
             verified: BTreeMap::new(),
             sites: BTreeMap::new(),
             relays: BTreeMap::new(),
+            home_candidates: Default::default(),
+            home_calls: Default::default(),
             materialized: BTreeSet::new(),
+            stored_callbacks: BTreeSet::new(),
             alternate: BTreeSet::new(),
             transfers: BTreeMap::new(),
         };
@@ -161,6 +210,11 @@ impl<'a, 'image> CallerIndex<'a, 'image> {
             // An independently decoded address materialization is evidence
             // for conditional ABI pairing only. It never binds a call site.
             if g.origin == cfg::Origin::Runtime && g.issues.is_empty() {
+                for block in &g.blocks {
+                    if let Some(fields) = binding::stored_callbacks(image, &g, block) {
+                        index.stored_callbacks.extend(fields);
+                    }
+                }
                 for loc in g.instructions() {
                     if let Some(target) = binding::materialized_entry(loc)
                         && target != owner
@@ -180,6 +234,67 @@ impl<'a, 'image> CallerIndex<'a, 'image> {
                         }
                     }
                 }
+            }
+            if g.origin == cfg::Origin::LeafCandidate
+                && g.issues.is_empty()
+                && g.unvisited.is_empty()
+                && g.exception.is_none()
+                && inferred.get(&owner).is_some_and(|c| {
+                    c.evidence.contains(&cfg::Evidence::DirectCall)
+                        || c.evidence.contains(&cfg::Evidence::DirectJump)
+                })
+            {
+                for block in &g.blocks {
+                    index
+                        .stored_callbacks
+                        .extend(binding::leaf_fields(image, block));
+                }
+            }
+            // A row-local walk can stop before the case that installs a
+            // callback. Only the joined, replayed switch may expose it.
+            if g.origin == cfg::Origin::Runtime
+                && !g.unvisited.is_empty()
+                && g.edges()
+                    .any(|e| e.resolution == Resolution::Indirect && e.kind == EdgeKind::Jump)
+                && let Some(parent) = image
+                    .map()
+                    .lookup(owner)
+                    .and_then(|r| r.unwind.as_ref()?.chain)
+                && parent.end_rva == owner
+            {
+                let mut rows = vec![parent];
+                while let Some(child) = image.map().lookup(rows.last().unwrap().end_rva)
+                    && child.range.begin_rva == rows.last().unwrap().end_rva
+                    && child
+                        .unwind
+                        .as_ref()
+                        .is_some_and(|u| u.chain == Some(parent))
+                    && rows.len() < 16
+                {
+                    rows.push(child.range);
+                }
+                if let Ok((body, _)) = layout.joined_image_layout(&rows) {
+                    let joined = body.graph();
+                    for block in &joined.blocks {
+                        if let Some(target) = binding::case_field(joined, block)
+                            && image
+                                .map()
+                                .lookup(target)
+                                .is_some_and(|r| r.range.begin_rva == target)
+                        {
+                            index.stored_callbacks.insert(target);
+                        }
+                    }
+                }
+            }
+            if g.origin == cfg::Origin::Runtime
+                && !g.unvisited.is_empty()
+                && let Some(u) = image.map().lookup(owner).and_then(|r| r.unwind.as_ref())
+                && ((g.exception.is_some() && u.chain.is_some())
+                    || g.edges()
+                        .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect))
+            {
+                index.home_candidates.insert(owner);
             }
             let mut calls = Vec::new();
             for e in g.edges() {
@@ -695,9 +810,51 @@ pub(super) fn fixed_probe(a: &Analyzer<'_>, g: &cfg::Graph) -> Result<u32> {
     // Fixed emission also checks the exact unwind operations and slots.
     probe_setup(a, g, true)
 }
+
+fn aliased_fixed_probe(a: &Analyzer<'_>, g: &cfg::Graph) -> Option<u32> {
+    let row = a.map().lookup(g.range.begin_rva)?;
+    let u = row.unwind.as_ref()?;
+    if u.handler_rva.is_none() {
+        return homes::aliased_probe(g, u);
+    }
+    // An ordinary GS handler can include its cookie initialization in
+    // SizeOfProlog. Validate the setup up to the allocation, then require
+    // the original handler and exact cookie load, mix and slot store.
+    let mut physical = u.clone();
+    physical.prologue_size = u.codes.first()?.end_offset;
+    if physical.prologue_size >= u.prologue_size {
+        return None;
+    }
+    physical.handler_rva = None;
+    physical.exception_handler = false;
+    physical.termination_handler = false;
+    let bytes = homes::aliased_probe(g, &physical)?;
+    let probe = allocate::Probe {
+        bytes,
+        call: g.blocks.first()?.instructions.last()?.rva,
+        subtract: g.blocks.get(1)?.begin_rva,
+    };
+    super::joined::cookie_frame(a, g, u, Some(probe)).ok()?;
+    Some(bytes)
+}
+
 fn probe_setup(a: &Analyzer<'_>, g: &cfg::Graph, allow_prefix: bool) -> Result<u32> {
+    probe_setup_at(a, g, allow_prefix, 0)
+}
+
+// The caller must also prove the entry split and its two successors.
+pub(super) fn guarded_probe(a: &Analyzer<'_>, g: &cfg::Graph) -> Result<u32> {
+    probe_setup_at(a, g, true, 1)
+}
+
+fn probe_setup_at(
+    a: &Analyzer<'_>,
+    g: &cfg::Graph,
+    allow_prefix: bool,
+    start: usize,
+) -> Result<u32> {
     use Operand::*;
-    let first = g.blocks.first().context("empty probe frame")?;
+    let first = g.blocks.get(start).context("empty probe frame")?;
     let (call, setup) = first
         .instructions
         .split_last()
@@ -736,6 +893,11 @@ fn probe_setup(a: &Analyzer<'_>, g: &cfg::Graph, allow_prefix: bool) -> Result<u
                                 base_mem!("rsp", _, _)
                             ]
                         ))) => {}
+            _ if start == 0 && allow_prefix && size.is_none() => {
+                size = aliased_fixed_probe(a, g);
+                ensure!(size.is_some(), "unexpected probe setup");
+                break;
+            }
             _ => bail!("unexpected probe setup"),
         }
     }
@@ -747,22 +909,32 @@ fn probe_setup(a: &Analyzer<'_>, g: &cfg::Graph, allow_prefix: bool) -> Result<u
     // Import-free incremental links may interpose a checked direct-jump
     // stub. Match the complete helper body but preserve the actual call.
     let target = a.forwarding_end(target)?;
-    // push rcx/rax, touch each page down from the caller stack with OR 0,
-    // touch the final page, then pop rax/rcx and return.
-    const PROBE: &[u8] = &[
-        0x51, 0x50, 0x48, 0x3d, 0, 0x10, 0, 0, 0x48, 0x8d, 0x4c, 0x24, 0x18, 0x72, 0x19, 0x48,
-        0x81, 0xe9, 0, 0x10, 0, 0, 0x48, 0x83, 0x09, 0, 0x48, 0x2d, 0, 0x10, 0, 0, 0x48, 0x3d, 0,
-        0x10, 0, 0, 0x77, 0xe7, 0x48, 0x29, 0xc1, 0x48, 0x83, 0x09, 0, 0x58, 0x59, 0xc3,
-    ];
-    // A stack probe may have no runtime record. Validate every byte in
-    // executable file data without promoting it to a discovered function.
-    // LLVM compiler-rt probes with TEST instead of an OR read-modify-write.
-    // Preserve the actual helper and its return site in either case.
-    const READ_PROBE: &[u8] = &[
-        0x51, 0x50, 0x48, 0x3d, 0, 0x10, 0, 0, 0x48, 0x8d, 0x4c, 0x24, 0x18, 0x72, 0x18, 0x48,
-        0x81, 0xe9, 0, 0x10, 0, 0, 0x48, 0x85, 0x09, 0x48, 0x2d, 0, 0x10, 0, 0, 0x48, 0x3d, 0,
-        0x10, 0, 0, 0x77, 0xe8, 0x48, 0x29, 0xc1, 0x48, 0x85, 0x09, 0x58, 0x59, 0xc3,
-    ];
+    checked_probe_body(a, target)?;
+    let next = first.end_rva;
+    let bytes = size.context("missing probe size")?;
+    ensure!(
+        g.blocks.get(start + 1).is_some_and(|b| b.begin_rva == next
+            && b.instructions
+                .first()
+                .is_some_and(|i| allocate::probe_subtraction(&i.instruction, bytes)
+                    && (allow_prefix
+                        || matches!(
+                            i.instruction.operands.last(),
+                            Some(Register { name: "rax", .. })
+                        ))))
+            && g.edges()
+                .filter(|e| e.target_rva == Some(i64::from(next)))
+                .all(|e| e.from_rva == call.rva && e.kind == EdgeKind::Continuation),
+        "alternate stack probe continuation"
+    );
+    Ok(bytes)
+}
+
+fn outgoing(a: &Analyzer<'_>, g: &cfg::Graph) -> Result<(u32, CallStates)> {
+    analyze_outgoing(a, g, None, false)
+}
+
+pub(super) fn limit_probe_len(a: &Analyzer<'_>, target: u32) -> Option<usize> {
     // Win64 stack-limit variant. Saves R10/R11, clamps underflow,
     // checks GS:[0x10], touches each intervening page and restores both
     // scratch registers. Preserve the helper and its exact call boundary.
@@ -785,33 +957,36 @@ fn probe_setup(a: &Analyzer<'_>, g: &cfg::Graph, allow_prefix: bool) -> Result<u
         0x4d, 0x3b, 0xd3, 0xf2, 0x75, 0xef, 0x4c, 0x8b, 0x14, 0x24, 0x4c, 0x8b, 0x5c, 0x24, 0x08,
         0x48, 0x83, 0xc4, 0x10, 0xf2, 0xc3,
     ];
+    [LIMIT_PROBE, BND_LIMIT_PROBE]
+        .into_iter()
+        .find(|code| a.matches_code(target, code))
+        .map(<[u8]>::len)
+}
+
+fn checked_probe_body(a: &Analyzer<'_>, target: u32) -> Result<()> {
+    // push rcx/rax, touch each page down from the caller stack with OR 0,
+    // touch the final page, then pop rax/rcx and return.
+    const PROBE: &[u8] = &[
+        0x51, 0x50, 0x48, 0x3d, 0, 0x10, 0, 0, 0x48, 0x8d, 0x4c, 0x24, 0x18, 0x72, 0x19, 0x48,
+        0x81, 0xe9, 0, 0x10, 0, 0, 0x48, 0x83, 0x09, 0, 0x48, 0x2d, 0, 0x10, 0, 0, 0x48, 0x3d, 0,
+        0x10, 0, 0, 0x77, 0xe7, 0x48, 0x29, 0xc1, 0x48, 0x83, 0x09, 0, 0x58, 0x59, 0xc3,
+    ];
+    // A stack probe may have no runtime record. Validate every byte in
+    // executable file data without promoting it to a discovered function.
+    // LLVM compiler-rt probes with TEST instead of an OR read-modify-write.
+    // Preserve the actual helper and its return site in either case.
+    const READ_PROBE: &[u8] = &[
+        0x51, 0x50, 0x48, 0x3d, 0, 0x10, 0, 0, 0x48, 0x8d, 0x4c, 0x24, 0x18, 0x72, 0x18, 0x48,
+        0x81, 0xe9, 0, 0x10, 0, 0, 0x48, 0x85, 0x09, 0x48, 0x2d, 0, 0x10, 0, 0, 0x48, 0x3d, 0,
+        0x10, 0, 0, 0x77, 0xe8, 0x48, 0x29, 0xc1, 0x48, 0x85, 0x09, 0x58, 0x59, 0xc3,
+    ];
     ensure!(
         a.matches_code(target, PROBE)
             || a.matches_code(target, READ_PROBE)
-            || a.matches_code(target, LIMIT_PROBE)
-            || a.matches_code(target, BND_LIMIT_PROBE),
+            || limit_probe_len(a, target).is_some(),
         "unknown stack probe"
     );
-    let next = first.end_rva;
-    ensure!(
-        g.blocks.get(1).is_some_and(|b| b.begin_rva == next
-            && b.instructions
-                .first()
-                .is_some_and(|i| i.instruction.mnemonic == "sub"
-                    && matches!(
-                        i.instruction.operands.as_slice(),
-                        [Register { name: "rsp", .. }, Register { name: "rax", .. }]
-                    )))
-            && g.edges()
-                .filter(|e| e.target_rva == Some(i64::from(next)))
-                .all(|e| e.from_rva == call.rva && e.kind == EdgeKind::Continuation),
-        "alternate stack probe continuation"
-    );
-    size.context("missing probe size")
-}
-
-fn outgoing(a: &Analyzer<'_>, g: &cfg::Graph) -> Result<(u32, CallStates)> {
-    analyze_outgoing(a, g, None, false)
+    Ok(())
 }
 
 fn analyze_outgoing(
@@ -888,6 +1063,107 @@ fn outgoing_in_frame(
     frame: Frame,
     body_start: u32,
 ) -> Result<(u32, CallStates)> {
+    replay_outgoing(g, landing, frame, body_start, None)
+}
+
+// Preserve the original index and every selected product. For a missing
+// argument, replay direct callers with the additional constant transfer.
+// Publish no evidence until all missing sites pass the same frame and
+// all-path checks, with the original byte requirement and capacity.
+pub(super) fn constant_arguments(a: &Analyzer<'_>, contract: &mut StackContract) -> Option<()> {
+    if contract.blocker != Some("missing outgoing bytes") || !contract.tail_callers.is_empty() {
+        return None;
+    }
+    let mut budget = cfg::MAX_INSTRUCTIONS;
+    let mut pending = BTreeMap::<u32, Vec<&CallerEvidence>>::new();
+    for s in &contract.callers {
+        if s.blocker.is_none() && s.missing.is_empty() {
+            continue;
+        }
+        if s.blocker != Some("missing outgoing bytes")
+            || s.missing.is_empty()
+            || s.handler_rva.is_some()
+            || s.via_stub.is_some()
+            || s.target_definition.is_some()
+        {
+            return None;
+        }
+        pending.entry(s.caller_rva).or_default().push(s);
+    }
+    if pending.is_empty() {
+        return None;
+    }
+    for (entry, sites) in pending {
+        let g = a.at(entry).ok()?;
+        if g.range.begin_rva != entry
+            || g.origin != cfg::Origin::Runtime
+            || g.exception.is_some()
+            || !g.issues.is_empty()
+            || g.edges()
+                .any(|e| e.resolution == Resolution::Indirect && e.kind != EdgeKind::Call)
+        {
+            return None;
+        }
+        budget = budget.checked_sub(1 + g.instructions().count())?;
+        let u = a.map().lookup(entry)?.unwind.as_ref()?;
+        let (frame, start) = homes::call_frame(&g, u, None, false).ok()?;
+        let (capacity, masks) = replay_outgoing_with(
+            &g,
+            None,
+            frame,
+            start,
+            None,
+            outgoing::State::step_constants,
+        )
+        .ok()?;
+        for s in sites {
+            let written = masks.get(&s.site_rva).copied().flatten()?;
+            if capacity != s.allocation?
+                || capacity < 8 * u32::from(contract.minimum_slots)
+                || !contract.required.iter().all(|r| {
+                    r.start >= 40
+                        && r.end <= 136
+                        && !r.is_empty()
+                        && bytes(r.start as i32 - 40, r.len() as u16) & !written == 0
+                })
+            {
+                return None;
+            }
+        }
+    }
+    for s in &mut contract.callers {
+        s.missing.clear();
+        s.blocker = None;
+    }
+    contract.blocker = None;
+    Some(())
+}
+
+fn replay_outgoing(
+    g: &cfg::Graph,
+    landing: Option<&landings::Entries>,
+    frame: Frame,
+    body_start: u32,
+    adjustment: Option<&BTreeSet<u32>>,
+) -> Result<(u32, CallStates)> {
+    replay_outgoing_with(
+        g,
+        landing,
+        frame,
+        body_start,
+        adjustment,
+        outgoing::State::step,
+    )
+}
+
+fn replay_outgoing_with(
+    g: &cfg::Graph,
+    landing: Option<&landings::Entries>,
+    frame: Frame,
+    body_start: u32,
+    adjustment: Option<&BTreeSet<u32>>,
+    step: impl Fn(outgoing::State, &Frame, &Decoded) -> Option<outgoing::State>,
+) -> Result<(u32, CallStates)> {
     use outgoing::State;
     let root = g.range.begin_rva;
     ensure!(
@@ -952,7 +1228,11 @@ fn outgoing_in_frame(
                 // A prior call may have consumed or overwritten all outgoing slots.
                 state = state.map(|_| State::default());
             } else if i.flow == Flow::Next {
-                state = state.and_then(|s| s.step(&frame, i));
+                state = state.and_then(|s| match adjustment {
+                    Some(pcs) if pcs.contains(&item.rva) => Some(State::default()),
+                    Some(_) => s.rsp_step(&frame, i),
+                    None => step(s, &frame, i),
+                });
             } else if i.mnemonic.starts_with("loop") {
                 state = state.map(|mut s| {
                     s.invalidate_count();

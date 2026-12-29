@@ -252,6 +252,7 @@ fn fresh(next: &mut u32) -> Value {
 #[derive(Default)]
 struct Builder {
     independent: bool,
+    region_fences: bool,
     slot_effects: bool,
     processor: bool,
     demand: Option<FlagDemand>,
@@ -524,6 +525,69 @@ impl Builder {
         self.state.insert(loc, v);
     }
 
+    fn scan_string(&mut self, bytes: u16) -> Result<()> {
+        let element = match bytes {
+            1 => Type::I8,
+            2 => Type::I16,
+            4 => Type::I32,
+            8 => Type::I64,
+            _ => bail!("invalid scan element"),
+        };
+        let source = self.get(Register {
+            loc: Rax,
+            ty: element,
+            offset: 0,
+        });
+        let dst = self.read(Rdi);
+        let count = self.read(Rcx);
+        let backwards = self.read(Df);
+        let used = self.emit(
+            Type::I64,
+            Op::ScanString {
+                dst,
+                source,
+                count,
+                backwards,
+                element,
+            },
+        );
+        let last = self.emit(element, Op::ScanLast { scan: used });
+        let zero = self.constant(Type::I64, 0);
+        let empty = self.binary(Type::I1, Binary::Eq, count, zero);
+        let stride = self.constant(Type::I64, u64::from(bytes));
+        let distance = self.binary(Type::I64, Binary::Mul, used, stride);
+        let reverse = self.binary(Type::I64, Binary::Sub, zero, distance);
+        let delta = self.emit(
+            Type::I64,
+            Op::Select {
+                condition: backwards,
+                yes: reverse,
+                no: distance,
+            },
+        );
+        let end = self.binary(Type::I64, Binary::Add, dst, delta);
+        let remaining = self.binary(Type::I64, Binary::Sub, count, used);
+        self.state.insert(Rdi, end);
+        self.state.insert(Rcx, remaining);
+        self.outputs.extend([Rdi, Rcx]);
+        // RCX == 0 performs no compare and preserves every arithmetic flag.
+        let before = [Cf, Pf, Af, Zf, Sf, Of].map(|loc| (loc, self.read(loc)));
+        let demand = self.demand.take();
+        self.alu("cmp", element, source, last)?;
+        self.demand = demand;
+        for (loc, old) in before {
+            let flag = self.emit(
+                Type::I1,
+                Op::Select {
+                    condition: empty,
+                    yes: old,
+                    no: self.state[&loc],
+                },
+            );
+            self.state.insert(loc, flag);
+        }
+        Ok(())
+    }
     fn result_flags(&mut self, ty: Type, result: Value) -> [(Location, Value); 3] {
         let zero = self.constant(ty, 0);
         let zf = self.binary(Type::I1, Binary::Eq, result, zero);
@@ -901,12 +965,42 @@ impl Builder {
                 self.memory_exchange(name, *dst, register(*src)?)
             }
             (
-                "cvtsd2si" | "cvtss2si" | "cvtsi2sd" | "cvtsi2ss" | "cvttsd2si" | "cvttss2si"
-                | "cvtss2sd" | "cvtsd2ss" | "comisd" | "comiss" | "ucomisd" | "ucomiss" | "addsd"
+                "vcvtss2si" | "vcvttsd2si" | "cvtsd2si" | "cvtss2si" | "cvtsi2sd" | "cvtsi2ss"
+                | "cvttsd2si" | "cvttss2si" | "cvtss2sd" | "cvtsd2ss" | "comisd" | "comiss"
+                | "ucomisd" | "ucomiss" | "vcomisd" | "vcomiss" | "vucomisd" | "vucomiss" | "addsd"
                 | "addss" | "subsd" | "subss" | "mulsd" | "mulss" | "divsd" | "divss" | "minsd"
                 | "minss" | "maxsd" | "maxss" | "sqrtss" | "sqrtsd" | "rcpss" | "rsqrtss",
                 [dst, src],
-            ) if self.independent => self.scalar_float(name, *dst, *src),
+            ) if self.independent => {
+                self.scalar_float(name.strip_prefix('v').unwrap_or(name), *dst, *src)
+            }
+            ("kxnorw", [dst, a, b]) if self.independent => {
+                let mask = |op: &Operand| -> Result<Location> {
+                    let Operand::Register { name, bits: 64 } = op else {
+                        bail!("expected mask")
+                    };
+                    let Ok(loc @ Location::Mask(_)) = name.parse::<Location>() else {
+                        bail!("invalid mask")
+                    };
+                    Ok(loc)
+                };
+                let dst = mask(dst)?;
+                let left = mask(a)?;
+                let right = mask(b)?;
+                let low = self.constant(Type::I64, 0xffff);
+                let value = if left == right {
+                    low
+                } else {
+                    let x = self.read(left);
+                    let y = self.read(right);
+                    let xor = self.binary(Type::I64, Binary::Xor, x, y);
+                    let inv = self.emit(Type::I64, Op::Not { source: xor });
+                    self.binary(Type::I64, Binary::And, inv, low)
+                };
+                self.outputs.insert(dst);
+                self.state.insert(dst, value);
+                Ok(())
+            }
             ("kmovq" | "kmovw", [Operand::Register { name: dst, .. }, src]) if self.independent => {
                 let id = dst
                     .strip_prefix('k')
@@ -931,8 +1025,23 @@ impl Builder {
             }
             ("vzeroupper", []) => self.zero_upper(),
             (
-                "vmovdqu" | "vmovdqa" | "vmovd" | "vmovq" | "vpxor" | "vpand" | "vpshufb"
-                | "vpaddd" | "vpslldq" | "vpsrldq" | "vaesenc" | "vaesenclast" | "vpclmulqdq",
+                "vmovntps" | "vmovntdq" | "vmovups" | "vmovaps" | "vmaxps" | "vcvtdq2pd" | "vxorps"
+                | "vbroadcastss" | "vfmadd132ps" | "vfmadd213ps" | "vfmadd231ps" | "vmovdqu"
+                | "vmovdqa" | "vmovd" | "vmovq" | "vpxor" | "vpand" | "vpshufb" | "vpaddd"
+                | "vpslldq" | "vpsrldq" | "vaesenc" | "vaesenclast" | "vpclmulqdq" | "vtestps"
+                | "vblendvps" | "vcmpps" | "vroundps" | "vcvtdq2ps" | "vcvttps2dq" | "vpslld"
+                | "vpsrad" | "vpbroadcastd" | "vandps" | "vorps" | "vaddps" | "vsubps" | "vmulps"
+                | "vdivps" | "vfmsub213ps" | "vfmsub231ps" | "vfnmadd213ps" | "vfnmadd231ps"
+                | "vmovss" | "vmaxss" | "vmulss" | "vdivss" | "vpmovsxdq" | "vpmovzxdq" | "vpaddq"
+                | "vmovsd" | "vmovapd" | "vpsubq" | "vpsubd" | "vxorpd" | "vandpd" | "vorpd"
+                | "vcvtps2pd" | "vcvtss2sd" | "vcvtsd2ss" | "vcvtsi2ss" | "vaddss" | "vpshufd"
+                | "vpunpckldq" | "vunpcklpd" | "vaddpd" | "vmulpd" | "vcmpsd" | "vroundsd"
+                | "vmovlhps" | "vhaddpd" | "vcvttpd2dq" | "vfmadd132pd" | "vcvtpd2dq" | "vaddsd"
+                | "vsubsd" | "vmulsd" | "vdivsd" | "vfmadd132sd" | "vfmadd213sd" | "vfmadd231sd"
+                | "vfmsub132sd" | "vfmsub213sd" | "vfmsub231sd" | "vfnmadd132sd" | "vfnmadd213sd"
+                | "vfnmadd231sd" | "vpmuludq" | "vpor" | "vpbroadcastq" | "vpsrld" | "vpsrlq"
+                | "vpsllq" | "vpsllw" | "vpcmpeqb" | "vpcmpeqw" | "vpcmpeqq" | "vextracti128"
+                | "vsubss" | "vshufps" | "vandnpd" | "vfmadd213ss" | "vfmadd231ss" | "vfmsub213ss",
                 ops,
             ) if self.independent => self.wide_instruction(name, ops, false),
             (
@@ -948,6 +1057,57 @@ impl Builder {
                     _ => super::PrefetchHint::T2,
                 };
                 self.emit(Type::I1, Op::Prefetch { address, hint });
+                Ok(())
+            }
+            (
+                "stmxcsr" | "ldmxcsr" | "vstmxcsr" | "vldmxcsr",
+                [
+                    mem @ Operand::Memory {
+                        base: Some("rsp"),
+                        index: None,
+                        address_bits: 64,
+                        segment: None,
+                        bits: 32,
+                        ..
+                    },
+                ],
+            ) if self.slot_effects => {
+                if matches!(name, "ldmxcsr" | "vldmxcsr") {
+                    let source = self.source(*mem, Type::I32)?;
+                    self.emit(Type::I1, Op::WriteMxcsr { source });
+                    return Ok(());
+                }
+                // The integer machine has no floating-point control state.
+                // Preserve a fresh opaque observation at the original slot.
+                let dst = self.place(*mem)?;
+                let sample = self.emit(
+                    Type::I32,
+                    Op::ProcessorRead {
+                        source: super::ProcessorSource::Mxcsr,
+                        selector: None,
+                    },
+                );
+                self.write_place(dst, sample)
+            }
+            ("read_cr8" | "write_cr8", [reg @ Operand::Register { bits: 64, .. }])
+                if self.slot_effects =>
+            {
+                let reg = register(*reg)?;
+                ensure!(reg.loc != Rsp, "stack pointer in CR8 transfer");
+                if name == "read_cr8" {
+                    let sample = self.emit(
+                        Type::I64,
+                        Op::ProcessorRead {
+                            source: super::ProcessorSource::Cr8,
+                            selector: None,
+                        },
+                    );
+                    self.write(reg, sample)?;
+                } else {
+                    let source = self.get(reg);
+                    self.emit(Type::I1, Op::WriteCr8 { source });
+                }
+                self.undefine(&[Cf, Pf, Af, Zf, Sf, Of]);
                 Ok(())
             }
             ("rdtsc" | "rdpmc" | "rdmsr" | "wrmsr", []) if self.slot_effects => {
@@ -991,7 +1151,10 @@ impl Builder {
                 }
                 Ok(())
             }
-            ("sfence" | "mfence" | "hlt" | "cli" | "sti", []) if self.slot_effects => {
+            ("sfence" | "mfence" | "hlt" | "cli" | "sti", [])
+                if self.slot_effects
+                    || (self.region_fences && matches!(name, "sfence" | "mfence")) =>
+            {
                 use super::SystemBarrier;
                 let kind = match name {
                     "cli" => SystemBarrier::DisableInterrupts,
@@ -1007,9 +1170,12 @@ impl Builder {
                 self.emit(Type::I1, Op::LFence);
                 Ok(())
             }
-            ("pmovmskb", [dst, src]) => self.sign_mask(*dst, *src, 8),
+            ("pmovmskb", [dst, src]) => self.sign_mask(*dst, *src, 8, false),
+            ("vpmovmskb", [dst, src]) if self.independent => self.sign_mask(*dst, *src, 8, true),
+            ("vmovmskps", [dst, src]) if self.independent => self.sign_mask(*dst, *src, 32, true),
+            ("vmovmskpd", [dst, src]) if self.independent => self.sign_mask(*dst, *src, 64, true),
             ("movmskps" | "movmskpd", [dst, src]) if self.independent => {
-                self.sign_mask(*dst, *src, if name == "movmskps" { 32 } else { 64 })
+                self.sign_mask(*dst, *src, if name == "movmskps" { 32 } else { 64 }, false)
             }
             ("shld" | "shrd", [dst, src, count]) if self.independent => {
                 self.double_shift(name, *dst, *src, *count)
@@ -1037,6 +1203,34 @@ impl Builder {
                 | "pabsd",
                 [dst, src],
             ) if self.independent => self.packed_math(name, *dst, *src),
+            ("phminposuw", [dst, src]) if self.independent => self.min_position(*dst, *src),
+            (
+                "pcmpistri",
+                [
+                    left,
+                    right,
+                    Operand::Immediate {
+                        raw,
+                        encoded_bits: 8,
+                        sign_extended: false,
+                    },
+                ],
+            ) if self.slot_effects => {
+                self.implicit_string_index(*left, *right, u8::try_from(*raw)?)
+            }
+            ("ptest", [dst, src]) if self.independent => self.packed_test(*dst, *src),
+            (
+                "palignr",
+                [
+                    dst,
+                    src,
+                    Operand::Immediate {
+                        raw,
+                        encoded_bits: 8,
+                        sign_extended: false,
+                    },
+                ],
+            ) if self.independent => self.align_bytes(*dst, *src, *raw),
             ("pshufb", [dst, src]) if self.independent => self.shuffle_bytes(*dst, *src),
             (
                 "pmovsxbw" | "pmovsxbd" | "pmovsxbq" | "pmovsxwd" | "pmovsxwq" | "pmovsxdq"
@@ -1044,7 +1238,8 @@ impl Builder {
                 [dst, src],
             ) if self.independent => self.move_extend_lanes(name, *dst, *src),
             (
-                "pextrb" | "pextrd" | "pextrq" | "extractps" | "pinsrb" | "pinsrd" | "pinsrq",
+                "pextrb" | "pextrd" | "pextrq" | "vpextrd" | "vpextrq" | "extractps" | "pinsrb"
+                | "pinsrd" | "pinsrq",
                 [
                     dst,
                     src,
@@ -1054,7 +1249,9 @@ impl Builder {
                         ..
                     },
                 ],
-            ) if self.independent => self.scalar_lane(name, *dst, *src, *raw),
+            ) if self.independent => {
+                self.scalar_lane(name.strip_prefix('v').unwrap_or(name), *dst, *src, *raw)
+            }
             ("pcmpgtb" | "pcmpgtw" | "pcmpgtd", [dst, src]) if self.independent => self
                 .compare_packed(
                     *dst,
@@ -1089,6 +1286,21 @@ impl Builder {
                 | "psrad",
                 [dst, src],
             ) if self.independent => self.packed_integer(name, *dst, *src),
+            (
+                "insertps" | "roundps",
+                [
+                    dst,
+                    src,
+                    Operand::Immediate {
+                        raw,
+                        encoded_bits: 8,
+                        sign_extended: false,
+                    },
+                ],
+            ) if self.independent => self.packed_lanes(name, *dst, *src, *raw),
+            ("blendvps" | "packusdw", [dst, src]) if self.independent => {
+                self.packed_lanes(name, *dst, *src, 0)
+            }
             ("unpcklpd", [dst, src]) if self.independent => {
                 self.unpack(*dst, *src, Type::I64, false)
             }
@@ -1644,6 +1856,9 @@ impl Builder {
             if locked || implicit {
                 let kind = super::Atomic::from_mnemonic(inst.mnemonic)
                     .filter(|_| {
+                        !matches!(inst.mnemonic, "bts" | "btr" | "btc") || inst.locked_bit_update()
+                    })
+                    .filter(|_| {
                         inst.flow == Flow::Next
                             && matches!(inst.operands.first(), Some(Operand::Memory { .. }))
                     })
@@ -1659,6 +1874,8 @@ impl Builder {
                         *range = RangeTag::Atomic(kind);
                     }
                 }
+            } else if let Some(bytes) = inst.scan_width().filter(|_| self.slot_effects) {
+                self.scan_string(bytes)?;
             } else if let Some(bytes) = repeat {
                 ensure!(
                     inst.operands.is_empty() && inst.flow == Flow::Next,
@@ -1720,6 +1937,10 @@ impl Builder {
                     inst.modifier.is_some_and(|m| m.ends_with(".z")),
                 )
                 .with_context(|| format!("at {at:#x} ({inst})"))?;
+            } else if self.slot_effects && inst.is_bnd_transfer() {
+                // BND preserves the bound registers. Keep the exact prefix
+                // in fixed selection and use the ordinary terminator below.
+                ensure!(at == last.rva, "early BND transfer");
             } else if inst.modifier.is_some() {
                 bail!("unsupported modifier at {at:#x} ({inst})");
             } else if inst.flow == Flow::Next {
@@ -2167,6 +2388,18 @@ pub struct ExceptionSsa {
 }
 
 impl ExceptionSsa {
+    /// Separate a verified multi-entry body from the scope table when
+    /// placing the owner and its funclets in a single runtime group.
+    pub fn into_regions(self) -> (RegionSsa, cfg::ExceptionTable) {
+        (
+            RegionSsa {
+                body: self.body,
+                entries: self.entries,
+            },
+            self.table,
+        )
+    }
+
     pub fn blocks(&self) -> &BTreeMap<u32, Block> {
         &self.body.blocks
     }
@@ -2227,7 +2460,7 @@ pub fn lift_exception_regions(
                 .context("landing address overflow")?,
         );
     }
-    let body = region_body(graph, &entries)?;
+    let body = region_body(graph, &entries, false, false)?;
     let result = ExceptionSsa {
         body,
         entries,
@@ -2256,20 +2489,53 @@ impl RegionSsa {
     }
 }
 pub fn lift_regions(graph: &Graph, entries: BTreeSet<u32>) -> Result<RegionSsa> {
+    regions(graph, entries, false)
+}
+
+/// Slot effects at separately evidenced leaders. Only for exact
+/// instruction and effect replay at the original offsets.
+pub fn lift_slot_regions(graph: &Graph, entries: BTreeSet<u32>) -> Result<RegionSsa> {
+    regions(graph, entries, true)
+}
+
+fn regions(graph: &Graph, entries: BTreeSet<u32>, slot_effects: bool) -> Result<RegionSsa> {
     ensure!(
         graph.exception.is_none() && !entries.is_empty(),
         "expected disconnected non-handler regions"
     );
     let result = RegionSsa {
-        body: region_body(graph, &entries)?,
+        body: region_body(graph, &entries, slot_effects, false)?,
         entries,
     };
     result.verify()?;
     Ok(result)
 }
 
-fn region_body(graph: &Graph, entries: &BTreeSet<u32>) -> Result<Function> {
+/// Single-entry processor queries for exact slot replay. The caller must
+/// separately prove the frame, implicit register effects and call boundary.
+pub fn lift_processor_region(graph: &Graph) -> Result<RegionSsa> {
+    ensure!(
+        graph.exception.is_none(),
+        "processor region with exception entries"
+    );
+    let entries = BTreeSet::from([graph.range.begin_rva]);
+    let result = RegionSsa {
+        body: region_body(graph, &entries, false, true)?,
+        entries,
+    };
+    result.verify()?;
+    Ok(result)
+}
+
+fn region_body(
+    graph: &Graph,
+    entries: &BTreeSet<u32>,
+    slot_effects: bool,
+    processor: bool,
+) -> Result<Function> {
     let mut linker = Linker {
+        processor,
+        slot_effects,
         survey: true,
         large_root: true,
         independent: true,
@@ -2342,6 +2608,14 @@ fn lift_roots(
     linker.path.push(graph.range.begin_rva);
     let mut builder = Builder {
         independent: linker.independent,
+        // A register jump may use an inline table even before its case
+        // edges resolve. Keep such graphs on the fixed-slot path that
+        // proves selector repair space and rechecks the table entries.
+        region_fences: !roots.is_empty()
+            && !graph.instructions().any(|l| {
+                l.instruction.flow == Flow::Jump
+                    && matches!(l.instruction.operands.as_slice(), [Operand::Register { .. }])
+            }),
         processor: linker.processor,
         slot_effects: linker.slot_effects,
         flags: linker.flags.take(),
@@ -2385,32 +2659,44 @@ fn lift_roots(
         states.insert(at, std::mem::take(&mut builder.state));
         blocks.insert(at, ir);
     }
-    // The external state contract currently enumerates YMM0..15.
-    // A partial transfer must not silently discard extended vector state.
-    if builder.outputs.iter().any(|l| {
-        matches!(
-            l,
-            Location::Mask(_)
-                | Location::Vector { reg: 16.., .. }
-                | Location::Vector { lane: 4.., .. }
-        )
-    }) || blocks.values().any(|b| {
-        b.params.keys().any(|l| {
-            matches!(
-                l,
-                Location::Mask(_)
-                    | Location::Vector { reg: 16.., .. }
-                    | Location::Vector { lane: 4.., .. }
-            )
-        })
-    }) {
-        ensure!(
-            !blocks.values().any(|b| matches!(
-                b.exit,
-                Exit::Call { .. } | Exit::UnknownTarget { .. } | Exit::Finding { .. }
-            )),
-            "wide vector state at external boundary"
-        );
+    // A VEX write clears lanes above the encoded width. Carry these
+    // definitions through every frontier, including paths on which the
+    // destination was untouched. A linked call still needs a separate ABI
+    // proof. Mask registers and ZMM16..31 remain outside this contract.
+    let locations = || {
+        builder
+            .outputs
+            .iter()
+            .chain(blocks.values().flat_map(|b| b.params.keys()))
+    };
+    let upper = locations().any(|l| matches!(l, Location::Vector { lane: 4.., .. }));
+    let extended =
+        locations().any(|l| matches!(l, Location::Mask(_) | Location::Vector { reg: 16.., .. }));
+    if upper || extended {
+        for (&at, block) in &mut blocks {
+            let inputs = match &mut block.exit {
+                Exit::UnknownTarget { site } => &mut site.inputs,
+                Exit::Finding { site } => &mut site.inputs,
+                Exit::Call { .. } => anyhow::bail!("wide vector state at external boundary"),
+                _ => continue,
+            };
+            ensure!(
+                builder.independent && !extended,
+                "wide vector state at external boundary"
+            );
+            let state = states.get_mut(&at).context("missing frontier state")?;
+            for reg in 0..16 {
+                for lane in 4..8 {
+                    let loc = Location::Vector { reg, lane };
+                    let value = *state.entry(loc).or_insert_with(|| {
+                        let id = fresh(&mut builder.next);
+                        block.params.insert(loc, id);
+                        id
+                    });
+                    inputs.insert(loc, value);
+                }
+            }
+        }
     }
     // Backward demand propagation inserts just the parameters needed by
     // local reads, pass-through paths and the shared return-state contract.

@@ -24,6 +24,12 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
     let memory = |range, alignment| match range {
         super::RangeTag::Vector512Start => ty == Type::I64 && matches!(alignment, 1 | 64),
         super::RangeTag::Vector256Start => ty == Type::I64 && matches!(alignment, 1 | 32),
+        super::RangeTag::StreamingVector512Start => {
+            matches!(d.op, Op::Store { .. }) && ty == Type::I64 && alignment == 64
+        }
+        super::RangeTag::StreamingVector256Start => {
+            matches!(d.op, Op::Store { .. }) && ty == Type::I64 && alignment == 32
+        }
         super::RangeTag::StreamingVectorStart => {
             matches!(d.op, Op::Store { .. }) && ty == Type::I64 && alignment == 16
         }
@@ -62,6 +68,21 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
             ty == Type::I64 && inputs.into_iter().all(|v| get(v).ok() == Some(Type::I64))
         }
         Op::ScalarFloat { kind, lhs, rhs } => kind.valid(get(lhs)?, get(rhs)?, ty),
+        Op::ScanLast { scan } => get(scan)? == Type::I64 && ty != Type::I1,
+        Op::ScanString {
+            dst,
+            source,
+            count,
+            backwards,
+            element,
+        } => {
+            element != Type::I1
+                && ty == Type::I64
+                && get(dst)? == Type::I64
+                && get(source)? == element
+                && get(count)? == Type::I64
+                && get(backwards)? == Type::I1
+        }
         Op::RepeatString {
             dst,
             source,
@@ -78,13 +99,17 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
                 && get(backwards)? == Type::I1
         }
         Op::Prefetch { address, .. } => ty == Type::I1 && get(address)? == Type::I64,
-        Op::ProcessorRead { source, selector } => {
-            ty == Type::I64
-                && match source {
-                    super::ProcessorSource::Timestamp => selector.is_none(),
-                    _ => selector.map(&get).transpose()? == Some(Type::I32),
-                }
-        }
+        Op::ProcessorRead { source, selector } => match source {
+            super::ProcessorSource::Mxcsr => ty == Type::I32 && selector.is_none(),
+            super::ProcessorSource::Timestamp | super::ProcessorSource::Cr8 => {
+                ty == Type::I64 && selector.is_none()
+            }
+            super::ProcessorSource::Counter | super::ProcessorSource::ModelRegister => {
+                ty == Type::I64 && selector.map(&get).transpose()? == Some(Type::I32)
+            }
+        },
+        Op::WriteCr8 { source } => ty == Type::I1 && get(source)? == Type::I64,
+        Op::WriteMxcsr { source } => ty == Type::I1 && get(source)? == Type::I32,
         Op::ProcessorWrite {
             selector,
             low,
@@ -239,6 +264,18 @@ impl Function {
         }
         let mut seen = BTreeSet::new();
         let mut outputs: Option<&Bindings> = None;
+        // Upper lanes at any exit or block input require a complete,
+        // consistent 512-bit snapshot at every external frontier.
+        let upper = self.blocks.values().any(|block| {
+            let high = |l: &Location| matches!(l, Location::Vector { lane: 4.., .. });
+            block.params.keys().any(high)
+                || match &block.exit {
+                    Exit::UnknownTarget { site } => site.inputs.keys().any(high),
+                    Exit::Finding { site } => site.inputs.keys().any(high),
+                    Exit::Return { outputs } => outputs.keys().any(high),
+                    _ => false,
+                }
+        });
         let mut forwarded = Vec::new();
         while let Some(at) = pending.pop_front() {
             if !seen.insert(at) {
@@ -262,7 +299,18 @@ impl Function {
                 define(&mut types, at, value, loc.ty())?;
             }
             let mut atomic = None;
+            let mut scan_result = None;
             for d in &block.definitions {
+                if let Op::ScanLast { scan } = d.op {
+                    ensure!(
+                        scan_result == Some((scan, d.ty, d.rva)),
+                        "unmatched scan projection"
+                    );
+                }
+                scan_result = match d.op {
+                    Op::ScanString { element, .. } => Some((d.value, element, d.rva)),
+                    _ => None,
+                };
                 ensure!(
                     (at..=block.exit_rva).contains(&d.rva),
                     "invalid source RVA for {}",
@@ -386,7 +434,7 @@ impl Function {
                 Exit::Finding { site } => {
                     let f = &site.finding;
                     ensure!(
-                        Location::all().eq(site.inputs.keys().copied()),
+                        Location::boundary(upper).eq(site.inputs.keys().copied()),
                         "incomplete finding state at {at:#x}"
                     );
                     state(&site.inputs)?;
@@ -422,7 +470,7 @@ impl Function {
                         "invalid frontier at {at:#x}"
                     );
                     ensure!(
-                        Location::all().eq(site.inputs.keys().copied()),
+                        Location::boundary(upper).eq(site.inputs.keys().copied()),
                         "incomplete frontier state at {at:#x}"
                     );
                     state(&site.inputs)?;

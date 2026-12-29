@@ -8,6 +8,7 @@ mod backend_contract;
 mod build;
 mod compile;
 mod eval;
+mod functions;
 mod graph;
 mod inspect;
 mod investigate_cli;
@@ -69,6 +70,8 @@ enum Command {
     Structural(structural::Options),
     /// Report static SSA register pressure and call clobbers as JSON.
     BackendContract(backend_contract::Options),
+    /// Compare offline discovery, structural relocation, IR, SSA and saved observations.
+    Functions(functions::Options),
     /// Inspect x64 control flow, inferred entries and exception metadata.
     Cfg(graph::Options),
     /// Summarize an x64 PE without loading or executing it.
@@ -150,6 +153,7 @@ fn run(command: Command) -> Result<()> {
         Command::Survey(options) => survey::run(options),
         Command::Structural(options) => structural::run(options),
         Command::BackendContract(options) => backend_contract::run(options),
+        Command::Functions(options) => functions::run(options),
         Command::Cfg(options) => graph::run(options),
         Command::Inspect(options) => inspect::run(options),
         Command::Stack(options) => stack::run(options),

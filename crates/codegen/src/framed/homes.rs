@@ -7,6 +7,23 @@ mod calls;
 pub(super) fn missing_read(e: &anyhow::Error) -> bool {
     e.is::<calls::ReadObligation>()
 }
+// This only schedules an independent opaque walk. A known access must
+// fit wholly within one local or unsaved home, even if its base fits.
+pub(super) fn probe_pointer_obligation(error: &anyhow::Error, frame: &Frame) -> bool {
+    if let Some(read) = error.downcast_ref::<calls::ReadObligation>() {
+        return read.bytes != 0
+            && read
+                .start
+                .checked_add(i32::from(read.bytes))
+                .is_some_and(|end| {
+                    (read.start >= 32 - frame.size() && frame.owns_local(read.start, end))
+                        || equivalence::paired_home(frame, read.start, end)
+                });
+    }
+    error
+        .downcast_ref::<calls::UnmodeledPointerUse>()
+        .is_some_and(|op| op.mnemonic == "mov")
+}
 pub(super) use calls::{ObjectCache, ReadOnlyCache};
 #[path = "homes_delayed.rs"]
 mod delayed;
@@ -14,9 +31,12 @@ pub(super) use delayed::{decode_split, split_region};
 #[path = "homes_origins.rs"]
 mod origins;
 use Operand::{Memory, Register};
-pub(super) use origins::{compose, resolve, resolve_opaque_relocated, resolve_paired};
+pub(super) use origins::{
+    BarrierScope, LiveSpill, compose, resolve, resolve_copies, resolve_counted_tail,
+    resolve_opaque_relocated, resolve_paired, resolve_scratch,
+};
 
-fn capture(i: &Decoded) -> Option<&'static str> {
+pub(super) fn capture(i: &Decoded) -> Option<&'static str> {
     if i.mnemonic == "mov"
         && i.modifier.is_none()
         && let [
@@ -33,6 +53,109 @@ fn capture(i: &Decoded) -> Option<&'static str> {
         return Some(name);
     }
     None
+}
+
+// A register can temporarily address outgoing stack arguments.
+// Require a single straight-line setup ending in a checked call. Every
+// use of the copy must be a full slot or low-dword store inside the
+// usable allocation. The ordinary origin walk must still classify each
+// store, its value and the call, including possible pointer spills.
+pub(super) fn outgoing_capture(
+    frame: &Frame,
+    g: &cfg::Graph,
+    code: &[cfg::Located],
+) -> Option<Vec<u32>> {
+    let [first, setup @ .., call] = code else {
+        return None;
+    };
+    let i = &first.instruction;
+    let [
+        dst @ Register { name, bits: 64 },
+        Register {
+            name: "rsp",
+            bits: 64,
+        },
+    ] = i.operands.as_slice()
+    else {
+        return None;
+    };
+    let reg = reg_num(*dst)?;
+    if i.mnemonic != "mov"
+        || i.modifier.is_some()
+        || reg == 4
+        || (reg == 5 && frame.frame_pointer.is_some())
+        || call.instruction.flow != Flow::Call
+        || (call.instruction.direct_target().is_none()
+            && !matches!(
+                call.instruction.operands.as_slice(),
+                [base_mem!("rip", _, 64)]
+            ))
+        || !frame.valid_call_frame()
+    {
+        return None;
+    }
+    // A nonvolatile scratch copy can persist only to the immediate
+    // restore sequence. No ordinary body instruction may inherit it.
+    if nonvolatile(reg) {
+        if !frame.saved.contains(&reg) || call.instruction.direct_target().is_none() {
+            return None;
+        }
+        let next = call.rva.checked_add(call.instruction.len.into())?;
+        let block = &g.blocks[g.blocks.binary_search_by_key(&next, |b| b.begin_rva).ok()?];
+        if block.instructions.len() != frame.saved.len() + 2 {
+            return None;
+        }
+        let release = block
+            .instructions
+            .iter()
+            .map(|l| &l.instruction)
+            .collect::<Vec<_>>();
+        if frame.epilogue(&release).ok()? != 0 {
+            return None;
+        }
+    }
+    let argument = matches!(reg, 1 | 2 | 8 | 9);
+    let mut killed = false;
+    let mut stores = Vec::new();
+    for loc in setup {
+        let i = &loc.instruction;
+        if i.flow != Flow::Next || i.modifier.is_some() {
+            return None;
+        }
+        if i.mnemonic.starts_with("set")
+            && matches!(i.operands.as_slice(), [r @ Register { bits: 8, .. }]
+                if reg_num(*r).is_some_and(|n| n != reg && n != 4))
+        {
+            continue;
+        }
+        let (reads, defs) = structural::effects(i);
+        if argument && reads & (1 << reg) == 0 && defs & (1 << reg) != 0 {
+            killed = true;
+            break;
+        }
+        if defs & (1 << reg | 1 << 4) != 0 {
+            return None;
+        }
+        if reads & (1 << reg) == 0 {
+            continue;
+        }
+        let [base_mem!(base, displacement, bits), source] = i.operands.as_slice() else {
+            return None;
+        };
+        if i.mnemonic != "mov"
+            || base != name
+            || !matches!(bits, 32 | 64)
+            || !matches!(source, Register { .. } | Operand::Immediate { .. })
+            || reg_num(*source) == Some(reg)
+            || *displacement < 32
+            || displacement % 8 != 0
+            || u32::try_from(*displacement).ok()?.checked_add(8)? > frame.usable()
+        {
+            return None;
+        }
+        stores.push(loc.rva);
+    }
+    (!stores.is_empty() && (!argument || killed)).then_some(stores)
 }
 
 // Volatile argument stores have no unwind operation. Record only the
@@ -75,6 +198,10 @@ pub(super) fn argument(l: &cfg::Located, alias: Option<&str>) -> Option<Access> 
 /// Positional scalar arguments may be homed before a stack probe.
 /// Do not propagate any value from the XMM register as a GPR alias.
 pub(super) fn scalar_home(l: &cfg::Located) -> Option<i32> {
+    scalar_argument(l).map(|a| a.entry_offset)
+}
+
+fn scalar_argument(l: &cfg::Located) -> Option<Access> {
     let i = &l.instruction;
     let [
         base_mem!("rsp", displacement, bits),
@@ -89,7 +216,14 @@ pub(super) fn scalar_home(l: &cfg::Located) -> Option<i32> {
             (*name, *displacement),
             ("xmm0", 8) | ("xmm1", 16) | ("xmm2", 24) | ("xmm3", 32)
         ))
-    .then_some(*displacement)
+    .then_some(Access {
+        source_rva: l.rva,
+        entry_offset: *displacement,
+        bytes: bits / 8,
+        read: false,
+        write: true,
+        preserves_bytes: false,
+    })
 }
 
 pub(super) fn captures_entry(g: &cfg::Graph) -> bool {
@@ -104,12 +238,42 @@ pub(super) fn starts_with_argument(g: &cfg::Graph) -> bool {
         .is_some_and(|l| argument(l, None).is_some() || capture(&l.instruction).is_some())
 }
 
+fn starts_with_nonvolatile_save(b: &cfg::Block) -> bool {
+    b.instructions.first().is_some_and(|loc| {
+        let i = &loc.instruction;
+        i.mnemonic == "mov"
+            && i.modifier.is_none()
+            && i.flow == Flow::Next
+            && matches!(i.operands.as_slice(), [
+                base_mem!("rsp", 8 | 16 | 24 | 32, 64),
+                src @ Register { bits: 64, .. },
+            ] if reg_num(*src).is_some_and(nonvolatile))
+    })
+}
+
 pub(super) fn argument_events(b: &cfg::Block, start: usize) -> Vec<Access> {
+    // Argument stores can alternate with nonvolatile stores before
+    // the first stack adjustment. Each uses the original RSP.
+    // MOVSS defines only four bytes even though each home occupies eight.
+    if b.instructions.first().and_then(scalar_home).is_some() {
+        return b
+            .instructions
+            .iter()
+            .take(start)
+            .map_while(|l| scalar_argument(l).or_else(|| argument(l, None)))
+            .collect();
+    }
     let alias = capture(&b.instructions[0].instruction);
+    // Keep existing integer-first prefixes on their original proof.
+    // Only the additional nonvolatile-first setup admits scalar events.
+    let mut entry_rsp = starts_with_nonvolatile_save(b);
     b.instructions
         .iter()
         .take(start)
-        .filter_map(|l| argument(l, alias))
+        .filter_map(|l| {
+            entry_rsp &= matches!(l.instruction.mnemonic, "mov" | "movss" | "movsd");
+            argument(l, alias).or_else(|| if entry_rsp { scalar_argument(l) } else { None })
+        })
         .collect()
 }
 
@@ -144,13 +308,197 @@ pub(super) fn copies_stack_base(i: &Decoded) -> bool {
 
 fn entry_capture(prefix: &[cfg::Located]) -> Option<&'static str> {
     let first = prefix.iter().find(|l| argument(l, None).is_none())?;
-    capture(&first.instruction)
+    let name = capture(&first.instruction)?;
+    // A probe's size load replaces the captured stack address in RAX.
+    if name == "rax"
+        && let [.., load, call] = prefix
+        && call.instruction.flow == Flow::Call
+        && probe_size_load(&load.instruction).is_some()
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn probe_size_load(i: &Decoded) -> Option<u32> {
+    let [
+        Register {
+            name: "eax",
+            bits: 32,
+        },
+        Operand::Immediate { raw, .. },
+    ] = i.operands.as_slice()
+    else {
+        return None;
+    };
+    if i.mnemonic != "mov" || i.modifier.is_some() {
+        return None;
+    }
+    u32::try_from(*raw).ok()
+}
+
+// A temporary RAX can address incoming homes up to the size load.
+// RBP can also be a pushed, fixed working base before the helper.
+// Prove the entire prefix against the real unwind record. The caller
+// separately checks the helper bytes and unique call continuation.
+pub(super) fn aliased_probe(g: &cfg::Graph, u: &UnwindInfo) -> Option<u32> {
+    let first = g.blocks.first()?;
+    let [.., load, call] = first.instructions.as_slice() else {
+        return None;
+    };
+    let bytes = probe_size_load(&load.instruction)?;
+    let subtract = g.blocks.get(1)?.instructions.first()?;
+    let alias = capture(&first.instructions.first()?.instruction);
+    if u.version != 1
+        || !u.codes.iter().any(|code| {
+            code.op == Operation::Allocate { bytes } && code.end_offset == u.prologue_size
+        })
+        || subtract.rva.checked_add(subtract.instruction.len.into())?
+            != g.range.begin_rva.checked_add(u.prologue_size.into())?
+        || alias == Some("r11")
+        || (alias.is_none()
+            && !first
+                .instructions
+                .iter()
+                .any(|l| copies_stack_base(&l.instruction)))
+    {
+        return None;
+    }
+    let probe = allocate::Probe {
+        call: call.rva,
+        subtract: subtract.rva,
+        bytes,
+    };
+    decode(g, u, Some(probe), false).ok()?;
+    Some(bytes)
+}
+
+// The compiler can reserve an aligned scratch base and then optimize away
+// every use of it. This is not a frame register. RSP remains the unwind
+// anchor, and the LEA/AND (including the flags) remain in the emitted SSA.
+// The returned index skips only the now-proven-dead address in origin analysis.
+pub(super) fn unused_aligned_rbp(g: &cfg::Graph, u: &UnwindInfo) -> Option<usize> {
+    let [
+        Code {
+            op: Operation::Allocate { bytes: 32 },
+            end_offset,
+        },
+        Code {
+            op: Operation::Push { register: 5 },
+            ..
+        },
+    ] = u.codes.as_slice()
+    else {
+        return None;
+    };
+    if u.version != 1
+        || u.frame_register.is_some()
+        || u.frame_offset != 0
+        || u.chain.is_some()
+        || u.handler_rva.is_some()
+        || g.exception.is_some()
+        || !g.issues.is_empty()
+        || *end_offset >= u.prologue_size
+    {
+        return None;
+    }
+    let first = g.blocks.first()?;
+    let entry = g.range.begin_rva;
+    let end = entry.checked_add(u32::from(u.prologue_size))?;
+    let [_, _, lea, mask, ..] = first.instructions.as_slice() else {
+        return None;
+    };
+    if first.begin_rva != entry
+        || first.end_rva < end
+        || lea.rva != entry.checked_add(u32::from(*end_offset))?
+        || mask.rva != lea.rva.checked_add(u32::from(lea.instruction.len))?
+        || mask.rva.checked_add(u32::from(mask.instruction.len))? != end
+        || [lea, mask]
+            .iter()
+            .any(|l| l.instruction.flow != Flow::Next || l.instruction.modifier.is_some())
+        || lea.instruction.mnemonic != "lea"
+        || !matches!(
+            lea.instruction.operands.as_slice(),
+            [
+                Register {
+                    name: "rbp",
+                    bits: 64
+                },
+                base_mem!("rsp", 32, 0)
+            ]
+        )
+        || mask.instruction.mnemonic != "and"
+        || !matches!(
+            mask.instruction.operands.as_slice(),
+            [
+                Register {
+                    name: "rbp",
+                    bits: 64
+                },
+                Operand::Immediate {
+                    raw: 0xe0,
+                    encoded_bits: 8,
+                    sign_extended: true
+                }
+            ]
+        )
+    {
+        return None;
+    }
+    let mut physical = u.clone();
+    physical.prologue_size = *end_offset;
+    let frame = Frame::checked_prefix(first.instructions.iter(), &physical, None).ok()?;
+    // Reject all alternate entries, calls, split releases and all uses of
+    // either stack register, including aliases and SIB index registers.
+    if g.edges().any(|e| {
+        e.resolution != cfg::Resolution::Block
+            || e.kind == cfg::EdgeKind::Call
+            || e.target_rva.is_none_or(|pc| pc < i64::from(end))
+    }) {
+        return None;
+    }
+    let mut returned = false;
+    for b in &g.blocks {
+        let start = if b.begin_rva == entry { 4 } else { 0 };
+        let stop = if b.edges.is_empty() {
+            let code: Vec<_> = b.instructions.iter().map(|l| &l.instruction).collect();
+            let n = frame.epilogue(&code).ok()?;
+            if code[n].mnemonic != "add" || code[n..].iter().any(|i| i.modifier.is_some()) {
+                return None;
+            }
+            returned = true;
+            n
+        } else {
+            b.instructions.len()
+        };
+        for l in b.instructions.get(start..stop)? {
+            let i = &l.instruction;
+            if !matches!(i.flow, Flow::Next | Flow::Jump | Flow::Conditional)
+                || matches!(
+                    i.mnemonic,
+                    "push" | "pop" | "enter" | "leave" | "pushfq" | "popfq"
+                )
+                || i.operands.iter().any(|op| match op {
+                    Memory { base, index, .. } => [base, index]
+                        .into_iter()
+                        .any(|name| matches!(name, Some("rsp" | "esp" | "rbp" | "ebp"))),
+                    _ => matches!(reg_num(*op), Some(4 | 5)),
+                })
+            {
+                return None;
+            }
+        }
+    }
+    returned.then_some(4)
 }
 
 // SizeOfProlog may include initialization after the last unwind operation.
 // Keep that code in the verified body. The emitted range still references
 // the original record, including its full prologue length.
 pub(super) fn physical_setup(g: &cfg::Graph, u: &UnwindInfo) -> Option<UnwindInfo> {
+    if let Some(setup) = volatile_address_slot(g, u) {
+        return Some(setup);
+    }
     let last = u.codes.first()?;
     let Operation::Allocate { bytes } = last.op else {
         return None;
@@ -177,6 +525,11 @@ pub(super) fn physical_setup(g: &cfg::Graph, u: &UnwindInfo) -> Option<UnwindInf
         .codes
         .iter()
         .any(|c| matches!(c.op, Operation::Push { register: 5 }));
+    let mut setup = u.clone();
+    setup.prologue_size = last.end_offset;
+    if saved_rbp && unused_aligned_rbp(g, u).is_some() {
+        return Some(setup);
+    }
     let mut next = begin;
     for l in first
         .instructions
@@ -191,8 +544,124 @@ pub(super) fn physical_setup(g: &cfg::Graph, u: &UnwindInfo) -> Option<UnwindInf
     if next != end {
         return None;
     }
+    Some(setup)
+}
+
+// Some leaf routines record a SAVE_NONVOL for a computed RAX value.
+// The unwind operation still runs against the same slot in the original
+// record. Exclude it only from the ABI restore obligations, after matching
+// the store PC, the local address, and its position-independent producer.
+// Keep both instructions in the body for the ordinary memory checks.
+fn volatile_address_slot(g: &cfg::Graph, u: &UnwindInfo) -> Option<UnwindInfo> {
+    if u.version != 1
+        || u.frame_register.is_some()
+        || u.chain.is_some()
+        || u.handler_rva.is_some()
+        || !matches!(u.codes.first()?.op, Operation::SaveXmm { .. })
+        || g.instructions().any(|l| l.instruction.flow == Flow::Call)
+    {
+        return None;
+    }
+    let n = u
+        .codes
+        .iter()
+        .position(|c| matches!(c.op, Operation::Save { register: 0, .. }))?;
+    let Operation::Save { offset, .. } = u.codes[n].op else {
+        return None;
+    };
+    let alloc = u
+        .codes
+        .iter()
+        .find(|c| matches!(c.op, Operation::Allocate { .. }))?;
+    let Operation::Allocate { bytes } = alloc.op else {
+        return None;
+    };
+    if !offset.is_multiple_of(8)
+        || offset.checked_add(8)? > bytes
+        || u.codes[n].end_offset <= alloc.end_offset
+    {
+        return None;
+    }
+    let start = g.range.begin_rva.checked_add(alloc.end_offset.into())?;
+    let end = g
+        .range
+        .begin_rva
+        .checked_add(u.codes[n].end_offset.into())?;
+    let first = g.blocks.first()?;
+    if first.begin_rva != g.range.begin_rva || first.end_rva < end {
+        return None;
+    }
+    let mut code = first
+        .instructions
+        .iter()
+        .filter(|l| (start..end).contains(&l.rva));
+    let address = code.next()?;
+    let rax = Register {
+        name: "rax",
+        bits: 64,
+    };
+    if address.rva != start
+        || address.instruction.mnemonic != "lea"
+        || address.instruction.modifier.is_some()
+        || !matches!(address.instruction.operands.as_slice(),[r, base_mem!("rip",_,_) ] if *r==rax)
+    {
+        return None;
+    }
+    let mut pc = address.rva.checked_add(address.instruction.len.into())?;
+    let store = code.next_back()?;
+    if let Some(home) = code.next() {
+        let home_slot = i32::try_from(u.stack_bytes).ok()?.checked_add(8)?;
+        let i = &home.instruction;
+        if code.next().is_some()
+            || home.rva != pc
+            || i.modifier.is_some()
+            || i.mnemonic != "movsd"
+            || !matches!(i.operands.as_slice(),[base_mem!("rsp",disp,64),Register{name:"xmm0",bits:128}] if *disp == home_slot)
+        {
+            return None;
+        }
+        pc = pc.checked_add(i.len.into())?;
+    }
+    let i = &store.instruction;
+    let slot = i32::try_from(offset).ok()?;
+    if store.rva != pc
+        || pc.checked_add(i.len.into())? != end
+        || i.modifier.is_some()
+        || i.mnemonic != "mov"
+        || !matches!(i.operands.as_slice(),[base_mem!("rsp",disp,64),r] if *r == rax && *disp == slot)
+    {
+        return None;
+    }
+    // Reject overlapping saves, partial aliases and subsequent writes.
+    for l in g.instructions().filter(|l| l.rva >= end) {
+        let i = &l.instruction;
+        for op in &i.operands {
+            if let Memory {
+                base: Some("rsp"),
+                index,
+                displacement,
+                bits,
+                ..
+            } = op
+            {
+                if index.is_some() || i.mnemonic == "lea" {
+                    return None;
+                }
+                let hi = displacement.checked_add(i32::from(bits.div_ceil(8)))?;
+                if *displacement < slot + 8
+                    && hi > slot
+                    && !(i.mnemonic == "mov"
+                        && i.modifier.is_none()
+                        && matches!(i.operands.as_slice(),
+                    [Register{bits:64,..},base_mem!("rsp",disp,64)] if *disp==slot))
+                {
+                    return None;
+                }
+            }
+        }
+    }
     let mut setup = u.clone();
-    setup.prologue_size = last.end_offset;
+    setup.codes.remove(n);
     Some(setup)
 }
 
@@ -249,6 +718,11 @@ pub(super) fn relocated_frame(
         frame.release_paths(g, Some(split))?;
         return Some(frame);
     }
+    if !layout.has_region_roots()
+        && let Some(frame) = pushed_setup(g, u)
+    {
+        return Some(frame);
+    }
     relocated_setup(g, u).or_else(|| {
         if u.version != 1
             || u.handler_rva.is_some()
@@ -264,6 +738,103 @@ pub(super) fn relocated_frame(
         layout.relocation_tables().ok()?;
         delayed::split_frame(g, u, delayed::Split::Relocated).ok()
     })
+}
+
+// A scratch copy made after the pushes denotes their low address,
+// not entry RSP. Only a contiguous sequence of nonvolatile pushes,
+// the copy, and the fixed allocation may use this interpretation.
+pub(super) fn pushed_capture(prefix: &[cfg::Located]) -> Option<(usize, i32)> {
+    let [pushes @ .., copy, alloc] = prefix else {
+        return None;
+    };
+    if pushes.is_empty()
+        || !pushes.iter().all(|l| l.instruction.mnemonic == "push")
+        || alloc.instruction.mnemonic != "sub"
+        || allocate::stack_adjustment(&alloc.instruction)? >= 0
+    {
+        return None;
+    }
+    let reg = integer_view(capture(&copy.instruction)?, 64)?.0;
+    let depth = i32::try_from(pushes.len()).ok()?.checked_mul(8)?;
+    Some((reg, -depth))
+}
+
+fn pushed_setup(g: &cfg::Graph, u: &UnwindInfo) -> Option<Frame> {
+    let first = g.blocks.first()?;
+    let start = g.range.begin_rva;
+    let end = start.checked_add(u.prologue_size.into())?;
+    if u.version != 1
+        || u.handler_rva.is_some()
+        || u.frame_register.is_some()
+        || u.chain.is_some()
+        || first.begin_rva != start
+        || first.end_rva < end
+        || g.exception.is_some()
+        || !matches!(u.codes.first()?.op, Operation::Allocate { .. })
+        || first.instructions.len() <= u.codes.len()
+    {
+        return None;
+    }
+    let prefix = &first.instructions[..=u.codes.len()];
+    pushed_capture(prefix)?;
+    let [pushes @ .., copy, alloc] = prefix else {
+        return None;
+    };
+    if alloc.rva.checked_add(alloc.instruction.len.into())? != end
+        || g.edges().any(|e| {
+            e.target_rva
+                .is_some_and(|pc| (i64::from(start)..i64::from(end)).contains(&pc))
+        })
+    {
+        return None;
+    }
+    let mut frame = Frame::decode_frame(
+        pushes.iter().chain([alloc]).map(|l| &l.instruction),
+        u.codes.len(),
+        None,
+    )
+    .ok()?;
+    let last = frame.prologue.last_mut()?;
+    last.end_offset = last.end_offset.checked_add(copy.instruction.len)?;
+    frame.check_fixed_record(u, None).ok()?;
+    Some(frame)
+}
+
+// A leading floating-point argument store has no unwind code. Keep
+// unwind offsets relative to the real entry and exclude alternate roots
+// that could bypass a home definition or repeat the stack adjustment.
+pub(super) fn scalar_setup(
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    probe: Option<allocate::Probe>,
+) -> Option<Frame> {
+    scalar_home(g.blocks.first()?.instructions.first()?)?;
+    let end = g.range.begin_rva.checked_add(u.prologue_size.into())?;
+    if u.version != 1
+        || u.handler_rva.is_some()
+        || u.chain.is_some()
+        || u.frame_register.is_some()
+        || !u
+            .codes
+            .iter()
+            .all(|c| matches!(c.op, Operation::Push { .. } | Operation::Allocate { .. }))
+        || g.edges().any(|edge| {
+            edge.resolution == cfg::Resolution::Block
+                && !probe.is_some_and(|p| {
+                    edge.kind == cfg::EdgeKind::Continuation
+                        && edge.from_rva == p.call
+                        && edge.target_rva == Some(i64::from(p.subtract))
+                })
+                && edge
+                    .target_rva
+                    .is_some_and(|pc| (i64::from(g.range.begin_rva)..i64::from(end)).contains(&pc))
+        })
+    {
+        return None;
+    }
+    let frame = argument_prefix(g, u, probe.map(|p| p.bytes)).ok()?;
+    frame.check_fixed_record(u, None).ok()?;
+    Some(frame)
 }
 
 fn protected_after_setup(ranges: &[cfg::ProtectedRange], prefix: u8, unwind: bool) -> bool {
@@ -284,21 +855,45 @@ pub(super) fn dispatch_setup(
 ) -> Option<Frame> {
     let g = layout.graph();
     let h = g.exception.as_ref()?.handler.as_ref()?;
-    if u.version != 1
-        || !(u.exception_handler || u.termination_handler)
+    if !(u.exception_handler || u.termination_handler)
         || u.chain.is_some()
         || u.frame_register.is_some()
         || u.handler_rva != Some(h.target_rva)
         || !table.matches_c_handler(h)
         || h.owner_rva != g.range.begin_rva
         || !protected_after_setup(&table.ranges, u.prologue_size, u.termination_handler)
+        || !layout.open_tables.is_empty()
+        || layout.terminal_site().is_some()
+    {
+        return None;
+    }
+    if g.blocks.first()?.end_rva < g.range.begin_rva.checked_add(u.prologue_size.into())? {
+        if table.c_cookie().is_some() {
+            return None;
+        }
+        return split_dispatch(g, u, &table.ranges);
+    }
+    // The structural v2 proof checks the imported C personality, the
+    // protected ranges and each epilogue. Positional argument homes can
+    // precede the first push without a corresponding SAVE_NONVOL.
+    if u.version == 2 && table.c_cookie().is_none() {
+        return v2_dispatch_prefix(g, u);
+    }
+    if u.version == 1
+        && table.c_cookie().is_none()
+        && captures_entry(g)
+        && matches!(u.codes.first()?.op, Operation::Allocate { .. })
+        && u.codes
+            .iter()
+            .all(|c| matches!(c.op, Operation::Push { .. } | Operation::Allocate { .. }))
+    {
+        return captured_dispatch(g, u, table);
+    }
+    if u.version != 1
         || !u
             .codes
             .iter()
             .any(|c| matches!(c.op, Operation::Save { .. }))
-        || !layout.open_tables.is_empty()
-        || layout.terminal_site().is_some()
-        || g.blocks.first()?.end_rva < g.range.begin_rva.checked_add(u.prologue_size.into())?
     {
         return None;
     }
@@ -311,6 +906,192 @@ pub(super) fn dispatch_setup(
     })
 }
 
+// An initial argument test may bypass frame setup and branch directly
+// to the final RET. The only other edge to that RET must physically
+// undo every unwind operation. Never seed the shared return as a pad.
+fn split_dispatch(g: &cfg::Graph, u: &UnwindInfo, ranges: &[cfg::ProtectedRange]) -> Option<Frame> {
+    let split = super::frame::EntrySplit::prove(g, u)?;
+    let [first, .., release, ret] = g.blocks.as_slice() else {
+        return None;
+    };
+    let branch = first.instructions.last()?.rva;
+    let last = release.instructions.last()?.rva;
+    let leaf = split.leaf.checked_sub(g.range.begin_rva)?;
+    if u.version != 1
+        || !u.exception_handler
+        || u.termination_handler
+        || u.stack_bytes == 0
+        || !g.unvisited.is_empty()
+        || g.instructions()
+            .any(|l| l.instruction.flow == Flow::Return && l.rva != split.leaf)
+        || ret.begin_rva != split.leaf
+        || ret.end_rva != g.range.end_rva
+        || ranges
+            .iter()
+            .any(|r| r.end_offset > leaf || r.landing_offset.is_none_or(|off| off >= leaf))
+        || !split.released(release, u, &BTreeMap::new())
+        || !release.edges.iter().any(|e| {
+            e.kind == cfg::EdgeKind::Fallthrough
+                && e.target_rva == Some(i64::from(split.leaf))
+                && e.resolution == cfg::Resolution::Block
+        })
+        || g.edges().any(|e| {
+            e.target_rva == Some(i64::from(split.leaf))
+                && e.from_rva != branch
+                && e.from_rva != last
+        })
+    {
+        return None;
+    }
+    let mut physical = u.clone();
+    physical.handler_rva = None;
+    physical.exception_handler = false;
+    let frame = decode(g, &physical, None, true).ok()?;
+    frame.check_fixed_record(u, u.handler_rva).ok()?;
+    Some(frame)
+}
+
+// A register holding entry RSP is not a SAVE_NONVOL. Check every path
+// while the temporary is live, including paths that bypass its first kill.
+// Only plain initializations in the owned frame or incoming homes may use it.
+fn captured_dispatch(g: &cfg::Graph, u: &UnwindInfo, table: &cfg::ExceptionTable) -> Option<Frame> {
+    let entry = g.range.begin_rva;
+    let alias = capture(&g.instructions().next()?.instruction)?;
+    let reg = integer_view(alias, 64)?.0 as u8;
+    let bit = 1u64 << reg;
+    let frame = linear(g, u, u.handler_rva).ok()?;
+    let owned = |lo: i32, hi: i32| {
+        equivalence::paired_home(&frame, lo, hi)
+            || (lo >= 32 - frame.size() && frame.owns_local(lo, hi))
+    };
+    // Explore both incoming states at a join. A path with a partially
+    // overwritten base cannot justify an address on any other path.
+    let mut pending = vec![(entry, false)];
+    let mut seen = BTreeSet::new();
+    'live: while let Some((pc, mut byte)) = pending.pop() {
+        if !seen.insert((pc, byte)) {
+            continue;
+        }
+        let block = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+        let start = if pc == entry {
+            frame.body_start(block)
+        } else {
+            0
+        };
+        let mut zero = 0u16;
+        for l in &block.instructions[start..] {
+            let i = &l.instruction;
+            if i.modifier.is_some()
+                || table
+                    .ranges
+                    .iter()
+                    .any(|r| r.landing_offset == Some(l.rva - entry))
+            {
+                return None;
+            }
+            if i.flow == Flow::Call && i.direct_target().is_some() {
+                continue 'live;
+            }
+            let operands = i.operands.as_slice();
+            if (matches!(i.mnemonic, "rol" | "ror" | "shl" | "shr" | "sar")
+                || (i.mnemonic == "imul" && operands.len() > 1))
+                && operands.iter().all(|op| {
+                    matches!(op, Operand::Immediate { .. } | Register { .. })
+                        && reg_num(*op) != Some(reg)
+                })
+            {
+                zero = slots::transfer_zero(zero, i);
+                continue;
+            }
+            // SETcc establishes just the low byte. Do not turn it into a
+            // full kill or authorize subsequent address formation.
+            let low = Register {
+                name: if reg == 0 { "al" } else { "r11b" },
+                bits: 8,
+            };
+            if i.mnemonic.starts_with("set") && operands == [low] {
+                byte = true;
+                continue;
+            }
+            if byte && i.mnemonic == "test" && operands == [low, low] {
+                continue;
+            }
+            if byte
+                && i.mnemonic == "mov"
+                && let [base_mem!("rsp", offset, 8), src] = operands
+                && *src == low
+            {
+                let lo = offset.checked_sub(frame.size())?;
+                if !owned(lo, lo.checked_add(1)?) {
+                    return None;
+                }
+                continue;
+            }
+            let (reads, defs) = structural::effects(i);
+            if reads & bit != 0 {
+                let [base_mem!(base, disp, bits), src] = i.operands.as_slice() else {
+                    return None;
+                };
+                if byte
+                    || *base != alias
+                    || !matches!(bits, 8 | 16 | 32 | 64)
+                    || i.flow != Flow::Next
+                {
+                    return None;
+                }
+                let end = disp.checked_add(i32::from(*bits / 8))?;
+                if !owned(*disp, end) {
+                    return None;
+                }
+                let source = reg_num(*src);
+                let immediate = matches!(src, Operand::Immediate { .. });
+                match i.mnemonic {
+                    "mov" if immediate || source.is_some_and(|s| s != reg && s != 4) => {}
+                    "and"
+                        if matches!(src, Operand::Immediate { raw: 0, .. })
+                            || source.is_some_and(|n| zero & (1 << n) != 0) => {}
+                    _ => return None,
+                }
+            } else if defs & bit != 0 {
+                continue 'live;
+            }
+            zero = slots::transfer_zero(zero, i);
+        }
+        if block.edges.is_empty() {
+            return None;
+        }
+        for edge in &block.edges {
+            if edge.resolution != cfg::Resolution::Block || edge.kind == cfg::EdgeKind::Call {
+                return None;
+            }
+            let target = u32::try_from(edge.target_rva?).ok()?;
+            if target == entry {
+                return None;
+            }
+            pending.push((target, byte));
+        }
+    }
+    Some(frame)
+}
+
+fn v2_dispatch_prefix(g: &cfg::Graph, u: &UnwindInfo) -> Option<Frame> {
+    if u.version != 2
+        || u.epilogues.is_empty()
+        || !u.exception_handler
+        || u.termination_handler
+        || u.handler_rva.is_none()
+        || !u.codes.iter().all(|c| {
+            matches!(
+                c.op,
+                Operation::Push { .. } | Operation::Allocate { .. } | Operation::Save { .. }
+            )
+        })
+    {
+        return None;
+    }
+    linear_setup(g, u, u.handler_rva).ok()
+}
+
 fn relocated_setup(g: &cfg::Graph, u: &UnwindInfo) -> Option<Frame> {
     relocated_rbp(g, u).or_else(|| {
         let b = g.blocks.first()?;
@@ -318,11 +1099,24 @@ fn relocated_setup(g: &cfg::Graph, u: &UnwindInfo) -> Option<Frame> {
         let end = b.begin_rva.checked_add(u.prologue_size.into())?;
         let alloc = u.codes.iter().find(|c| matches!(c.op, Operation::Allocate { .. }))?;
         let first = b.begin_rva.checked_add(alloc.end_offset.into())?;
-        let mut prefix = b.instructions.iter().take_while(|l| l.rva < first)
-            .skip_while(|l| argument(l, None).is_some());
-        if u.version != 1 || u.handler_rva.is_some() || end > b.end_rva
+        // The capture must still denote entry RSP at the allocation.
+        // Intervening pushes and stores through the capture preserve it.
+        // The split decoder checks their sources, slots and unwind offsets.
+        let setup = b.instructions.partition_point(|l| l.rva < first);
+        let (sub, prefix) = b.instructions[..setup].split_last()?;
+        let mut prefix = prefix.iter().skip_while(|l| argument(l, None).is_some());
+        if u.version != 1
+            || u.handler_rva.is_some()
+            || end > b.end_rva
             || capture(&prefix.next()?.instruction) != Some(alias)
-            || prefix.next()?.instruction.mnemonic != "sub" || prefix.next().is_some()
+            || sub.instruction.mnemonic != "sub"
+            || !prefix.all(|l| {
+                let i = &l.instruction;
+                i.mnemonic == "push"
+                    || (i.mnemonic == "mov"
+                        && matches!(i.operands.as_slice(),
+                            [base_mem!(base, _, _), Register { .. }] if *base == alias))
+            })
             || !b.instructions.iter().take_while(|l| l.rva < end).any(|l|
                 matches!(l.instruction.operands.as_slice(), [base_mem!(base, _, 64), _] if *base == alias))
         {
@@ -592,6 +1386,7 @@ fn check_setup_prefix(
                     || working_base
                     || (l.rva == root && alias.is_some())
                     || argument(l, alias).is_some()
+                    || scalar_home(l).is_some()
                     || frame.prologue.iter().any(|c| u32::from(c.end_offset) == at
                         && !matches!(c.op, Operation::Save { .. }))),
             "unmodeled boundary operation"
@@ -620,6 +1415,44 @@ pub(super) fn cleanup_setup(
     Ok(frame)
 }
 
+// A scalar-first argument prefix has no unwind codes of its own. Decode
+// through the allocation and leave the state store for cleanup_trailer,
+// which checks the full original handler record before emission.
+pub(super) fn scalar_cleanup_prefix(
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    probe: Option<allocate::Probe>,
+) -> Option<Frame> {
+    scalar_home(g.blocks.first()?.instructions.first()?)?;
+    let last = u.codes.first()?;
+    if !matches!(last.op, Operation::Allocate { .. }) || last.end_offset >= u.prologue_size {
+        return None;
+    }
+    let mut physical = u.clone();
+    physical.prologue_size = last.end_offset;
+    scalar_setup(g, &physical, probe)
+}
+
+// Without UWOP_SET_FPREG, a biased RBP is an ordinary local base.
+// Prove its save and exact bias before locating the FH3 state slot.
+pub(super) fn working_cleanup_prefix(g: &cfg::Graph, u: &UnwindInfo) -> Option<Frame> {
+    let last = u.codes.first()?;
+    if u.version != 1
+        || last.end_offset >= u.prologue_size
+        || !matches!(last.op, Operation::Allocate { .. })
+        || !u.codes[1..]
+            .iter()
+            .all(|c| matches!(c.op, Operation::Push { .. }))
+    {
+        return None;
+    }
+    let mut physical = u.clone();
+    physical.prologue_size = last.end_offset;
+    let frame = decode(g, &physical, None, false).ok()?;
+    frame.frame_pointer?;
+    Some(frame)
+}
+
 pub(super) fn cleanup_state(i: &Decoded, frame: &Frame, slot: u32, alias: Option<&str>) -> bool {
     let [
         base_mem!(base, disp, 64),
@@ -644,6 +1477,68 @@ pub(super) fn cleanup_state(i: &Decoded, frame: &Frame, slot: u32, alias: Option
     i.mnemonic == "mov"
         && i.modifier.is_none()
         && i64::from(bias) + i64::from(*disp) == i64::from(slot)
+}
+
+// SizeOfProlog can include a final FH3 state initialization. The store
+// changes no unwind state. Keep it in the SSA body and account for the
+// entire declared prefix, including the exact recorded allocation PC.
+pub(super) fn cleanup_trailer(
+    g: &cfg::Graph,
+    frame: &Frame,
+    u: &UnwindInfo,
+    slot: u32,
+    handler: u32,
+) -> Result<()> {
+    let last = u.codes.first().context("missing cleanup allocation")?;
+    ensure!(
+        u.version == 1
+            && u.frame_register.is_none()
+            && matches!(last.op, Operation::Allocate { .. })
+            && last.end_offset != 0
+            && last.end_offset < u.prologue_size
+            && (frame.cookie_slot_available(slot) || g.private_fh3_leaf_slot(u, slot)),
+        "invalid trailing cleanup slot"
+    );
+    let entry = g.range.begin_rva;
+    let begin = entry
+        .checked_add(last.end_offset.into())
+        .context("cleanup PC overflow")?;
+    let end = entry
+        .checked_add(u.prologue_size.into())
+        .context("cleanup end overflow")?;
+    let block = g
+        .blocks
+        .iter()
+        .find(|b| b.begin_rva < begin && b.end_rva >= end)
+        .context("split cleanup initialization")?;
+    let at = block.instructions.partition_point(|l| l.rva < begin);
+    let store = block
+        .instructions
+        .get(at)
+        .context("missing cleanup store")?;
+    ensure!(
+        at != 0
+            && block.instructions[at - 1]
+                .rva
+                .checked_add(block.instructions[at - 1].instruction.len.into())
+                == Some(begin)
+            && store.rva == begin
+            && begin.checked_add(store.instruction.len.into()) == Some(end)
+            && store.instruction.flow == Flow::Next
+            && (matches!(
+                store.instruction.operands.first(),
+                Some(base_mem!("rsp", _, 64))
+            ) || (matches!(
+                store.instruction.operands.first(),
+                Some(base_mem!("rbp", _, 64))
+            ) && frame.saved.contains(&5)
+                && frame.frame_pointer.is_some()))
+            && cleanup_state(&store.instruction, frame, slot, None),
+        "unexpected trailing cleanup operation"
+    );
+    let mut physical = u.clone();
+    physical.prologue_size = last.end_offset;
+    frame.check_fixed_record(&physical, Some(handler))
 }
 
 fn decode_setup(
@@ -672,19 +1567,24 @@ fn decode_setup(
         .begin_rva
         .checked_add(u.prologue_size.into())
         .context("frame overflow")?;
-    let split = if region && probe.is_none() && b.end_rva < end {
-        super::frame::EntrySplit::prove(g, u)
+    let split = if region && b.end_rva < end {
+        super::frame::EntrySplit::with_probe(g, u, probe)
     } else {
         None
     };
     let setup = split.map_or(b.begin_rva, |s| s.setup);
     let limit = if let Some(p) = probe {
-        let second = g.blocks.get(1).context("missing home probe continuation")?;
+        let index = usize::from(split.is_some());
+        let caller = &g.blocks[index];
+        let second = g
+            .blocks
+            .get(index + 1)
+            .context("missing home probe continuation")?;
         ensure!(
             p.subtract == second.begin_rva
-                && p.subtract == b.end_rva
+                && p.subtract == caller.end_rva
                 && p.subtract < end
-                && b.instructions.last().is_some_and(|l| l.rva == p.call),
+                && caller.instructions.last().is_some_and(|l| l.rva == p.call),
             "invalid home probe boundary"
         );
         second.end_rva
@@ -747,6 +1647,19 @@ fn decode_setup(
             alias = Some(name);
             continue;
         }
+        // A nonvolatile home save can precede a scalar argument store.
+        // Require a direct positional store before the first adjustment.
+        if !region
+            && depth == 0
+            && probe.is_none()
+            && alias.is_none()
+            && !stores.is_empty()
+            && starts_with_nonvolatile_save(b)
+            && let Some(slot) = scalar_home(loc)
+        {
+            ensure!(occupied.insert(slot), "duplicate scalar argument home");
+            continue;
+        }
         // XMM0..3 can initialize their own positional home on Win64.
         // This is only a footprint check in exact region emission.
         if region
@@ -773,6 +1686,19 @@ fn decode_setup(
             ensure!(occupied.insert(arg.entry_offset), "duplicate argument home");
             continue;
         }
+        // An incoming argument can be copied into a saved RBP while
+        // vector saves are still being scheduled. Keep this move on the
+        // ordinary register-write path, with the same save-PC checks.
+        let argument_rbp = region
+            && probe.is_none()
+            && frame.frame_pointer.is_none()
+            && i.mnemonic == "mov"
+            && matches!(i.operands.as_slice(), [
+                Register { name: "rbp", bits: 64 },
+                src @ Register { name: "rcx" | "rdx" | "r8" | "r9", bits: 64 }
+            ] if reg_num(*src).is_some_and(|r| g.instructions()
+                .take_while(|l| l.rva < loc.rva)
+                .all(|l| writes(&l.instruction) & (1 << r) == 0)));
         // Some prologues use RBP as a fixed base without UWOP_SET_FPREG.
         // Only accept an already pushed RBP. The unwind base stays RSP.
         if let [
@@ -782,6 +1708,7 @@ fn decode_setup(
             },
             src,
         ] = i.operands.as_slice()
+            && !argument_rbp
         {
             let bias = match (i.mnemonic, src) {
                 (
@@ -817,7 +1744,21 @@ fn decode_setup(
         let scheduled = frame.allocation != 0
             && i.flow == Flow::Next
             && (region
-                || (probe.is_none()
+                || ((probe.is_none()
+                    || matches!(
+                        (i.mnemonic, i.operands.as_slice()),
+                        ("cmp", [base_mem!("rip", _, 32), Operand::Immediate { .. }])
+                            | (
+                                "mov",
+                                [
+                                    Register { bits: 64, .. },
+                                    Register {
+                                        name: "rcx" | "rdx" | "r8" | "r9",
+                                        bits: 64
+                                    }
+                                ]
+                            )
+                    ))
                     && u.codes.iter().any(|c| {
                         c.end_offset > end_offset && matches!(c.op, Operation::SaveXmm { .. })
                     })));
@@ -953,7 +1894,7 @@ fn decode_setup(
                     });
                 ensure!(
                     reg != 4
-                        && reg != 5
+                        && (reg != 5 || (argument_rbp && saved_home))
                         && (!nonvolatile(reg) || frame.saved.contains(&reg) || saved_home),
                     "clobber before unwind save"
                 );
@@ -1105,13 +2046,23 @@ fn independent_of_release(i: &Decoded) -> bool {
     if (uses | defs) & PAIR == 0 {
         return true;
     }
+    // Register shifts and rotates only write their explicit destination
+    // and flags. The count is an immediate, an implicit one or CL.
+    if matches!(i.mnemonic, "shl" | "shr" | "sar" | "rol" | "ror") {
+        return matches!(i.operands.as_slice(),
+            [Register { name, bits }, Operand::Immediate { .. } | Operand::Constant { value: 1 } | Register { name: "cl", bits: 8 }]
+            if structural::mask(name, *bits) & PAIR == 0);
+    }
     if i.operands.len() < 2 && !i.mnemonic.starts_with("set") {
         return false;
     }
     if !(ops::scalar_sse(i.mnemonic)
         || matches!(
             i.mnemonic,
-            "movss"
+            "imul"
+                | "cvtdq2pd"
+                | "cvtps2pd"
+                | "movss"
                 | "movsd"
                 | "movd"
                 | "movq"
@@ -1155,12 +2106,75 @@ pub(super) struct Release {
     pub(super) vectors: BTreeMap<u32, u8>,
 }
 impl Release {
+    pub(super) fn stack_transfer(&self, pc: u32) -> bool {
+        self.site == pc || self.definition == pc
+    }
+
     pub(super) fn delta(&self) -> (u32, i64) {
         (self.site, i64::from(self.bytes))
     }
 }
 
 impl Frame {
+    // Exception paths can enter independently. For a GS C return,
+    // require the complete release in one block: the R11 definition,
+    // exactly one matching restore per home, the RSP move and all POPs.
+    pub(super) fn scoped_home_release(&self, block: &cfg::Block) -> Option<(u32, i64)> {
+        if self.frame_pointer.is_some()
+            || self.xmm_saves().next().is_some()
+            || !block.edges.is_empty()
+            || block.instructions.last()?.instruction.flow != Flow::Return
+        {
+            return None;
+        }
+        let release = self.home_release(block)?;
+        let count = release.restores.len();
+        (release.definition == block.begin_rva
+            && release.index == count + 1
+            && self.homes().count() == count
+            && self
+                .homes()
+                .all(|(reg, _)| release.restores.values().filter(|&&r| r == reg).count() == 1))
+        .then(|| release.delta())
+    }
+
+    // Local loads and stores still execute in the body before MOV RSP,R11.
+    // Prove their complete byte range misses the saves, and do not permit
+    // either stack base as a value. The usual body checks handle the data.
+    fn local_release_move(&self, i: &Decoded) -> bool {
+        if !matches!(
+            i.mnemonic,
+            "mov"
+                | "movss"
+                | "movsd"
+                | "movups"
+                | "movaps"
+                | "movdqu"
+                | "movdqa"
+                | "movapd"
+                | "movupd"
+        ) {
+            return false;
+        }
+        let (reg, mem) = match i.operands.as_slice() {
+            [r @ Register { .. }, m @ Memory { .. }] | [m @ Memory { .. }, r @ Register { .. }] => {
+                (r, m)
+            }
+            _ => return false,
+        };
+        let (Register { name, bits }, base_mem!("rsp", off, width)) = (reg, mem) else {
+            return false;
+        };
+        let Some(start) = off.checked_sub(self.size()) else {
+            return false;
+        };
+        structural::mask(name, *bits) & ((1 << 4) | (1 << 11)) == 0
+            && matches!(width, 8 | 16 | 32 | 64 | 128)
+            && start
+                .checked_add(i32::from(*width / 8))
+                .is_some_and(|end| self.owns_local(start, end))
+    }
+
     pub(super) fn home_release(&self, b: &cfg::Block) -> Option<Release> {
         if self.allocation == 0
             || (self.homes().next().is_none() && self.xmm_saves().next().is_none())
@@ -1271,7 +2285,7 @@ impl Frame {
                 // between the release LEA and MOV. Only exact unwind slots
                 // qualify. Normal restore dataflow checks the final value.
                 _ if self.restore(i).is_some() || self.home_restore(i).is_some() => {}
-                _ if independent_of_release(i) => {}
+                _ if independent_of_release(i) || self.local_release_move(i) => {}
                 _ => return None,
             }
         }
@@ -1280,7 +2294,7 @@ impl Frame {
 }
 
 fn writes(i: &Decoded) -> u16 {
-    if i.mnemonic == "out" {
+    if matches!(i.mnemonic, "out" | "write_cr8") {
         return 0;
     }
     if i.mnemonic == "cpuid" {
@@ -1295,6 +2309,9 @@ fn writes(i: &Decoded) -> u16 {
     {
         return 0;
     }
+    if i.scan_width().is_some() {
+        return (1 << 1) | (1 << 7);
+    }
     if i.repeat_width().is_some() {
         return (1 << 6) | (1 << 7);
     }
@@ -1308,6 +2325,179 @@ fn writes(i: &Decoded) -> u16 {
         .take(n)
         .filter_map(|op| reg_num(*op))
         .fold(0, |m, r| m | (1 << r))
+}
+
+/// Schedule a separate retry only after the existing fixed-layout and
+/// region proofs have had a chance to preserve their original placement.
+#[derive(Debug)]
+pub(super) struct ExtendedExit;
+impl std::fmt::Display for ExtendedExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("extended frame exit")
+    }
+}
+impl std::error::Error for ExtendedExit {}
+
+// A full-width zeroing write immediately before an indexed LEA in the
+// same basic block is sufficient to prove a single address. Only the
+// origin walk uses this view. Selection preserves both instructions.
+pub(super) fn zero_index_lea(frame: &Frame, code: &[cfg::Located]) -> Option<cfg::Located> {
+    let [.., zero, lea] = code else { return None };
+    let i = &lea.instruction;
+    if i.mnemonic != "lea" || i.flow != Flow::Next || i.modifier.is_some() {
+        return None;
+    }
+    let [
+        Register { bits: 64, .. },
+        Memory {
+            base: Some(base),
+            index: Some(index),
+            address_bits: 64,
+            segment: None,
+            ..
+        },
+    ] = i.operands.as_slice()
+    else {
+        return None;
+    };
+    frame.entry_base(base)?;
+    let (r, 0) = integer_view(index, 64)? else {
+        return None;
+    };
+    let z = &zero.instruction;
+    if r == 4
+        || (r == 5 && frame.frame_pointer.is_some())
+        || zero.rva.checked_add(u32::from(z.len))? != lea.rva
+        || z.mnemonic != "xor"
+        || z.modifier.is_some()
+        || z.flow != Flow::Next
+        || !matches!(z.operands.as_slice(),
+            [a @ Register { bits: 32 | 64, .. }, b] if a == b && reg_num(*a) == Some(r as u8))
+    {
+        return None;
+    }
+    let mut view = lea.clone();
+    if let Memory { index, scale, .. } = &mut view.instruction.operands[1] {
+        *index = None;
+        *scale = 1;
+    }
+    Some(view)
+}
+
+/// A call with a local continuation keeps the caller's frame live. It
+/// cannot stand in for a return, a tail transfer or a split epilogue.
+/// The ordinary home verifier still checks every path back to RET.
+pub(super) fn returning_calls(frame: &Frame, g: &cfg::Graph, f: &Function) -> Result<bool> {
+    for b in &g.blocks {
+        match &f.blocks[&b.begin_rva].exit {
+            Exit::Return { .. } | Exit::Jump { .. } | Exit::Branch { .. } => {}
+            Exit::UnknownTarget { site }
+                if matches!(
+                    site.frontier.transfer,
+                    ir::Transfer::DirectCall | ir::Transfer::IndirectCall
+                ) && site.dispatch.is_empty()
+                    && site.condition.is_none()
+                    && site.otherwise.is_none()
+                    && site
+                        .continuation
+                        .as_ref()
+                        .is_some_and(|t| t.rva == b.end_rva && f.blocks.contains_key(&t.rva)) => {}
+            _ => return Err(ExtendedExit.into()),
+        }
+    }
+    ensure!(frame.valid_call_frame(), "invalid saved-register call area");
+    ensure!(
+        frame.shared_epilogues(g).is_none(),
+        "split saved-register call epilogue"
+    );
+    // A dynamic stack address is not a constant byte interval. Require
+    // a separate origin walk for every captured or computed stack base.
+    let mut origins = frame.frame_pointer.is_some() || captures_entry(g);
+    let stack = |r| {
+        matches!(r, "rsp" | "esp") || (frame.frame_pointer.is_some() && matches!(r, "rbp" | "ebp"))
+    };
+    for block in &g.blocks {
+        let release = frame.home_release(block);
+        let start = if block.begin_rva == g.range.begin_rva {
+            frame.body_start(block)
+        } else {
+            0
+        };
+        for loc in &block.instructions[start..] {
+            let i = &loc.instruction;
+            ensure!(
+                !allocate::stack_xor(i),
+                "unresolved saved-register stack address"
+            );
+            for op in &i.operands {
+                let Memory {
+                    base,
+                    index,
+                    displacement,
+                    ..
+                } = op
+                else {
+                    continue;
+                };
+                ensure!(
+                    !index.is_some_and(stack) && !(base.is_some_and(stack) && index.is_some()),
+                    "unresolved saved-register stack address"
+                );
+                if i.mnemonic == "lea" && base.is_some_and(stack) {
+                    origins = true;
+                    if release.as_ref().is_some_and(|p| p.definition == loc.rva) {
+                        continue;
+                    }
+                    let lo = base
+                        .and_then(|r| frame.entry_base(r))
+                        .and_then(|base| base.checked_add(*displacement))
+                        .context("invalid saved-register address")?;
+                    ensure!(
+                        lo.checked_add(1).is_some_and(|hi| frame.owns_local(lo, hi)
+                            || equivalence::paired_home(frame, lo, hi)),
+                        "unresolved saved-register stack address"
+                    );
+                }
+            }
+        }
+    }
+    Ok(origins)
+}
+
+/// Prove the address at each access before adding its byte footprint.
+/// The selected instruction retains its actual base register. Only the
+/// verifier sees an equivalent RSP-relative operand.
+pub(super) fn verify_call_bases(
+    a: &Analyzer<'_>,
+    frame: &Frame,
+    g: &cfg::Graph,
+    f: &Function,
+    bodies: &BTreeMap<u32, std::ops::Range<usize>>,
+    events: &mut BTreeMap<u32, Vec<Access>>,
+    argc: u8,
+) -> Result<()> {
+    let aliases = origins::compact_views(a, frame, g, f, bodies)?;
+    for block in &g.blocks {
+        let ops = events
+            .get_mut(&block.begin_rva)
+            .context("missing call block")?;
+        for l in &block.instructions[bodies[&block.begin_rva].clone()] {
+            if let Some(view) = aliases.get(&l.rva) {
+                ensure!(
+                    frame.home_restore(&view.instruction).is_none(),
+                    "ambiguous alias restore"
+                );
+                let op = slots::home_call_access(frame, view, argc)?
+                    .context("unclassified saved-register alias")?;
+                let pos = ops
+                    .binary_search_by_key(&l.rva, |e| e.source_rva)
+                    .err()
+                    .context("duplicate saved-register access")?;
+                ops.insert(pos, op);
+            }
+        }
+    }
+    check_overlap(frame, events)
 }
 
 pub(super) fn check_overlap(frame: &Frame, events: &BTreeMap<u32, Vec<Access>>) -> Result<()> {
@@ -1374,16 +2564,14 @@ pub(super) fn verify_entries(
         old.1 |= new.1;
         *old != before
     });
-    // An exceptional entry inherits the active frame, but no restore
-    // or register alias from the path that raised the exception.
+    // An exceptional entry inherits the active frame and no restores.
+    // With a verified dispatch filter, conservatively treat the entry
+    // capture as live on every landing path until a full overwrite.
     if let Some(entries) = entries {
-        ensure!(
-            alias.is_none() && guard.is_none(),
-            "ambiguous landing frame"
-        );
+        ensure!(guard.is_none(), "ambiguous landing frame");
         for &pc in entries {
             ensure!(blocks.contains_key(&pc), "missing landing block");
-            flow.seed(pc, (0, false));
+            flow.seed(pc, (0, alias.is_some()));
         }
     }
     while let Some(pc) = flow.pop() {
@@ -1393,8 +2581,8 @@ pub(super) fn verify_entries(
             .binary_search_by_key(&pc, |b| b.begin_rva)
             .ok()
             .context("missing home block")?];
-        let skip = if guard.is_some_and(|s| pc == s.setup) {
-            frame.prologue.len()
+        let skip = if let Some(split) = guard.filter(|s| pc == s.setup) {
+            frame.prologue.len() + usize::from(split.captured)
         } else if pc == root {
             frame.body_start(block)
         } else {
@@ -1494,13 +2682,15 @@ pub(super) fn verify_entries(
             && !active.contains(&pc)
             && block.instructions.last().unwrap().instruction.flow != Flow::Trap
         {
-            // Only the exact common-prefix return verified in decode_split
-            // can leave a deferred register in its untouched entry state.
+            // split_frame checks the release against the common prefix
+            // and rejects any write before a deferred save. The early
+            // path still owes every register actually saved on that path.
             let mut pending = 0;
             if block
                 .instructions
                 .last()
                 .is_some_and(|l| l.instruction.flow == Flow::Return)
+                || delayed::direct_tail(block)
             {
                 let end = block
                     .end_rva

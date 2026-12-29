@@ -788,3 +788,336 @@ int main(void) {
         }
     }
 }
+
+#[test]
+fn private_tail_home_needs_a_restored_wrapper_and_matching_call_on_every_path() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("exact", 48, "", 72, ""),
+        ("wrong_restore", 56, "", 72, ""),
+        ("skipped", 48, "test %ecx,%ecx\nje 1f", 72, ""),
+        ("neighbor", 48, "", 68, ""),
+        ("clobber", 48, "", 72, "mov $0,%r8d"),
+        ("mismatch", 48, "", 64, ""),
+    ];
+    let mut asm = String::from(
+        r#"
+.text
+.seh_proc produce
+produce:
+.seh_endprologue
+xor %eax,%eax
+ret
+.seh_endproc
+"#,
+    );
+    for (name, restore, branch, slot, kill) in cases {
+        writeln!(
+            asm,
+            r#"
+.seh_proc wrapper_{name}
+wrapper_{name}:
+mov %rbx,8(%rsp)
+push %rdi
+.seh_pushreg %rdi
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_savereg %rbx,48
+.seh_endprologue
+mov %rdx,%rbx
+mov %rcx,%rdi
+call produce
+mov %rax,%r8
+mov %rbx,%rdx
+mov %rdi,%rcx
+mov {restore}(%rsp),%rbx
+add $32,%rsp
+pop %rdi
+.byte 0xe9
+.long target_{name} - . - 4
+.seh_endproc
+.globl marker_{name}
+marker_{name}:
+ret
+.seh_proc target_{name}
+target_{name}:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+{branch}
+lea {slot}(%rsp),%r8
+{kill}
+call produce
+1: mov 72(%rsp),%eax
+test %eax,%eax
+je 2f
+int $0x29
+2: add $40,%rsp
+ret
+.seh_endproc
+"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("wrapper.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "wrapper");
+    let a = Analyzer::new(&bytes).unwrap();
+    let c = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in cases {
+        let pc = entry(&a, &format!("marker_{name}")) + 1;
+        let mut trace = vec![];
+        let result = c.compile_traced(pc, |s, e| trace.push((s, format!("{e:#}"))));
+        if name != "exact" {
+            assert!(result.is_err(), "{name} {trace:?}");
+            continue;
+        }
+        let Ok(CompiledRange::Fixed(body)) = result else {
+            panic!("{name} {trace:?} {:?}",result.err())
+        };
+        assert!(
+            body.paired_reads
+                .iter()
+                .any(|r| r.entry_offset == 32 && r.bytes == 4 && r.read && !r.write)
+        );
+        assert!(body.input_contract.is_none() && body.stack_writes.is_empty());
+        body.ssa.verify().unwrap();
+    }
+}
+
+#[test]
+fn private_home_output_requires_a_matching_object_on_all_paths() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\n");
+    let variants = [
+        ("known", "", "QueryPerformanceCounter", 56, ""),
+        ("wrong", "", "GetCurrentProcessId", 56, ""),
+        ("neighbor", "", "QueryPerformanceCounter", 64, ""),
+        ("partial", "", "QueryPerformanceCounter", 60, ""),
+        (
+            "clobber",
+            "",
+            "QueryPerformanceCounter",
+            56,
+            "xor %ecx,%ecx",
+        ),
+        (
+            "bypass",
+            "test %edx,%edx\njz 1f",
+            "QueryPerformanceCounter",
+            56,
+            "",
+        ),
+    ];
+    for (name, branch, import, offset, setup) in variants {
+        writeln!(
+            asm,
+            r#"
+.globl marker_{name}
+marker_{name}:
+ret
+.seh_proc private_{name}
+private_{name}:
+pushq %rbp
+.seh_pushreg %rbp
+movq %rsp,%rbp
+subq $32,%rsp
+.seh_stackalloc 32
+.seh_endprologue
+andq $0,16(%rbp)
+leaq 16(%rbp),%rcx
+call *__imp_GetSystemTimeAsFileTime(%rip)
+{branch}
+leaq 24(%rbp),%rcx
+{setup}
+call *__imp_{import}(%rip)
+1: movq {offset}(%rsp),%rax
+addq $32,%rsp
+popq %rbp
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("home.s"), asm).unwrap();
+    let image = assembly_image(dir.path(), "home");
+    let a = Analyzer::new(&image).unwrap();
+    let compiler = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in variants {
+        let pc = entry(&a, &format!("marker_{name}")) + 1;
+        assert_eq!(a.map().lookup(pc).unwrap().range.begin_rva, pc);
+        let mut trace = Vec::new();
+        let result =
+            compiler.compile_traced(pc, |stage, err| trace.push((stage, format!("{err:#}"))));
+        if name == "known" {
+            let Ok(CompiledRange::Fixed(body)) = result else {
+                panic!("{trace:?}")
+            };
+            assert!(
+                body.paired_reads
+                    .iter()
+                    .any(|r| r.entry_offset == 16 && r.bytes == 8)
+            );
+            assert!(body.stack_writes.is_empty());
+        } else {
+            assert!(result.is_err(), "{name}: {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn unused_aligned_rbp_requires_a_closed_rsp_frame() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut asm = String::from(".text\n");
+    let cases = [
+        (
+            "scan_byte",
+            "vxorps %ymm2,%ymm2,%ymm2\nvpcmpeqb (%rcx),%ymm2,%ymm1\nvpmovmskb %ymm1,%eax\nvzeroupper",
+            true,
+        ),
+        (
+            "scan_word",
+            "vpxor %ymm2,%ymm2,%ymm2\n1: vpcmpeqw (%rcx,%rdx,2),%ymm2,%ymm1\nvpmovmskb %ymm1,%eax\nadd $16,%rdx\ntest %eax,%eax\nje 1b\nbsf %eax,%eax\nshr $1,%eax\nvzeroupper",
+            true,
+        ),
+        (
+            "legacy_load",
+            "pxor %xmm2,%xmm2\nmovdqa (%rcx),%xmm1\npcmpeqw %xmm2,%xmm1\npmovmskb %xmm1,%eax",
+            true,
+        ),
+        (
+            "two_exits",
+            "je 1f\nmov $1,%eax\nadd $32,%rsp\npop %rbp\nret\n1: xor %eax,%eax",
+            true,
+        ),
+        ("active_frame", "xor %eax,%eax", false),
+        ("active_body", "xor %eax,%eax", false),
+        ("wrong_save", "xor %eax,%eax", false),
+        ("wrong_size", "xor %eax,%eax", false),
+        ("wrong_offset", "xor %eax,%eax", false),
+        ("wrong_mask", "xor %eax,%eax", false),
+        ("wrong_lea", "xor %eax,%eax", false),
+        ("wrong_pop", "xor %eax,%eax", false),
+        ("wrong_release", "xor %eax,%eax", false),
+        ("rbp_escape", "mov %rbp,%rax", false),
+        ("rbp_partial", "movzbl %bpl,%eax", false),
+        ("rbp_address", "movdqa (%rbp),%xmm1", false),
+        ("rbp_index", "vpcmpeqb (%rcx,%rbp),%ymm2,%ymm1", false),
+        ("rsp_address", "mov (%rsp),%eax", false),
+        (
+            "one_bad_path",
+            "test %ecx,%ecx\nje 1f\nmov %rbp,%rax\n1: nop",
+            false,
+        ),
+        ("bad_backedge", "test %ecx,%ecx\nje 2b", false),
+        (
+            "one_bad_exit",
+            "test %ecx,%ecx\nje 1f\nadd $32,%rsp\npop %rbx\nret\n1: nop",
+            false,
+        ),
+        ("calls_out", "call scan_byte", false),
+    ];
+    for (name, body, _) in cases {
+        // REX PUSH RBP. The last recorded unwind operation ends at +6,
+        // but SizeOfProlog also includes the nine bytes of LEA and AND.
+        let saved = if name == "wrong_save" { "rbx" } else { "rbp" };
+        let allocated = if name == "wrong_size" { 48 } else { 32 };
+        let align = match name {
+            "active_frame" => ".seh_setframe %rbp,32\nand $-32,%rbp\n.seh_endprologue",
+            "active_body" => ".seh_setframe %rbp,32\n.seh_endprologue\nand $-32,%rbp",
+            "wrong_mask" => "and $-16,%rbp\n.seh_endprologue",
+            _ => "and $-32,%rbp\n.seh_endprologue",
+        };
+        let pop = if name == "wrong_pop" { "rbx" } else { "rbp" };
+        let release = if name == "wrong_release" { 24 } else { 32 };
+        let bias = if name == "wrong_lea" { 40 } else { 32 };
+        let mut prefix =
+            format!("sub $32,%rsp\n.seh_stackalloc {allocated}\n2: lea {bias}(%rsp),%rbp");
+        if name == "wrong_offset" {
+            prefix = "sub $32,%rsp\n2: lea 32(%rsp),%rbp\n.seh_stackalloc 32".into();
+        }
+        writeln!(
+            asm,
+            r#".globl {name}
+.seh_proc {name}
+{name}:
+.byte 0x40,0x55
+.seh_pushreg %{saved}
+{prefix}
+{align}
+{body}
+add ${release},%rsp
+pop %{pop}
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.join("unused.s"), asm).unwrap();
+    let bytes = assembly_image(dir, "unused");
+    let a = Analyzer::new(&bytes).unwrap();
+    let compiler = RangeCompiler::new(&a).unwrap();
+    for (name, _, accepted) in cases {
+        let at = entry(&a, name);
+        let owner = a.map().lookup(at).unwrap();
+        let unwind = owner.unwind.as_ref().unwrap();
+        assert_eq!(
+            unwind.frame_register,
+            matches!(name, "active_frame" | "active_body").then_some(5)
+        );
+        let mut trace = Vec::new();
+        let result = compiler.compile_traced(at, |stage, e| trace.push((stage, format!("{e:#}"))));
+        if !accepted {
+            assert!(result.is_err(), "{name}");
+            continue;
+        }
+        assert_eq!(
+            (unwind.version, unwind.prologue_size, unwind.stack_bytes),
+            (1, 15, 40)
+        );
+        assert_eq!(unwind.codes.len(), 2);
+        assert_eq!(
+            [unwind.codes[0].end_offset, unwind.codes[1].end_offset],
+            [6, 2]
+        );
+        let CompiledRange::Fixed(body) =
+            result.unwrap_or_else(|e| panic!("{name}: {e:#} {trace:?}"))
+        else {
+            panic!("expected fixed slots for {name}")
+        };
+        assert_eq!(body.frame.frame_pointer, None);
+        assert_eq!(body.frame.saved, [5]);
+        assert_eq!(body.frame.allocation, 32);
+        body.ssa.verify().unwrap();
+        let access = match name {
+            "legacy_load" => Some((16, ir::RangeTag::VectorStart)),
+            "scan_byte" | "scan_word" => Some((1, ir::RangeTag::Vector256Start)),
+            _ => None,
+        };
+        if let Some((alignment, range)) = access {
+            let expected = ir::MemoryEffect::Read { alignment, range };
+            assert!(
+                body.ssa
+                    .blocks
+                    .values()
+                    .any(|b| b.ordered_effects().any(|(_, _, effect)| effect == expected)),
+                "{name}"
+            );
+        }
+        let mut fragment = body.fragment;
+        assert_eq!(fragment.runtime.unwrap().unwind_rva, owner.range.unwind_rva);
+        assert_eq!(
+            &fragment.bytes[..15],
+            &[
+                0x40, 0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x6c, 0x24, 0x20, 0x48, 0x83, 0xe5,
+                0xe0
+            ]
+        );
+        compiler.verify_relocation_slots(at, &fragment).unwrap();
+        fragment.bytes[14] = 0xf0;
+        assert!(compiler.verify_relocation_slots(at, &fragment).is_err());
+    }
+}

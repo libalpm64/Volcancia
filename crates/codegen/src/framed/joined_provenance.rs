@@ -7,6 +7,53 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct State([Option<i64>; 16]);
 
+// A checked entry guard can branch directly to the RET after a normal
+// release. V2 must describe the entire POP suffix and shared RET.
+// V1 has no epilogue records. Both paths still require the exact
+// incoming edges, the tracked R11 value and the unwind-ordered POPs.
+fn shared_epilogue_ret<'g>(
+    g: &'g cfg::Graph,
+    index: usize,
+    release: &cfg::Located,
+    frame: &UnwindInfo,
+) -> Option<&'g cfg::Located> {
+    let block = g.blocks.get(index)?;
+    let [edge] = block.edges.as_slice() else {
+        return None;
+    };
+    let leaf = block.end_rva;
+    let end = leaf.checked_add(1)?;
+    let start = release
+        .rva
+        .checked_add(u32::from(release.instruction.len))?;
+    match frame.version {
+        1 if frame.frame_register.is_none()
+            && frame.chain.is_none()
+            && frame.epilogues.is_empty()
+            && start < leaf => {}
+        2 if frame
+            .epilogues
+            .iter()
+            .any(|e| e.begin_rva == start && start.checked_add(u32::from(e.size)) == Some(end)) => {
+        }
+        _ => return None,
+    }
+    if edge.kind != cfg::EdgeKind::Fallthrough
+        || edge.resolution != cfg::Resolution::Block
+        || edge.target_rva != Some(i64::from(leaf))
+        || edge.from_rva != block.instructions.last()?.rva
+        || super::super::frame::EntrySplit::prove(g, frame)?.leaf != leaf
+        || g.edges()
+            .filter(|e| e.target_rva == Some(i64::from(leaf)))
+            .count()
+            != 2
+    {
+        return None;
+    }
+    let ret = g.blocks.get(index + 1)?.instructions.first()?;
+    (ret.rva == leaf).then_some(ret)
+}
+
 impl State {
     fn merge(&mut self, other: Self) -> bool {
         let before = *self;
@@ -27,8 +74,16 @@ impl State {
 
     // R11 must point just above the allocation. Only the recorded
     // nonvolatile pops, in unwind order, and a plain RET may follow.
-    fn release(&self, frame: &UnwindInfo, suffix: &[cfg::Located]) -> Result<i64> {
-        let (ret, pops) = suffix.split_last().context("missing joined return")?;
+    fn release(
+        &self,
+        frame: &UnwindInfo,
+        suffix: &[cfg::Located],
+        shared: Option<&cfg::Located>,
+    ) -> Result<i64> {
+        let (ret, pops) = match shared {
+            Some(ret) => (ret, suffix),
+            None => suffix.split_last().context("missing joined return")?,
+        };
         ensure!(
             ret.instruction.mnemonic == "ret"
                 && ret.instruction.operands.is_empty()
@@ -134,7 +189,10 @@ impl State {
                     }
                 }
             }
-            Flow::Next if matches!(i.mnemonic, "mul" | "imul" | "div" | "idiv") => {
+            Flow::Next
+                if i.mnemonic == "rdtsc"
+                    || matches!(i.mnemonic, "mul" | "imul" | "div" | "idiv") =>
+            {
                 self.0[0] = None;
                 self.0[2] = None;
             }
@@ -150,10 +208,23 @@ impl State {
 }
 
 fn no_write(i: &Decoded) -> bool {
-    i.is_prefetch()
+    i.mnemonic == "write_cr8"
+        || i.is_prefetch()
         || matches!(
             i.mnemonic,
-            "nop" | "cmp" | "test" | "bt" | "ucomiss" | "ucomisd" | "comiss" | "comisd" | "ptest"
+            "lfence"
+                | "mfence"
+                | "sfence"
+                | "pause"
+                | "nop"
+                | "cmp"
+                | "test"
+                | "bt"
+                | "ucomiss"
+                | "ucomisd"
+                | "comiss"
+                | "comisd"
+                | "ptest"
         )
 }
 
@@ -161,10 +232,10 @@ fn no_write(i: &Decoded) -> bool {
 // register. Implicit multi-output forms must not enter this class.
 fn single_dest(i: &Decoded) -> bool {
     i.repeat_width().is_none()
-        && ((ops::integer(i.mnemonic)
+        && ((i.mnemonic == "read_cr8" || ops::integer(i.mnemonic)
             || matches!(
                 i.mnemonic,
-                "psrldq"
+                "blendps" | "blendpd" | "pblendw" | "psrldq"
                     | "pslldq"
                     | "psrlq"
                     | "psrld"
@@ -556,6 +627,50 @@ impl NonLocal {
     fn external_word_store(&self, i: &Decoded) -> bool {
         i.mnemonic == "stosw" && i.repeat_width() == Some(2) && self.has(7)
     }
+    // A table fill must have a non-frame destination and value on every
+    // path. Bind the full repeat count to an immediately preceding ECX
+    // definition in the same block, so no edge can bypass the bound.
+    fn external_qword_fill(&self, prefix: &[cfg::Located], i: &Decoded) -> bool {
+        let [.., dst, count] = prefix else {
+            return false;
+        };
+        let dst = &dst.instruction;
+        let count = &count.instruction;
+        i.mnemonic == "stosq"
+            && i.repeat_width() == Some(8)
+            && self.has(0)
+            && self.has(7)
+            && dst.mnemonic == "lea"
+            && dst.modifier.is_none()
+            && matches!(
+                dst.operands.as_slice(),
+                [
+                    Register {
+                        name: "rdi",
+                        bits: 64
+                    },
+                    base_mem!(_, _, _)
+                ]
+            )
+            && count.mnemonic == "mov"
+            && count.modifier.is_none()
+            && matches!(count.operands.as_slice(),
+                [Register {name:"ecx",bits:32},Immediate {raw,encoded_bits:32,..}]
+                if *raw > 0 && *raw <= i32::MAX as u64 / 8)
+    }
+    // The four byte-checked stack probes preserve the integer arguments
+    // and allocation size. They only touch the stack being allocated.
+    // Keep existing facts (including unknowns) without manufacturing an
+    // escape. Other calls still take the ordinary Win64 path below.
+    fn visit(&mut self, loc: &cfg::Located, probe: Option<allocate::Probe>) {
+        if loc.instruction.flow == Flow::Call && probe.is_some_and(|p| p.call == loc.rva) {
+            self.set(10, false);
+            self.set(11, false);
+        } else {
+            self.step(&loc.instruction);
+        }
+    }
+
     fn step(&mut self, i: &Decoded) {
         match i.flow {
             Flow::Call => {
@@ -568,6 +683,44 @@ impl NonLocal {
                 self.set(0, !self.escaped);
             }
             Flow::Next if no_write(i) => {}
+            // Accumulator sign extension depends on the accumulator.
+            // CWD writes only DX, retaining the upper bits of RDX.
+            Flow::Next if matches!(i.mnemonic, "cbw" | "cwde" | "cdqe") => {}
+            Flow::Next if matches!(i.mnemonic, "cwd" | "cdq" | "cqo") => {
+                self.set(2, self.has(0) && (i.mnemonic != "cwd" || self.has(2)));
+            }
+            // The memory word selected by a bit index need not be the
+            // nominal one. Keep the escape barrier without discarding
+            // facts about GPRs that the instruction cannot write.
+            Flow::Next
+                if matches!(i.mnemonic, "bts" | "btr" | "btc")
+                    && matches!(i.operands.first(), Some(Memory { .. })) =>
+            {
+                self.escaped = true;
+            }
+            Flow::Next if matches!(i.mnemonic, "cmpxchg" | "xchg" | "xadd") => {
+                // Either outcome of CMPXCHG may occur. The explicit
+                // source is read-only, while the accumulator can change.
+                let compare = i.mnemonic == "cmpxchg";
+                if compare {
+                    self.set(0, false);
+                }
+                for &op in i.operands.iter().take(if compare { 1 } else { 2 }) {
+                    if let Some(r) = reg_num(op) {
+                        self.set(r, false);
+                    } else {
+                        self.escaped = true;
+                    }
+                }
+            }
+            Flow::Next
+                if i.reads_processor_pair()
+                    || (matches!(i.mnemonic, "mul" | "imul" | "div" | "idiv")
+                        && i.operands.len() == 1) =>
+            {
+                self.set(0, false);
+                self.set(2, false);
+            }
             Flow::Next if i.mnemonic == "push" => {
                 if i.operands
                     .first()
@@ -592,6 +745,7 @@ impl NonLocal {
                     Some(dst) => {
                         if let Some(d) = reg_num(dst) {
                             let ok = match (i.mnemonic, i.operands.as_slice()) {
+                                ("read_cr8", [_]) => true,
                                 (
                                     "lea",
                                     [
@@ -604,6 +758,23 @@ impl NonLocal {
                                         },
                                     ],
                                 ) => true,
+                                // A baseless SIB still reads its index. Propagate its origin
+                                // through scaling without creating an exact frame slot.
+                                (
+                                    "lea",
+                                    [
+                                        _,
+                                        Memory {
+                                            base: None,
+                                            index: Some(index),
+                                            address_bits: 64,
+                                            segment: None,
+                                            ..
+                                        },
+                                    ],
+                                ) => {
+                                    integer_view(index, 64).is_some_and(|(r, _)| self.has(r as u8))
+                                }
                                 ("lea", [_, src @ Memory { .. }]) => self.is_non_local_mem(*src),
                                 ("mov" | "movzx" | "movsx" | "movsxd", [_, Register { .. }]) => {
                                     reg_num(i.operands[1]).is_some_and(|s| self.has(s))
@@ -623,6 +794,13 @@ impl NonLocal {
                                 ("mov" | "movzx" | "movsx" | "movsxd", [_, Memory { .. }]) => {
                                     !self.escaped
                                 }
+                                // Three-operand IMUL overwrites the destination. The
+                                // two-operand form still depends on its previous value.
+                                ("imul", [_, src, Immediate { .. }]) => match src {
+                                    Register { .. } => reg_num(*src).is_some_and(|s| self.has(s)),
+                                    Memory { .. } => !self.escaped,
+                                    _ => false,
+                                },
                                 ("xor" | "sub", [a, b]) if a == b => true,
                                 _ if i.mnemonic.starts_with("set") => true,
                                 _ => {
@@ -631,7 +809,8 @@ impl NonLocal {
                                             Register { .. } => {
                                                 reg_num(op).is_some_and(|s| self.has(s))
                                             }
-                                            Immediate { .. } => true,
+                                            // The D0/D1 shift and rotate count is implicit.
+                                            Immediate { .. } | Constant { value: 1 } => true,
                                             Memory {
                                                 base: Some("rip"), ..
                                             } => true,
@@ -640,7 +819,10 @@ impl NonLocal {
                                         })
                                 }
                             };
-                            self.set(d, ok);
+                            // A byte or word write still depends on the
+                            // previous high bits, even for MOV and SETcc.
+                            let full = matches!(dst, Register { bits: 32 | 64, .. });
+                            self.set(d, ok && (full || self.has(d)));
                         }
                     }
                     None => {}
@@ -663,6 +845,136 @@ pub(super) struct Origins {
     pub(super) releases: Releases,
 }
 
+// The import supplies only a normal-return contract. No heap bytes are
+// read or inferred, and the escape state of the caller stays unchanged.
+fn heap_alloc_call(a: &Analyzer<'_>, i: &cfg::Located) -> Option<()> {
+    let [base_mem!("rip", d, 64)] = i.instruction.operands.as_slice() else {
+        return None;
+    };
+    if i.instruction.flow != Flow::Call
+        || i.instruction.modifier.is_some()
+        || i.instruction.len != 6
+    {
+        return None;
+    }
+    let slot = i.rva.checked_add(6)?.checked_add_signed(*d)?;
+    let (dll, sym) = a.imports().get(&slot)?.split_once('!')?;
+    (dll.eq_ignore_ascii_case("kernel32.dll") && sym == "HeapAlloc").then_some(())
+}
+
+// Walk backwards from every return of a small, closed wrapper. Stop each
+// path at an exact HeapAlloc import or a full EAX clear. A path reaching
+// entry, a second unknown call or even a partial write to RAX fails.
+fn heap_or_null(a: &Analyzer<'_>, pc: u32) -> Option<()> {
+    let t = a.forwarding_end(pc).ok()?;
+    let rec = a.map().lookup(t)?;
+    let unwind = rec.unwind.as_ref()?;
+    if unwind.chain.is_some() || unwind.handler_rva.is_some() {
+        return None;
+    }
+    if rec.range.begin_rva != t || rec.range.end_rva.checked_sub(t)? > 512 {
+        return None;
+    }
+    let g = a.at(t).ok()?;
+    if g.range.begin_rva != t
+        || g.range.end_rva != rec.range.end_rva
+        || !g.issues.is_empty()
+        || !g.unvisited.is_empty()
+        || g.exception.is_some()
+        || g.blocks.len() > 32
+    {
+        return None;
+    }
+    let mut work = vec![];
+    for (j, b) in g.blocks.iter().enumerate() {
+        let last = &b.instructions.last()?.instruction;
+        if last.flow == Flow::Return {
+            if last.mnemonic != "ret" || !last.operands.is_empty() || !b.edges.is_empty() {
+                return None;
+            }
+            work.push(j);
+        } else if !b.edges.iter().any(|e| e.kind != cfg::EdgeKind::Call) {
+            return None;
+        }
+        if b.edges
+            .iter()
+            .any(|e| e.kind != cfg::EdgeKind::Call && e.resolution != cfg::Resolution::Block)
+        {
+            return None;
+        }
+    }
+    if work.is_empty() {
+        return None;
+    }
+    let mut allocation = false;
+    let mut seen = BTreeSet::new();
+    'next: while let Some(j) = work.pop() {
+        if !seen.insert(j) {
+            continue;
+        }
+        let b = &g.blocks[j];
+        for loc in b.instructions.iter().rev() {
+            let i = &loc.instruction;
+            if i.modifier.is_some() {
+                return None;
+            }
+            if i.flow == Flow::Call {
+                heap_alloc_call(a, loc)?;
+                allocation = true;
+                continue 'next;
+            }
+            if matches!(i.flow, Flow::Conditional | Flow::Jump | Flow::Return) {
+                continue;
+            }
+            match (i.mnemonic, i.operands.as_slice()) {
+                (
+                    "xor",
+                    [
+                        op @ Register {
+                            name: "eax",
+                            bits: 32,
+                        },
+                        other,
+                    ],
+                ) if op == other => continue 'next,
+                ("test" | "cmp", _)
+                | (
+                    "add",
+                    [
+                        Register {
+                            name: "rsp",
+                            bits: 64,
+                        },
+                        Immediate { .. },
+                    ],
+                ) => (),
+                ("pop", [r @ Register { bits: 64, .. }])
+                    if reg_num(*r).is_some_and(nonvolatile) =>
+                {
+                    ()
+                }
+                _ => return None,
+            }
+        }
+        if j == 0 {
+            return None;
+        }
+        let mut found = false;
+        for (k, from) in g.blocks.iter().enumerate() {
+            if from.edges.iter().any(|e| {
+                e.kind != cfg::EdgeKind::Call && e.target_rva == Some(i64::from(b.begin_rva))
+            }) {
+                work.push(k);
+                found = true;
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    allocation.then_some(())
+}
+
 impl Origins {
     pub(super) fn compute(
         g: &cfg::Graph,
@@ -671,6 +983,17 @@ impl Origins {
         resumes: &BTreeSet<u32>,
         catches: &BTreeSet<u32>,
     ) -> Result<Self> {
+        Self::with_image(g, frame, probe, resumes, catches, None)
+    }
+    pub(super) fn with_image(
+        g: &cfg::Graph,
+        frame: &UnwindInfo,
+        probe: Option<allocate::Probe>,
+        resumes: &BTreeSet<u32>,
+        catches: &BTreeSet<u32>,
+        image: Option<&Analyzer<'_>>,
+    ) -> Result<Self> {
+        let mut heap = BTreeMap::new();
         let mut initial = State([None; 16]);
         initial.0[4] = Some(i64::try_from(frame.stack_bytes)?);
         let mut entries = vec![None; g.blocks.len()];
@@ -724,10 +1047,31 @@ impl Origins {
                         }
                     }
                 }
+                // Check the input before updating either state. A later
+                // predecessor can invalidate an earlier non-frame origin.
+                if matches!(loc.instruction.mnemonic, "read_cr8" | "write_cr8") {
+                    let [op] = loc.instruction.operands.as_slice() else {
+                        bail!("invalid split CR8 transfer")
+                    };
+                    let r = reg_num(*op).context("invalid split CR8 register")?;
+                    ensure!(
+                        r != 4 && frame.frame_register != Some(r),
+                        "frame base in split CR8 transfer"
+                    );
+                    if loc.instruction.mnemonic == "write_cr8" {
+                        ensure!(
+                            nl.has(r) && state.0[usize::from(r)].is_none(),
+                            "stack origin in split CR8 write"
+                        );
+                    }
+                }
                 let external = match loc.instruction.operands.first() {
                     Some(&op @ Memory { .. }) => Some(nl.is_non_local_mem(op)),
                     _ if loc.instruction.repeat_width() == Some(2) => {
                         Some(nl.external_word_store(&loc.instruction))
+                    }
+                    _ if loc.instruction.repeat_width() == Some(8) => {
+                        Some(nl.external_qword_fill(&b.instructions[..pos], &loc.instruction))
                     }
                     _ => None,
                 };
@@ -754,11 +1098,31 @@ impl Origins {
                         ]
                     )
                 {
-                    let delta = state.release(frame, &b.instructions[pos + 1..])?;
+                    let shared = if catches.is_empty() && resumes.is_empty() {
+                        shared_epilogue_ret(g, index, loc, frame)
+                    } else {
+                        None
+                    };
+                    let delta = state.release(frame, &b.instructions[pos + 1..], shared)?;
                     releases.insert(b.begin_rva, (loc.rva, delta));
                 }
                 state.step(loc, probe, releases.get(&b.begin_rva).copied())?;
-                nl.step(&loc.instruction);
+                nl.visit(loc, probe);
+                // This extra fact applies only to the return register. Retain
+                // normal call clobbers and the conservative escape barrier.
+                if loc.instruction.flow == Flow::Call
+                    && !nl.has(0)
+                    && let Some(a) = image
+                    && let Some(t) = loc
+                        .instruction
+                        .direct_target()
+                        .and_then(|x| u32::try_from(x).ok())
+                    && *heap
+                        .entry(t)
+                        .or_insert_with(|| heap_or_null(a, t).is_some())
+                {
+                    nl.set(0, true);
+                }
             }
             let local = b
                 .edges
@@ -811,7 +1175,7 @@ impl Origins {
     }
 
     pub(super) fn external_repeat(&self, loc: &cfg::Located) -> bool {
-        loc.instruction.repeat_width() == Some(2) && self.non_local.contains(&loc.rva)
+        matches!(loc.instruction.repeat_width(), Some(2 | 8)) && self.non_local.contains(&loc.rva)
     }
 
     pub(super) fn slot(&self, pc: u32) -> Option<u32> {
@@ -826,7 +1190,10 @@ impl Origins {
         size: u64,
     ) -> bool {
         let i = &loc.instruction;
-        if no_write(i) || matches!(i.mnemonic, "cdq" | "cqo" | "cwd" | "cwde" | "cdqe" | "cbw") {
+        if no_write(i)
+            || i.mnemonic == "rdtsc"
+            || matches!(i.mnemonic, "cdq" | "cqo" | "cwd" | "cwde" | "cdqe" | "cbw")
+        {
             return true;
         }
         // Implicit multiply/divide writes only the volatile accumulator

@@ -1865,6 +1865,56 @@ ret
 }
 
 #[test]
+fn tail_target_requires_a_complete_r11_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\n");
+    let cases = [
+        ("complete", 32, "mov 16(%r11),%rbx", true),
+        ("wrong_slot", 32, "mov 24(%r11),%rbx", false),
+        ("wrong_delta", 24, "mov 16(%r11),%rbx", false),
+        ("clobbered", 32, "xor %r11d,%r11d\nmov 16(%r11),%rbx", false),
+        ("missing", 32, "nop", false),
+    ];
+    for (name, delta, restore, _) in cases {
+        writeln!(
+            asm,
+            r#".globl {name}
+.seh_proc {name}
+{name}:
+.seh_endprologue
+jmp {name}_callee
+.seh_endproc
+.seh_proc {name}_callee
+{name}_callee:
+mov %rbx,8(%rsp)
+push %rdi
+.seh_pushreg %rdi
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_savereg %rbx,48
+.seh_endprologue
+xor %ebx,%ebx
+jmp 1f
+1:
+lea {delta}(%rsp),%r11
+{restore}
+mov %r11,%rsp
+pop %rdi
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(tmp.path().join("r11.s"), asm).unwrap();
+    let bytes = assembly_image(tmp.path(), "r11");
+    let a = Analyzer::new(&bytes).unwrap();
+    for (name, _, _, ok) in cases {
+        let result = compile_with_tails(&a, entry(&a, name), 4);
+        assert_eq!(result.is_ok(), ok, "{name} {:?}", result.as_ref().err());
+    }
+}
+
+#[test]
 fn standalone_replays_tied_register_saves() {
     use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let tmp = tempfile::tempdir().unwrap();
@@ -3554,11 +3604,7 @@ scope_info:
     );
 }
 
-#[test]
-fn joined_cookie_handler_preserves_record_and_checks_source() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
+fn cookie_tail_fixture(dir: &Path) -> Vec<u8> {
     fs::write(
         dir.join("cookie.s"),
         r#"
@@ -3566,6 +3612,16 @@ fn joined_cookie_handler_preserves_record_and_checks_source() {
 .balign 8
 fixture_cookie: .quad 0x12345678
 .text
+.globl tail_to_cookie
+.seh_proc tail_to_cookie
+tail_to_cookie:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+add $40,%rsp
+.byte 0xe9
+.long standalone_cookie - . - 4
+.seh_endproc
 .globl guarded_root
 guarded_root:
 sub $72,%rsp
@@ -3663,6 +3719,29 @@ mov 40(%rsp),%rbx
 add $72,%rsp
 ret
 delayed_end:
+.globl alias_probe
+alias_probe:
+push %rbp
+mov %rsp,%rbp
+mov $8192,%eax
+call ___chkstk_ms
+sub %rax,%rsp
+alias_alloc:
+mov fixture_cookie(%rip),%rax
+.byte 0x48,0x33,0xc4
+mov %rax,-16(%rbp)
+alias_child:
+mov %rbx,40(%rsp)
+mov %rcx,%rbx
+mov -16(%rbp),%rcx
+xor %rsp,%rcx
+call cookie_compare
+mov %rbx,%rax
+mov 40(%rsp),%rbx
+add $8192,%rsp
+pop %rbp
+ret
+alias_end:
 .globl cookie_forward
 cookie_forward:
 .byte 0xe9
@@ -3725,6 +3804,15 @@ delayed_data:
 .byte delayed_saved-delayed_cookie,0x34,5,0,4,0x82,0,0
 .rva cookie_wrapper
 .long 48
+alias_data:
+.byte 25,alias_child-alias_probe,3,0,alias_alloc-alias_probe,1
+.short 1024
+.byte 1,0x50,0,0
+.rva cookie_wrapper
+.long 8176
+alias_child_data:
+.byte 33,5,2,0,5,0x34,5,0
+.rva alias_probe,alias_child,alias_data
 .section .pdata,"dr"
 .rva guarded_root,guarded_child,root_data
 .rva guarded_child,guarded_end,child_data
@@ -3732,10 +3820,364 @@ delayed_data:
 .rva probe_child,probe_end,probe_child_data
 .rva standalone_cookie,standalone_end,root_data
 .rva delayed_cookie,delayed_end,delayed_data
+.rva alias_probe,alias_child,alias_data
+.rva alias_child,alias_end,alias_child_data
+
+.macro stack_buffer name,twice
+.text
+.p2align 4
+.globl \name
+\name:
+push %rbp
+sub $80,%rsp
+lea 32(%rsp),%rbp
+mov %rbx,64(%rbp)
+mov fixture_cookie(%rip),%rax
+.byte 0x48,0x33,0xc5
+mov %rax,40(%rbp)
+\name\()_setup:
+lea 16(%rdx),%rcx
+cmp %rcx,%rdx
+sbb %rax,%rax
+.if \twice == 2
+and %rcx,%rax
+je \name\()_done
+movabs $0xffffffffffffff0,%r8
+cmp $1024,%rax
+ja \name\()_done
+lea 15(%rax),%rcx
+.byte 0x48,0x3b,0xc8
+ja \name\()_round
+.byte 0x49,0x8b,0xc8
+\name\()_round:
+and $-16,%rcx
+.byte 0x48,0x8b,0xc1
+call prefix_probe
+.byte 0x48,0x2b,0xe1
+xor %r11d,%r11d
+.else
+.if \twice == 1
+test %rax,%rcx
+je \name\()_done
+.byte 0x48,0x8d,0x4a,16,0x48,0x3b,0xd1,0x48,0x1b,0xc0,0x48,0x23,0xc1
+cmp $1024,%rax
+lea 16(%rdx),%rax
+ja \name\()_done
+.byte 0x48,0x3b,0xd0,0x48,0x1b,0xc9,0x48,0x23,0xc8
+.else
+and %rax,%rcx
+je \name\()_done
+cmp $1024,%rcx
+ja \name\()_done
+.endif
+lea 15(%rcx),%rax
+.byte 0x48,0x3b,0xc1
+ja \name\()_round
+movabs $0xffffffffffffff0,%rax
+\name\()_round:
+and $-16,%rax
+call prefix_probe
+.byte 0x48,0x2b,0xe0
+.endif
+lea 32(%rsp),%rbx
+test %rbx,%rbx
+je \name\()_done
+movl $0xcccc,(%rbx)
+\name\()_done:
+mov 40(%rbp),%rcx
+xor %rbp,%rcx
+call cookie_compare
+mov 64(%rbp),%rbx
+lea 48(%rbp),%rsp
+pop %rbp
+ret
+\name\()_end:
+.section .xdata,"dr"
+.balign 4
+\name\()_info:
+.byte 25,\name\()_setup-\name,5,0x25
+.byte 14,0x34,12,0,10,0x23,5,0x92,1,0x50,0,0
+.rva cookie_wrapper
+.long 72
+.section .pdata,"dr"
+.rva \name,\name\()_end,\name\()_info
+.endm
+stack_buffer guarded_alloca,0
+stack_buffer repeated_alloca,1
+stack_buffer copied_alloca,2
+
+.text
+.p2align 4
+.globl inline_alloca
+inline_alloca:
+push %rbp
+sub $80,%rsp
+lea 32(%rsp),%rbp
+mov %rbx,64(%rbp)
+mov fixture_cookie(%rip),%rax
+.byte 0x48,0x33,0xc5
+mov %rax,40(%rbp)
+inline_setup:
+test %edx,%edx
+je inline_exit
+mov (%rsp),%eax
+sub $128,%rsp
+lea 32(%rsp),%rbx
+mov (%rbx),%eax
+test %eax,%eax
+cmovne %edx,%eax
+not %eax
+setne %al
+mov %rbx,%rcx
+call inline_use
+inline_exit:
+mov 40(%rbp),%rcx
+xor %rbp,%rcx
+call cookie_compare
+mov 64(%rbp),%rbx
+lea 48(%rbp),%rsp
+pop %rbp
+ret
+inline_end:
+.seh_proc inline_use
+inline_use:
+.seh_endprologue
+xor %eax,%eax
+ret
+.seh_endproc
+.p2align 4
+.seh_proc inline_wrapper
+inline_wrapper:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+mov 56(%r9),%r8
+.byte 0x48,0x8b,0xca,0x49,0x8b,0xd1
+call mask_first
+mov $1,%eax
+add $40,%rsp
+ret
+.seh_endproc
+.p2align 4
+.globl mask_first
+.seh_proc mask_first
+mask_first:
+.byte 0x40,0x53
+.seh_pushreg %rbx
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_endprologue
+.byte 0x45,0x8b,0x18,0x48,0x8b,0xda,0x41,0x83,0xe3,0xf8,0x4c,0x8b,0xc9
+.byte 0x41,0xf6,0x00,0x04,0x4c,0x8b,0xd1,0x74,0x13,0x41,0x8b,0x40,0x08,0x4d,0x63
+.byte 0x50,0x04,0xf7,0xd8,0x4c,0x03,0xd1,0x48,0x63,0xc8,0x4c,0x23,0xd1,0x49,0x63
+.byte 0xc3,0x4a,0x8b,0x14,0x10,0x48,0x8b,0x43,0x10,0x8b,0x48,0x08,0x48,0x03,0x4b
+.byte 0x08,0xf6,0x41,0x03,0x0f,0x74,0x0c,0x0f,0xb6,0x41,0x03,0x83,0xe0,0xf0,0x48
+.byte 0x98,0x4c,0x03,0xc8,0x4c,0x33,0xca,0x49,0x8b,0xc9,0x48,0x83,0xc4,0x20,0x5b,0xe9
+.long cookie_compare - . - 4
+.seh_endproc
+.section .xdata,"dr"
+.balign 4
+inline_info:
+.byte 25,inline_setup-inline_alloca,5,0x25
+.byte 14,0x34,12,0,10,0x23,5,0x92,1,0x50,0,0
+.rva inline_wrapper
+.long 72
+.section .pdata,"dr"
+.rva inline_alloca,inline_end,inline_info
 "#,
     )
     .unwrap();
-    let bytes = assembly_image(dir, "cookie");
+    assembly_image(dir, "cookie")
+}
+
+#[test]
+fn dynamic_cookie_regions_require_checked_size_and_anchored_return() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let tmp = tempfile::tempdir().unwrap();
+    let bytes = cookie_tail_fixture(tmp.path());
+    let a = Analyzer::new(&bytes).unwrap();
+    let file = |at| {
+        let s = a.map().headers.section(at).unwrap();
+        (s.file_offset + at - s.rva) as usize
+    };
+    for name in ["guarded_alloca", "repeated_alloca", "copied_alloca"] {
+        let pc = entry(&a, name);
+        let owner = a.map().lookup(pc).unwrap();
+        assert!(owner.unwind.is_none());
+        let row = owner.range;
+        let mut errors = vec![];
+        let result = RangeCompiler::new(&a)
+            .unwrap()
+            .compile_traced(pc, |s, e| errors.push((s, format!("{e:#}"))));
+        let Ok(CompiledRange::Regions(body)) = result else {
+            panic!("{name} {errors:?}")
+        };
+        assert_eq!(body.fragment.runtime.unwrap().unwind_rva, row.unwind_rva);
+        assert_eq!(body.fragment.retained, 0);
+        assert_eq!(
+            body.fragment.end_rva - body.fragment.begin_rva,
+            row.end_rva - pc
+        );
+        assert!(body.fragment.begin_rva >= a.map().headers.image_size);
+        body.ssa.verify().unwrap();
+        let end = row.end_rva;
+        let reject = |at, value| {
+            let mut changed = bytes.clone();
+            assert_ne!(changed[file(at)], value);
+            changed[file(at)] = value;
+            let image = Analyzer::new(&changed).unwrap();
+            assert!(
+                RangeCompiler::new(&image).unwrap().compile(pc).is_err(),
+                "{name} accepted change at {at:#x}"
+            );
+        };
+        // Bias metadata, LEA displacement, home store, cookie store, JE,
+        // allocation alignment, probe body, pointer, cookie load, restore, release.
+        for (at, value) in [
+            (row.unwind_rva + 9, 0x33),
+            (pc + 9, 48),
+            (pc + 13, 56),
+            (pc + 27, 32),
+            (pc + 41, 0x75),
+            (entry(&a, "prefix_probe") + 7, 0x40),
+            (end - 34, 48),
+            (end - 19, 32),
+            (end - 7, 56),
+            (end - 3, 40),
+        ] {
+            reject(at, value);
+        }
+        // A taken zero-size edge cannot jump straight to the mix or the
+        // restoration sequence, even though both are valid instructions.
+        let skip = bytes[file(pc + 42)];
+        assert_eq!(pc + 43 + u32::from(skip), end - 22);
+        reject(pc + 42, skip + 4);
+        reject(pc + 42, skip + 12);
+        let find = |seq: &[u8]| {
+            let src = &bytes[file(pc)..file(end)];
+            pc + src.windows(seq.len()).position(|w| w == seq).unwrap() as u32
+        };
+        reject(find(&[0xc7, 0x03, 0xcc, 0xcc, 0, 0]) + 1, 0x00);
+        if name == "copied_alloca" {
+            reject(find(&[0x48, 0x83, 0xe1, 0xf0]) + 3, 0xf8);
+            reject(find(&[0x48, 0x2b, 0xe1]) + 2, 0xe2);
+            reject(find(&[0x48, 0x8b, 0xc1, 0xe8]) + 2, 0xc2);
+        } else {
+            reject(find(&[0x48, 0x83, 0xe0, 0xf0]) + 3, 0xf8);
+            reject(find(&[0x48, 0x2b, 0xe0]) + 2, 0xe1);
+        }
+    }
+}
+
+#[test]
+fn inline_stack_probe_requires_an_intact_frame_and_both_touches() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let tmp = tempfile::tempdir().unwrap();
+    let bytes = cookie_tail_fixture(tmp.path());
+    let a = Analyzer::new(&bytes).unwrap();
+    let pc = entry(&a, "inline_alloca");
+    let owner = a.map().lookup(pc).unwrap();
+    assert!(owner.unwind.is_none());
+    let row = owner.range;
+    let file = |at| {
+        let s = a.map().headers.section(at).unwrap();
+        (s.file_offset + at - s.rva) as usize
+    };
+    let mut trace = vec![];
+    let result = RangeCompiler::new(&a)
+        .unwrap()
+        .compile_traced(pc, |s, e| trace.push((s, format!("{e:#}"))));
+    let Ok(CompiledRange::Regions(body)) = result else {
+        panic!("{trace:?}")
+    };
+    assert_eq!(body.fragment.runtime.unwrap().unwind_rva, row.unwind_rva);
+    assert_eq!(body.fragment.retained, 0);
+    assert!(body.fragment.begin_rva >= a.map().headers.image_size);
+    body.ssa.verify().unwrap();
+    let source = &bytes[file(pc)..file(row.end_rva)];
+    let sub = pc
+        + source
+            .windows(4)
+            .position(|w| w == [0x48, 0x81, 0xec, 128])
+            .unwrap() as u32;
+    let helper = entry(&a, "mask_first");
+    for (at, value) in [
+        (helper + 15, 0xfc),
+        (helper + 94, 0xe8),
+        (row.unwind_rva + 9, 0x33),
+        (pc + 9, 48),
+        (sub - 4, 3),    // branch directly to the subtraction
+        (sub - 3, 0x89), // write instead of touching the old RSP
+        (sub + 3, 0),
+        (sub + 3, 120),
+        (sub + 4, 0x10),
+        (sub + 11, 24), // address inside the outgoing area
+        (sub + 12, 0x89),
+        (sub + 13, 0x01), // write or read from another base
+        (row.end_rva - 3, 32),
+    ] {
+        let mut changed = bytes.clone();
+        assert_ne!(changed[file(at)], value);
+        changed[file(at)] = value;
+        let image = Analyzer::new(&changed).unwrap();
+        assert!(
+            RangeCompiler::new(&image).unwrap().compile(pc).is_err(),
+            "accepted {at:#x}"
+        );
+    }
+}
+
+#[test]
+fn relocated_tail_checks_cookie_and_release() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let tmp = tempfile::tempdir().unwrap();
+    let bytes = cookie_tail_fixture(tmp.path());
+    let a = Analyzer::new(&bytes).unwrap();
+    let caller = entry(&a, "tail_to_cookie");
+    let target = entry(&a, "standalone_cookie");
+    let row = a.map().lookup(target).unwrap().range;
+    let sec = a.map().headers.section(target).unwrap();
+    let at = |pc| (sec.file_offset + pc - sec.rva) as usize;
+    for scheduled in [false, true] {
+        let mut image = bytes.clone();
+        if scheduled {
+            // End SizeOfProlog at the stack allocation, before the GS store.
+            let x = a.map().headers.section(row.unwind_rva).unwrap();
+            image[(x.file_offset + row.unwind_rva - x.rva + 1) as usize] = 4;
+        }
+        let check = |data: &[u8]| {
+            let analyzer = Analyzer::new(data).unwrap();
+            let mut trace = vec![];
+            let result = RangeCompiler::new(&analyzer)
+                .unwrap()
+                .compile_traced(caller, |_, e| trace.push(format!("{e:#}")));
+            (result, trace)
+        };
+        let (result, trace) = check(&image);
+        let Ok(CompiledRange::Fixed(body)) = result else {
+            panic!("scheduled {scheduled} {trace:?}")
+        };
+        assert_eq!(body.tails.len(), 1);
+        assert_eq!(body.tails[0].target_rva, target);
+        assert_eq!(body.tails[0].extended_frames, [target]);
+        for (pc, expected, bad) in [(target + 18, 48, 40), (row.end_rva - 2, 72, 64)] {
+            let mut broken = image.clone();
+            assert_eq!(broken[at(pc)], expected);
+            broken[at(pc)] = bad;
+            assert!(
+                check(&broken).0.is_err(),
+                "accepted invalid byte at {pc:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn joined_cookie_handler_preserves_record_and_checks_source() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let bytes = cookie_tail_fixture(dir);
     let a = Analyzer::new(&bytes).unwrap();
     let delayed = entry(&a, "delayed_cookie");
     let mut errors = vec![];
@@ -3881,6 +4323,35 @@ delayed_data:
     }
     assert_eq!(probed.body.frame.allocation, 8192);
     assert_eq!(probed.body.frame.frame_pointer, Some(-7944));
+    let alias = a.map().lookup(entry(&a, "alias_probe")).unwrap().range;
+    let mut why = vec![];
+    let CompiledRange::Joined(checked) = RangeCompiler::new(&a)
+        .unwrap()
+        .compile_traced(alias.end_rva, |s, e| why.push((s, e.to_string())))
+        .unwrap_or_else(|e| panic!("{why:?} {e}"))
+    else {
+        panic!("expected joined GS frame with working RBP")
+    };
+    assert_eq!(checked.body.frame.frame_pointer, Some(-8));
+    assert_eq!(checked.body.frame.allocation, 8192);
+    let section = a.map().headers.section(alias.begin_rva).unwrap();
+    // An incorrect size or cookie displacement breaks the setup proof.
+    for (rva, expected, wrong) in [
+        (alias.begin_rva + 6, 0x20, 0x10),
+        (alias.end_rva - 1, 0xf0, 0xe8),
+    ] {
+        let mut bad = bytes.clone();
+        let at = (section.file_offset + rva - section.rva) as usize;
+        assert_eq!(bad[at], expected);
+        bad[at] = wrong;
+        let image = Analyzer::new(&bad).unwrap();
+        assert!(
+            RangeCompiler::new(&image)
+                .unwrap()
+                .compile(alias.end_rva)
+                .is_err()
+        );
+    }
     let cookie = a.cookie_handler(record).unwrap();
     assert_eq!(cookie.slot, 48);
     let child = record.end_rva;
@@ -5074,6 +5545,231 @@ child_info:
     }
 }
 
+// The fifth argument is relative to the completed allocation. A helper
+// call and a delayed nonvolatile save both split the setup into blocks.
+fn probe_call_fixture(
+    prefix: &str,
+    helper: &str,
+    bytes: u32,
+    setup: &str,
+    save: u32,
+    calls: &str,
+) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!(
+        r#"
+.text
+.globl caller
+.seh_proc caller
+caller:
+{prefix}
+mov ${bytes},%eax
+call {helper}
+1:
+sub %rax,%rsp
+.seh_stackalloc 4104
+{setup}
+mov %rbx,{save}(%rsp)
+.seh_savereg %rbx,48
+.seh_endprologue
+{calls}
+call read_fifth
+mov 48(%rsp),%rbx
+add $4104,%rsp
+ret
+.seh_endproc
+.seh_proc read_fifth
+read_fifth:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+mov 80(%rsp),%rax
+add $40,%rsp
+ret
+.seh_endproc
+other:
+ret
+"#
+    );
+    fs::write(dir.path().join("probe_calls.s"), source).unwrap();
+    assembly_image(dir.path(), "probe_calls")
+}
+
+fn check_probe_call(data: &[u8], positive: bool, count: usize) {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let a = Analyzer::new(data).unwrap();
+    let caller = entry(&a, "caller");
+    let pc = a.map().lookup(caller).unwrap().range.end_rva;
+    let compiler = RangeCompiler::new(&a).unwrap();
+    let mut trace = vec![];
+    let result = compiler.compile_traced(pc, |s, e| trace.push((s, format!("{e:#}"))));
+    if !positive {
+        assert!(result.is_err(), "accepted invalid probe {trace:?}");
+        return;
+    }
+    let Ok(CompiledRange::Fixed(body)) = result else {
+        panic!("missing caller proof {trace:?}")
+    };
+    compiler
+        .verify_relocation_slots(pc, &body.fragment)
+        .unwrap();
+    let c = body.input_contract.unwrap();
+    assert!(body.paired_reads.is_empty());
+    assert_eq!(c.minimum_slots, 5);
+    assert_eq!(c.required, vec![40..48]);
+    assert!(c.blocker.is_none());
+    assert_eq!(c.callers.len(), count);
+    for site in c.callers {
+        assert_eq!(site.caller_rva, caller);
+        assert_eq!(site.allocation, Some(48));
+        assert!(site.blocker.is_none() && site.missing.is_empty());
+    }
+}
+
+#[test]
+fn probed_caller_checks_each_argument_after_the_last_call() {
+    let store = "mov %rcx,32(%rsp)";
+    for (setup, calls, positive, count) in [
+        ("call other", store, true, 1),
+        (
+            "call other",
+            "mov %rcx,32(%rsp)\ncall read_fifth\nmov %rdx,32(%rsp)",
+            true,
+            2,
+        ),
+        ("mov %rcx,32(%rsp)\ncall other", "", false, 1),
+        ("call other", "mov %rcx,32(%rsp)\ncall read_fifth", false, 2),
+        (
+            "call other",
+            "test %rcx,%rcx\nje 2f\nmov %rcx,32(%rsp)\n2:",
+            false,
+            1,
+        ),
+        ("call other", "mov %ecx,32(%rsp)", false, 1),
+    ] {
+        let data = probe_call_fixture("", "___chkstk_ms", 4104, setup, 48, calls);
+        check_probe_call(&data, positive, count);
+    }
+}
+
+#[test]
+fn probed_caller_rejects_stale_setup_and_save_records() {
+    let store = "mov %rcx,32(%rsp)";
+    for (prefix, helper, bytes, save, calls, ok) in [
+        (
+            "mov %rsp,%rax\nmov %rcx,8(%rax)",
+            "___chkstk_ms",
+            4104,
+            48,
+            store,
+            true,
+        ),
+        ("", "other", 4104, 48, store, false),
+        ("", "___chkstk_ms", 4088, 48, store, false),
+        ("", "___chkstk_ms", 4104, 56, store, false),
+        (
+            "",
+            "___chkstk_ms",
+            4104,
+            48,
+            "test %rcx,%rcx\nje 1b\nmov %rcx,32(%rsp)",
+            false,
+        ),
+    ] {
+        let data = probe_call_fixture(prefix, helper, bytes, "call other", save, calls);
+        check_probe_call(&data, ok, 1);
+    }
+}
+
+#[test]
+fn probed_chain_replays_only_writes_after_allocation() {
+    use volcanica::codegen::framed::RangeCompiler;
+    let dir = tempfile::tempdir().unwrap();
+    for (bytes, store, written) in [
+        (72, "mov %rcx,32(%rsp)", 8),
+        (72, "mov %ecx,32(%rsp)", 4),
+        (72, "mov %rcx,24(%rsp)", 0),
+        (88, "mov %rcx,32(%rsp)", 0),
+    ] {
+        let source = format!(
+            r#"
+.text
+.globl probe_owner
+probe_owner:
+mov ${bytes},%eax
+call ___chkstk_ms
+sub %rax,%rsp
+allocated:
+test %rcx,%rcx
+je secondary
+inc %rcx
+secondary:
+mov %rbx,48(%rsp)
+saved:
+{store}
+call read_fifth
+mov 48(%rsp),%rbx
+add $72,%rsp
+ret
+read_fifth:
+sub $40,%rsp
+mov 80(%rsp),%rax
+add $40,%rsp
+ret
+done:
+.section .xdata,"dr"
+.balign 4
+owner_info:
+.byte 1,allocated-probe_owner,1,0,allocated-probe_owner,0x82,0,0
+secondary_info:
+.byte 33,saved-secondary,2,0,saved-secondary,0x34,6,0
+.rva probe_owner,secondary,owner_info
+fifth_info:
+.byte 1,4,1,0,4,0x42,0,0
+.section .pdata,"dr"
+.rva probe_owner,secondary,owner_info
+.rva secondary,read_fifth,secondary_info
+.rva read_fifth,done,fifth_info
+"#
+        );
+        fs::write(dir.path().join("probed.s"), source).unwrap();
+        let data = assembly_image(dir.path(), "probed");
+        let a = Analyzer::new(&data).unwrap();
+        let child = a
+            .map()
+            .lookup(entry(&a, "probe_owner"))
+            .unwrap()
+            .range
+            .end_rva;
+        let fifth = a.map().lookup(child).unwrap().range.end_rva;
+        let compiler = RangeCompiler::new(&a).unwrap();
+        let mut trace = vec![];
+        let result = compiler.compile_traced(fifth, |_, e| trace.push(format!("{e:#}")));
+        if written == 0 {
+            assert!(result.is_err(), "{bytes} {store} {trace:?}");
+            continue;
+        }
+        let Ok(volcanica::codegen::framed::CompiledRange::Fixed(body)) = result else {
+            panic!("expected fixed replay for {store} {trace:?}");
+        };
+        let contract = body.input_contract.unwrap();
+        assert_eq!(contract.minimum_slots, 5);
+        assert_eq!(contract.required, vec![40..40 + written]);
+        assert_eq!(contract.callers.len(), 1);
+        assert_eq!(contract.callers[0].caller_rva, child);
+        assert_eq!(contract.callers[0].allocation, Some(48));
+        if written == 4 {
+            // Only the low half is known. The complete eight-byte read
+            // must stay paired even though the slot has enough space.
+            assert_eq!(body.paired_reads.len(), 1);
+            let access = &body.paired_reads[0];
+            assert_eq!((access.entry_offset, access.bytes), (40, 8));
+        } else {
+            assert!(body.paired_reads.is_empty());
+        }
+    }
+}
+
 #[test]
 fn recursive_home_prefix_requires_a_fresh_call_frame() {
     use volcanica::codegen::framed::CallerIndex;
@@ -5327,6 +6023,100 @@ ret
         // A second tail transfer keeps the overall contract open.
         assert_eq!(proof.blocker, Some("alternate incoming transfer"));
         assert!(body.is_none());
+    }
+}
+
+#[test]
+fn chained_memory_fences_preserve_slots_and_effect_order() {
+    use volcanica::{
+        codegen::framed::{CompiledRange, RangeCompiler},
+        ir::{MemoryEffect, SystemBarrier},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("barriers.s"),
+        r#"
+.text
+.globl ordered
+ordered:
+push %rbx
+test %ecx,%ecx
+je child
+pop %rbx
+ret
+child:
+mov %edx,(%r8)
+sfence
+mfence
+mov (%r8),%eax
+pop %rbx
+ret
+end_ordered:
+.section .xdata,"dr"
+.balign 4
+parent_info:
+.byte 1,1,1,0,1,48,0,0
+child_info:
+.byte 33,0,0,0
+.rva ordered,child,parent_info
+.section .pdata,"dr"
+.rva ordered,child,parent_info
+.rva child,end_ordered,child_info
+"#,
+    )
+    .unwrap();
+    let bytes = assembly_image(dir, "barriers");
+    let a = Analyzer::new(&bytes).unwrap();
+    let root = entry(&a, "ordered");
+    let child = a.map().lookup(root).unwrap().range.end_rva;
+    let end = a.map().lookup(child).unwrap().range.end_rva;
+    let compiler = RangeCompiler::new(&a).unwrap();
+    for start in [root, child] {
+        let mut trace = vec![];
+        let result = compiler.compile_traced(start, |s, e| trace.push((s, e.to_string())));
+        let Ok(CompiledRange::Joined(group)) = result else {
+            panic!("expected chained frame: {trace:?}")
+        };
+        group.body.ssa.verify().unwrap();
+        assert_eq!(
+            group.member(child, end).unwrap(),
+            a.code_bytes(child, end).unwrap()
+        );
+        let effects: Vec<_> = group
+            .body
+            .ssa
+            .blocks()
+            .values()
+            .flat_map(|b| b.ordered_effects())
+            .filter(|(at, _, _)| (child..child + 12).contains(at))
+            .map(|(at, _, effect)| (at - child, effect))
+            .collect();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [
+                    (0, MemoryEffect::Write { .. }),
+                    (3, MemoryEffect::SystemBarrier(SystemBarrier::StoreFence)),
+                    (6, MemoryEffect::SystemBarrier(SystemBarrier::FullFence)),
+                    (9, MemoryEffect::Read { .. })
+                ]
+            ),
+            "{effects:?}"
+        );
+    }
+    let section = a.map().headers.section(child).unwrap();
+    let offset = (section.file_offset + child - section.rva) as usize;
+    assert_eq!(
+        &bytes[offset + 3..offset + 9],
+        &[0x0f, 0xae, 0xf8, 0x0f, 0xae, 0xf0]
+    );
+    for replacement in [[0xfa, 0x90, 0x90], [0x0f, 0x31, 0x90]] {
+        let mut bad = bytes.clone();
+        bad[offset + 3..offset + 6].copy_from_slice(&replacement);
+        let altered = Analyzer::new(&bad).unwrap();
+        let c = RangeCompiler::new(&altered).unwrap();
+        assert!(c.compile(child).is_err());
     }
 }
 
@@ -6360,6 +7150,72 @@ datum:
 }
 
 #[test]
+fn relocated_load_fence_preserves_order_and_stack_obligations() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("fences.s"),
+        r#"
+.text
+.globl ordered
+.seh_proc ordered
+ordered:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+mov %rcx,32(%rsp)
+lfence
+mov 32(%rsp),%rax
+add $40,%rsp
+ret
+.seh_endproc
+.p2align 4
+.globl partial
+.seh_proc partial
+partial:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+mov %ecx,32(%rsp)
+lfence
+mov 32(%rsp),%rax
+add $40,%rsp
+ret
+.seh_endproc
+"#,
+    )
+    .unwrap();
+    let data = assembly_image(tmp.path(), "fences");
+    let a = Analyzer::new(&data).unwrap();
+    let compiler = RangeCompiler::new(&a).unwrap();
+    let pc = entry(&a, "ordered");
+    let delta = a.map().headers.image_size.next_multiple_of(65536);
+    let relocate = |at| {
+        compiler
+            .structural_image()
+            .lift(at)
+            .unwrap()
+            .relocate(at + delta)
+            .unwrap()
+    };
+    let mut out = relocate(pc);
+    compiler.verify_relocation_slots(pc, &out).unwrap();
+    assert_eq!(&out.bytes[9..12], &[0x0f, 0xae, 0xe8]);
+    for replacement in [[0x0f, 0xae, 0xf0], [0x0f, 0x1f, 0x00]] {
+        out.bytes[9..12].copy_from_slice(&replacement);
+        assert!(compiler.verify_relocation_slots(pc, &out).is_err());
+    }
+    for (name, expected) in [("ordered", 0), ("partial", 1)] {
+        let CompiledRange::Fixed(body) = compiler.compile(entry(&a, name)).unwrap() else {
+            panic!("expected relocated frame for {name}")
+        };
+        assert_eq!(body.paired_reads.len(), expected);
+        let at = if name == "partial" { 8 } else { 9 };
+        assert_eq!(&body.fragment.bytes[at..at + 3], &[0x0f, 0xae, 0xe8]);
+    }
+}
+
+#[test]
 fn relocated_call_slots_need_definite_local_bytes_or_nonstack_base() {
     use volcanica::codegen::framed::RangeCompiler;
     for (setup, ok) in [
@@ -6403,5 +7259,1521 @@ ret
         let mut diagnostics = vec![];
         let r = compiler.compile_traced(pc, |s, e| diagnostics.push(format!("{s} {e:#}")));
         assert_eq!(r.is_ok(), ok, "{setup} {diagnostics:?}");
+    }
+}
+
+#[test]
+fn joined_dispatch_intersects_bases_and_rechecks_case_edges() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("joined_dispatch.s"),
+        r#"
+.text
+.seh_proc choose
+choose:
+.seh_endprologue
+mov %ecx,%eax
+ret
+.seh_endproc
+
+.macro joined name,variant
+.p2align 4,0xcc
+.globl \name
+\name:
+push %rsi
+sub $32,%rsp
+lea __ImageBase(%rip),%rsi
+\name\()_child:
+.if \variant == 5
+mov %rsi,%r10
+.endif
+call choose
+.if \variant == 5
+mov %r10,%rsi
+.endif
+test %eax,%eax
+jne 1f
+.if \variant == 1
+mov $1,%sil
+.else
+nop
+.endif
+1:
+cmp $3,%eax
+ja 4f
+.if \variant == 2
+.globl bypass
+bypass:
+.endif
+cdqe
+.byte 0x0f,0xb6,0x84,0x06
+.rva \name\()_map
+.byte 0x8b,0x84,0x86
+.rva \name\()_table
+add %rsi,%rax
+jmp *%rax
+2:
+.if \variant == 3
+xor %esi,%esi
+mov $1,%eax
+jmp 1b
+.else
+mov $7,%eax
+jmp 5f
+.endif
+3:
+mov $8,%eax
+jmp 5f
+4:
+mov $-1,%eax
+5:
+add $32,%rsp
+pop %rsi
+ret
+.p2align 2
+\name\()_table:
+.rva 2b,3b
+\name\()_map:
+.if \variant == 4
+.byte 0,1,2,0
+.else
+.byte 0,1,1,0
+.endif
+\name\()_end:
+.section .xdata,"dr"
+.p2align 2
+\name\()_info:
+.byte 1,5,2,0,5,0x32,1,0x60
+\name\()_chain:
+.byte 0x21,0,0,0
+.rva \name,\name\()_child,\name\()_info
+.section .pdata,"dr"
+.rva \name,\name\()_child,\name\()_info
+.rva \name\()_child,\name\()_end,\name\()_chain
+.text
+.endm
+joined preserved_base,0
+joined partial_write,1
+joined alternate_entry,2
+joined poisoned_back_edge,3
+joined invalid_remap,4
+joined volatile_base,5
+"#,
+    )
+    .unwrap();
+    let bytes = assembly_image(dir, "joined_dispatch");
+    let a = Analyzer::new(&bytes).unwrap();
+    let compiler = RangeCompiler::new(&a).unwrap();
+    for name in [
+        "preserved_base",
+        "partial_write",
+        "alternate_entry",
+        "poisoned_back_edge",
+        "invalid_remap",
+        "volatile_base",
+    ] {
+        let primary = entry(&a, name);
+        let child = a.map().lookup(primary).unwrap().range.end_rva;
+        for pc in [primary, child] {
+            let mut reasons = Vec::new();
+            let result = compiler.compile_traced(pc, |_, e| reasons.push(format!("{e:#}")));
+            if name != "preserved_base" {
+                assert!(result.is_err(), "{name} at {pc:#x}");
+                continue;
+            }
+            let Ok(CompiledRange::Joined(group)) = result else {
+                panic!("lost {name} at {pc:#x}: {reasons:?}");
+            };
+            let end = group.sources.last().unwrap().end_rva;
+            let delta = group.body.fragment.begin_rva - primary;
+            let relocated = group.member(child, end).unwrap();
+            assert_eq!(&relocated[relocated.len() - 4..], &[0, 1, 1, 0]);
+            for offset in [12, 8] {
+                let old = a.code_bytes(end - offset, end - offset + 4).unwrap();
+                let i = relocated.len() - offset as usize;
+                assert_eq!(
+                    &relocated[i..i + 4],
+                    &(u32::from_le_bytes(old.try_into().unwrap()) + delta).to_le_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn relocated_tail_checks_guarded_frame_exits() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\n");
+    let cases = [
+        ("guard_ok", "test %rcx,%rcx", "", "add $32,%rsp", "pop %rbx"),
+        (
+            "guard_short",
+            "test %rcx,%rcx",
+            "",
+            "add $24,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guard_register",
+            "test %rcx,%rcx",
+            "",
+            "add $32,%rsp",
+            "pop %rdi",
+        ),
+        (
+            "guard_early",
+            "test %rcx,%rcx",
+            "test %edx,%edx\nje 2f",
+            "add $32,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guard_reentry",
+            "test %rcx,%rcx",
+            "test %edx,%edx\nje 1b",
+            "add $32,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guard_read",
+            "cmpq $0,8(%rsp)",
+            "",
+            "add $32,%rsp",
+            "pop %rbx",
+        ),
+    ];
+    for (name, check, body, release, pop) in cases {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+add $40,%rsp
+.byte 0xe9
+.long {name}_target - . - 4
+.seh_endproc
+.seh_proc {name}_target
+{name}_target:
+{check}
+je 2f
+1:
+push %rbx
+.seh_pushreg %rbx
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_endprologue
+mov %rcx,%rbx
+{body}
+{release}
+{pop}
+2:
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("guarded.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "guarded");
+    let a = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in cases {
+        let mut trace = vec![];
+        let result = index.compile_traced(entry(&a, name), |stage, e| {
+            trace.push((stage, e.to_string()))
+        });
+        if name == "guard_ok" {
+            let Ok(CompiledRange::Fixed(body)) = result else {
+                panic!("missing guarded tail {trace:?}")
+            };
+            assert_eq!(body.tails.len(), 1);
+            let edge = &body.tails[0];
+            assert_eq!(edge.extended_frames, [edge.target_rva]);
+            assert!(edge.required.is_empty());
+        } else {
+            assert!(result.is_err(), "{name} {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn relocated_guarded_probe_checks_both_paths() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\nfake_helper:\nret\n");
+    let cases = [
+        (
+            "guarded_ok",
+            "test %rcx,%rcx",
+            64,
+            "___chkstk_ms",
+            "",
+            "add $64,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guarded_short",
+            "test %rcx,%rcx",
+            64,
+            "___chkstk_ms",
+            "",
+            "add $56,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guarded_size",
+            "test %rcx,%rcx",
+            80,
+            "___chkstk_ms",
+            "",
+            "add $64,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guarded_fake",
+            "test %rcx,%rcx",
+            64,
+            "fake_helper",
+            "",
+            "add $64,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guarded_restore",
+            "test %rcx,%rcx",
+            64,
+            "___chkstk_ms",
+            "",
+            "add $64,%rsp",
+            "pop %rdi",
+        ),
+        (
+            "guarded_enter",
+            "test %rcx,%rcx",
+            64,
+            "___chkstk_ms",
+            "test %edx,%edx\nje 1b",
+            "add $64,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guarded_skip",
+            "test %rcx,%rcx",
+            64,
+            "___chkstk_ms",
+            "test %edx,%edx\nje 2f",
+            "add $64,%rsp",
+            "pop %rbx",
+        ),
+        (
+            "guarded_read",
+            "cmpq $0,8(%rsp)",
+            64,
+            "___chkstk_ms",
+            "",
+            "add $64,%rsp",
+            "pop %rbx",
+        ),
+    ];
+    for (name, check, size, helper, body, release, pop) in cases {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+{check}
+je 2f
+push %rbx
+.seh_pushreg %rbx
+mov ${size},%eax
+call {helper}
+1:
+sub %rax,%rsp
+.seh_stackalloc 64
+.seh_endprologue
+mov %rcx,%rbx
+{body}
+{release}
+{pop}
+2:
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("guarded_probe.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "guarded_probe");
+    let a = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in cases {
+        let mut trace = vec![];
+        let result = index.compile_traced(entry(&a, name), |stage, e| {
+            trace.push((stage, e.to_string()))
+        });
+        if name == "guarded_ok" {
+            assert!(
+                matches!(result, Ok(CompiledRange::Fixed(_))),
+                "{name} {trace:?}"
+            );
+        } else {
+            assert!(result.is_err(), "{name} {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn relocated_delayed_saves_check_live_body() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\n");
+    let cases = [
+        ("late_checked", "", 48, "mov 48(%rsp),%rbx"),
+        (
+            "late_skip",
+            "test %edx,%edx\nje 2f",
+            48,
+            "mov 48(%rsp),%rbx",
+        ),
+        ("late_changed", "xor %ebx,%ebx", 48, "mov 48(%rsp),%rbx"),
+        ("late_offset", "", 56, "mov 56(%rsp),%rbx"),
+        ("late_live", "mov %rcx,72(%rsp)", 48, "mov 48(%rsp),%rbx"),
+        ("late_missing", "", 48, ""),
+    ];
+    for (name, body, offset, restore) in cases {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+mov $72,%eax
+call ___chkstk_ms
+sub %rax,%rsp
+.seh_stackalloc 72
+test %rcx,%rcx
+jne 1f
+add $72,%rsp
+ret
+1:
+{body}
+mov %rbx,{offset}(%rsp)
+.seh_savereg %rbx,48
+.seh_endprologue
+2:
+mov %rcx,%rbx
+{restore}
+add $72,%rsp
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("late_probe.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "late_probe");
+    let a = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in cases {
+        let mut trace = vec![];
+        let result = index.compile_traced(entry(&a, name), |stage, e| {
+            trace.push((stage, e.to_string()))
+        });
+        if name == "late_checked" {
+            assert!(
+                matches!(result, Ok(CompiledRange::Fixed(_))),
+                "{name} {trace:?}"
+            );
+        } else {
+            assert!(result.is_err(), "{name} {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn local_unwind_rebinds_only_a_proven_finally_exit() {
+    use volcanica::codegen::framed::RangeCompiler;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("runtime.def"),
+        "LIBRARY VCRUNTIME140.dll\nEXPORTS\n__C_specific_handler\n_local_unwind\n",
+    )
+    .unwrap();
+    run(
+        dir,
+        Path::new("dlltool"),
+        &["-d", "runtime.def", "-l", "runtime.a"],
+    );
+    fs::write(
+        dir.join("owner.s"),
+        r#"
+.text
+.globl owner
+.seh_proc owner
+owner:
+sub $56,%rsp
+.seh_stackalloc 56
+.seh_endprologue
+mov %rsp,40(%rsp)
+movl $11,32(%rsp)
+test %ecx,%ecx
+je resume
+protected:
+lea resume(%rip),%rdx
+mov 40(%rsp),%rcx
+call _local_unwind
+nop
+finished:
+addl $3,32(%rsp)
+resume:
+mov 32(%rsp),%eax
+add $56,%rsp
+ret
+.seh_handler __C_specific_handler,@unwind
+.seh_handlerdata
+.long 1
+.rva protected,finished,cleanup
+.long 0
+.text
+.seh_endproc
+.p2align 4
+.seh_proc cleanup
+cleanup:
+.byte 0x40,0x55
+.seh_pushreg rbp
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_endprologue
+mov %rdx,%rbp
+addl $3,32(%rbp)
+add $32,%rsp
+pop %rbp
+ret
+.seh_endproc
+"#,
+    )
+    .unwrap();
+    gcc(
+        dir,
+        &[
+            "-nostdlib",
+            "-shared",
+            "owner.s",
+            "runtime.a",
+            "-Wl,--export-all-symbols",
+            "-Wl,--entry,0",
+            "-o",
+            "owner.dll",
+        ],
+    );
+    let bytes = fs::read(dir.join("owner.dll")).unwrap();
+    let image = Analyzer::new(&bytes).unwrap();
+    let owner = entry(&image, "owner");
+    let g = image.at(owner).unwrap();
+    let table = volcanica::cfg::HandlerIndex::new(&image)
+        .table(&g)
+        .unwrap()
+        .unwrap();
+    let (site, resume) = table
+        .local_unwind_resume(&image, &g)
+        .expect("valid local resume");
+    let index = RangeCompiler::new(&image).unwrap();
+    let dst = owner + 0x10000;
+    let body = index.compile_exception(owner, dst).unwrap();
+    let fragment = body.fragment;
+    let refs: Vec<_> = fragment
+        .references
+        .iter()
+        .filter(|r| r.kind == "local_unwind")
+        .collect();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].source_rva, site);
+    assert_eq!(refs[0].target_rva, resume + 0x10000);
+    let offset = (site - owner) as usize;
+    let disp = i32::from_le_bytes(fragment.bytes[offset + 3..offset + 7].try_into().unwrap());
+    assert_eq!(
+        (refs[0].relocated_rva + 7).checked_add_signed(disp),
+        Some(resume + 0x10000)
+    );
+    let meta = fragment.pending_unwind.unwrap();
+    let word = |off| u32::from_le_bytes(meta[off..off + 4].try_into().unwrap());
+    assert_eq!(word(16), dst + table.ranges[0].start_offset);
+    assert_eq!(word(20), dst + table.ranges[0].end_offset);
+    assert_eq!(word(24), table.ranges[0].action);
+    assert_eq!(word(28), 0);
+
+    let rejects = |bad: &[u8]| {
+        let changed = bad.iter().zip(&bytes).position(|(a, b)| a != b).unwrap();
+        let a = Analyzer::new(bad).unwrap();
+        assert!(
+            RangeCompiler::new(&a)
+                .unwrap()
+                .compile_exception(owner, dst)
+                .is_err(),
+            "unexpected success after changing file offset {changed:#x}"
+        );
+    };
+    let file_offset = |pc: u32| {
+        let s = image.map().headers.section(pc).unwrap();
+        (s.file_offset + pc - s.rva) as usize
+    };
+    for (pc, value) in [
+        (owner + 8, 32),                   // snapshot conflicts with the local
+        (owner + 12, 40),                  // overwrite the snapshot
+        (site + 11, 32),                   // reload the wrong slot
+        (table.ranges[0].action + 11, 40), // cleanup overwrites the snapshot
+        (site + 3, 0),                     // target is not the continuation
+    ] {
+        let mut bad = bytes.clone();
+        let pos = file_offset(pc);
+        assert_ne!(bad[pos], value);
+        bad[pos] = value;
+        rejects(&bad);
+    }
+    for name in [b"VCRUNTIME140.dll".as_slice(), b"_local_unwind"] {
+        let mut bad = bytes.clone();
+        let pos = bad.windows(name.len()).position(|w| w == name).unwrap();
+        bad[pos] = b'x';
+        rejects(&bad);
+    }
+}
+
+#[test]
+fn returning_finally_moves_with_the_owner_and_its_scope_table() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("runtime.def"),
+        "LIBRARY VCRUNTIME140.dll\nEXPORTS\n__C_specific_handler\n_local_unwind\n",
+    )
+    .unwrap();
+    run(
+        dir,
+        Path::new("dlltool"),
+        &["-d", "runtime.def", "-l", "runtime.a"],
+    );
+    fs::write(
+        dir.join("group.s"),
+        r#"
+.text
+.globl owner,cleanup
+.seh_proc owner
+owner:
+sub $56,%rsp
+.seh_stackalloc 56
+.seh_endprologue
+mov %rsp,40(%rsp)
+movl $11,32(%rsp)
+first:
+movl (%rcx),%eax
+after:
+jmp jump_over
+resume:
+incl 32(%rsp)
+jmp jump_over
+jump_over:
+test %eax,%eax
+je finish
+second:
+lea finish(%rip),%rdx
+mov 40(%rsp),%rcx
+call _local_unwind
+nop
+second_end:
+addl $3,32(%rsp)
+finish:
+mov 32(%rsp),%eax
+add $56,%rsp
+ret
+.seh_handler __C_specific_handler,@unwind
+.seh_handlerdata
+.long 2
+.rva first,after,cleanup
+.long 0
+.rva second,second_end,plain
+.long 0
+.text
+.seh_endproc
+
+.p2align 4
+.seh_proc cleanup
+cleanup:
+.byte 0x40,0x55
+.seh_pushreg rbp
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_endprologue
+.byte 0x48,0x8b,0xea
+incl 32(%rbp)
+lea resume(%rip),%rdx
+mov 40(%rbp),%rcx
+call _local_unwind
+nop
+add $32,%rsp
+pop %rbp
+ret
+int3
+.seh_endproc
+.p2align 4
+.seh_proc plain
+plain:
+.byte 0x40,0x55
+.seh_pushreg rbp
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_endprologue
+.byte 0x48,0x8b,0xea
+addl $3,32(%rbp)
+add $32,%rsp
+pop %rbp
+ret
+.seh_endproc
+"#,
+    )
+    .unwrap();
+    gcc(
+        dir,
+        &[
+            "-nostdlib",
+            "-shared",
+            "group.s",
+            "runtime.a",
+            "-Wl,--export-all-symbols",
+            "-Wl,--entry,0",
+            "-o",
+            "group.dll",
+        ],
+    );
+    let bytes = fs::read(dir.join("group.dll")).unwrap();
+    let image = Analyzer::new(&bytes).unwrap();
+    let owner = entry(&image, "owner");
+    let child = entry(&image, "cleanup");
+    let graph = image.at(owner).unwrap();
+    assert_eq!(graph.unvisited.len(), 1);
+    let target = graph.unvisited[0].begin_rva;
+    let index = RangeCompiler::new(&image).unwrap();
+    assert!(index.compile_exception(owner, owner + 0x10000).is_err());
+    let CompiledRange::Joined(group) = index.compile(owner).unwrap() else {
+        panic!("missing cleanup group")
+    };
+    assert_eq!(group.sources.len(), 2);
+    assert_eq!(group.sources[1].begin_rva, child);
+    group.body.ssa.verify().unwrap();
+    group.funclets[&child].verify().unwrap();
+    assert!(group.body.ssa.entries().contains(&target));
+    let parent = group.runtime[0].begin_rva;
+    let action = group.runtime[1].begin_rva;
+    let word = |at| u32::from_le_bytes(group.xdata[at..at + 4].try_into().unwrap());
+    assert_eq!(word(24), action);
+    assert_eq!(word(28), 0);
+    let refs: Vec<_> = group
+        .body
+        .fragment
+        .references
+        .iter()
+        .filter(|r| r.kind == "local_unwind")
+        .collect();
+    assert_eq!(refs.len(), 2);
+    let site = refs.iter().find(|r| r.source_rva >= child).unwrap();
+    assert_eq!(site.target_rva, parent + (target - owner));
+    for r in &refs {
+        let offset = (r.relocated_rva - parent) as usize;
+        let d = i32::from_le_bytes(
+            group.body.fragment.bytes[offset + 3..offset + 7]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            (r.relocated_rva + 7).checked_add_signed(d),
+            Some(r.target_rva)
+        );
+    }
+    let file = |pc: u32| {
+        let s = image.map().headers.section(pc).unwrap();
+        (s.file_offset + pc - s.rva) as usize
+    };
+    let epilogue = group.sources[1].end_rva;
+    let lea = site.source_rva;
+    for (pos, value) in [
+        (owner + 8, 32),
+        (owner + 12, 40),
+        (child + 11, 40),
+        (lea + 2, 0x0d),
+        (lea + 10, 32),
+        (epilogue - 4, 40),
+        (epilogue - 1, 0x90),
+    ] {
+        let mut bad = bytes.clone();
+        assert_ne!(bad[file(pos)], value);
+        bad[file(pos)] = value;
+        let a = Analyzer::new(&bad).unwrap();
+        assert!(
+            RangeCompiler::new(&a).unwrap().compile(owner).is_err(),
+            "{pos:x}"
+        );
+    }
+    for dest in [owner, owner + 4, target + 1, group.sources[0].end_rva] {
+        let mut bad = bytes.clone();
+        bad[file(lea + 3)..file(lea + 7)]
+            .copy_from_slice(&((i64::from(dest) - i64::from(lea) - 7) as i32).to_le_bytes());
+        let a = Analyzer::new(&bad).unwrap();
+        assert!(
+            RangeCompiler::new(&a).unwrap().compile(owner).is_err(),
+            "{dest:x}"
+        );
+    }
+}
+
+#[test]
+fn guarded_tail_requires_a_saved_home_on_every_framed_exit() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\n");
+    let cases = [
+        ("saved_guard_ok", 48, "", "mov 48(%rsp),%rbx"),
+        ("saved_guard_wrong_unwind", 56, "", "mov 48(%rsp),%rbx"),
+        ("saved_guard_missing", 48, "", ""),
+        ("saved_guard_slot", 48, "", "mov 56(%rsp),%rbx"),
+        (
+            "saved_guard_alias",
+            48,
+            "movb $0,55(%rsp)",
+            "mov 48(%rsp),%rbx",
+        ),
+        (
+            "saved_guard_skip",
+            48,
+            "test %edx,%edx\nje 1f",
+            "mov 48(%rsp),%rbx",
+        ),
+        (
+            "saved_guard_bypass",
+            48,
+            "test %edx,%edx\nje 2f",
+            "mov 48(%rsp),%rbx",
+        ),
+    ];
+    for (name, offset, body, restore) in cases {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+add $40,%rsp
+.byte 0xe9
+.long {name}_target - . - 4
+.seh_endproc
+.seh_proc {name}_target
+{name}_target:
+test %rcx,%rcx
+je 2f
+mov %rbx,8(%rsp)
+push %rdi
+.seh_pushreg %rdi
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_savereg %rbx,{offset}
+.seh_endprologue
+mov %rcx,%rbx
+{body}
+{restore}
+1:
+add $32,%rsp
+pop %rdi
+2:
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("saved_guard.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "saved_guard");
+    let a = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in cases {
+        let mut trace = vec![];
+        let result = index.compile_traced(entry(&a, name), |stage, e| {
+            trace.push((stage, format!("{e:#}")))
+        });
+        if name == "saved_guard_ok" {
+            let Ok(CompiledRange::Fixed(body)) = result else {
+                panic!("missing saved guarded tail {trace:?}")
+            };
+            assert_eq!(body.tails.len(), 1);
+            let edge = &body.tails[0];
+            assert_eq!(edge.extended_frames, [edge.target_rva]);
+            assert!(edge.required.is_empty());
+        } else {
+            assert!(result.is_err(), "{name} {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn tail_probe_checks_homes_continuation_and_bypass() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\nfake_helper:\nret\n");
+    let target = r#"
+test %rcx,%rcx
+je 2f
+mov %rbx,8(%rsp)
+push %rdi
+.seh_pushreg %rdi
+mov $32,%eax
+call ___chkstk_ms
+1:
+sub %rax,%rsp
+.seh_stackalloc 32
+.seh_savereg %rbx,48
+.seh_endprologue
+mov %rcx,%rbx
+mov 48(%rsp),%rbx
+add $32,%rsp
+pop %rdi
+2:
+ret"#;
+    let cases = [
+        ("probe_guarded", target.to_owned(), true),
+        (
+            "probe_saved",
+            target.replace("test %rcx,%rcx\nje 2f", ""),
+            true,
+        ),
+        (
+            "probe_arg",
+            target
+                .replace("mov %rbx,8", "mov %rdx,16")
+                .replace(".seh_savereg %rbx,48", "")
+                .replace("mov %rcx,%rbx\nmov 48(%rsp),%rbx", ""),
+            true,
+        ),
+        (
+            "probe_read",
+            target.replace("test %rcx,%rcx", "cmpq $0,8(%rsp)"),
+            false,
+        ),
+        (
+            "probe_fake",
+            target.replace("___chkstk_ms", "fake_helper"),
+            false,
+        ),
+        ("probe_size", target.replace("$32,%eax", "$48,%eax"), false),
+        ("probe_unwind", target.replace("%rbx,48", "%rbx,56"), false),
+        (
+            "probe_missing",
+            target.replace("mov 48(%rsp),%rbx", ""),
+            false,
+        ),
+        (
+            "probe_overlap",
+            target.replace("mov %rcx,%rbx", "movb $0,55(%rsp)"),
+            false,
+        ),
+        (
+            "probe_reenter",
+            target.replace("mov %rcx,%rbx", "test %edx,%edx\nje 1b"),
+            false,
+        ),
+        (
+            "probe_skip",
+            target.replace("mov %rcx,%rbx", "test %edx,%edx\nje 2f"),
+            false,
+        ),
+        (
+            "probe_late_write",
+            target.replace("add $32,%rsp", "xor %ebx,%ebx\nadd $32,%rsp"),
+            false,
+        ),
+    ];
+    for (name, code, _) in &cases {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+add $40,%rsp
+.byte 0xe9
+.long {name}_target - . - 4
+.seh_endproc
+.seh_proc {name}_target
+{name}_target:
+{code}
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("tail_probe.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "tail_probe");
+    let a = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&a).unwrap();
+    for (name, _, expected) in cases {
+        let mut trace = vec![];
+        let result = index.compile_traced(entry(&a, name), |stage, e| {
+            trace.push((stage, format!("{e:#}")))
+        });
+        if expected {
+            let Ok(CompiledRange::Fixed(body)) = result else {
+                panic!("{name}: {trace:?}")
+            };
+            assert_eq!(body.tails.len(), 1);
+            let edge = &body.tails[0];
+            assert_eq!(edge.extended_frames, [edge.target_rva]);
+            assert!(edge.required.is_empty());
+        } else {
+            assert!(result.is_err(), "{name} {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn chained_store_requires_a_heap_or_null_result_on_every_return() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\nopaque:\nret\n");
+    let cases = [
+        ("fresh", "HeapAlloc", "xor %eax,%eax", "", true),
+        ("borrow", "HeapAlloc", "mov %rcx,%rax", "", false),
+        ("partial", "HeapAlloc", "xor %ax,%ax", "", false),
+        (
+            "replace",
+            "HeapAlloc",
+            "xor %eax,%eax",
+            "mov %rdx,%rax",
+            false,
+        ),
+        ("unknown", "GetProcessHeap", "xor %eax,%eax", "", false),
+    ];
+    for (name, import, fallback, after, _) in cases {
+        writeln!(
+            asm,
+            r#"
+.text
+.seh_proc {name}_helper
+{name}_helper:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+test %rcx,%rcx
+je 1f
+call *__imp_{import}(%rip)
+{after}
+jmp 2f
+1:
+{fallback}
+2:
+add $40,%rsp
+ret
+.seh_endproc
+.globl {name}
+{name}:
+sub $40,%rsp
+call opaque
+call {name}_helper
+test %rax,%rax
+jne {name}_child
+add $40,%rsp
+ret
+{name}_child:
+movl $7,(%rax)
+mov %rbx,32(%rsp)
+{name}_saved:
+mov %rax,%rbx
+mov 32(%rsp),%rbx
+add $40,%rsp
+ret
+{name}_end:
+.section .xdata,"dr"
+.balign 4
+{name}_parent_info:
+.byte 1,4,1,0,4,66,0,0
+{name}_child_info:
+.byte 33,{name}_saved-{name}_child,2,0,{name}_saved-{name}_child,52,4,0
+.rva {name},{name}_child,{name}_parent_info
+.section .pdata,"dr"
+.rva {name},{name}_child,{name}_parent_info
+.rva {name}_child,{name}_end,{name}_child_info
+"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("heap_chain.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "heap_chain");
+    let a = Analyzer::new(&bytes).unwrap();
+    let compiler = RangeCompiler::new(&a).unwrap();
+    for (name, _, _, _, expected) in cases {
+        let root = entry(&a, name);
+        let child = a.map().lookup(root).unwrap().range.end_rva;
+        for start in [root, child] {
+            let mut trace = vec![];
+            let result = compiler.compile_traced(start, |s, e| trace.push((s, format!("{e:#}"))));
+            if expected {
+                assert!(
+                    matches!(result, Ok(CompiledRange::Joined(_))),
+                    "{name} {trace:?}"
+                );
+            } else {
+                assert!(
+                    result.is_err()
+                        && trace
+                            .iter()
+                            .any(|(_, why)| why.contains("unverified interleaved instruction")),
+                    "{name} {trace:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn relocated_tail_tracks_working_rbp_and_incoming_bytes() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\n");
+    let cases = [
+        ("working", "mov 16(%rbp),%rax", "pop %rbp"),
+        ("partial", "mov $1,%bpl\nmov 16(%rbp),%rax", "pop %rbp"),
+        ("incoming", "mov 48(%rbp),%rax", "pop %rbp"),
+        ("protected", "lea 8(%rbp),%rax", "pop %rbp"),
+        ("wrong_pop", "mov 16(%rbp),%rax", "pop %rbx"),
+        ("scaled", "mov 16(%rbp,%rcx,8),%rax", "pop %rbp"),
+        ("reenter", "test %edx,%edx\nje 1b", "pop %rbp"),
+    ];
+    for (name, body, pop) in cases {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+add $40,%rsp
+.byte 0xe9
+.long {name}_target - . - 4
+.seh_endproc
+.seh_proc {name}_target
+{name}_target:
+mov %rcx,8(%rsp)
+push %rbp
+.seh_pushreg %rbp
+1:
+mov %rsp,%rbp
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_endprologue
+{body}
+add $32,%rsp
+{pop}
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("working.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "working");
+    let a = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in cases {
+        let mut trace = vec![];
+        let result = index.compile_traced(entry(&a, name), |stage, e| {
+            trace.push((stage, e.to_string()))
+        });
+        if name == "working" {
+            let Ok(CompiledRange::Fixed(body)) = result else {
+                panic!("missing working frame {trace:?}")
+            };
+            assert_eq!(body.tails.len(), 1);
+            let edge = &body.tails[0];
+            assert_eq!(edge.extended_frames, [edge.target_rva]);
+            assert!(edge.required.is_empty());
+        } else {
+            assert!(result.is_err(), "{name} {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn relocated_tail_checks_delayed_integer_saves_on_both_paths() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\n");
+    let cases = [
+        ("late", "", "", "mov 32(%rsp),%rbx"),
+        ("before", "xor %ebx,%ebx", "", "mov 32(%rsp),%rbx"),
+        ("bypass", "test %edx,%edx\nje 2f", "", "mov 32(%rsp),%rbx"),
+        ("overlap", "", "movb $1,39(%rsp)", "mov 32(%rsp),%rbx"),
+        ("missing", "", "", "nop"),
+        ("wrong_slot", "", "", "mov 40(%rsp),%rbx"),
+    ];
+    for (name, before, body, restore) in cases {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+add $40,%rsp
+.byte 0xe9
+.long {name}_target - . - 4
+.seh_endproc
+.seh_proc {name}_target
+{name}_target:
+push %rdi
+.seh_pushreg %rdi
+sub $48,%rsp
+.seh_stackalloc 48
+test %rcx,%rcx
+jne 1f
+add $48,%rsp
+pop %rdi
+ret
+1:
+{before}
+mov %rbx,32(%rsp)
+.seh_savereg %rbx,32
+.seh_endprologue
+2:
+mov %rcx,%rbx
+{body}
+mov %rbx,%rax
+{restore}
+add $48,%rsp
+pop %rdi
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("delayed.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "delayed");
+    let a = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in cases {
+        let mut trace = vec![];
+        let result = index.compile_traced(entry(&a, name), |stage, e| {
+            trace.push((stage, e.to_string()))
+        });
+        if name == "late" {
+            let Ok(CompiledRange::Fixed(body)) = result else {
+                panic!("missing delayed home {trace:?}")
+            };
+            assert_eq!(body.tails.len(), 1);
+            let edge = &body.tails[0];
+            assert_eq!(edge.extended_frames, [edge.target_rva]);
+            assert!(edge.required.is_empty());
+        } else {
+            assert!(result.is_err(), "{name} {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn relocated_capture_survives_pushes_but_not_a_clobber_or_slot_conflict() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let mut asm = String::from(".text\n");
+    let cases = [
+        ("captured", "", 8, 48),
+        ("clobber", "xor %eax,%eax", 8, 48),
+        ("clobber_byte", "mov $1,%al", 8, 48),
+        ("collision", "", 32, 72),
+        ("mismatch", "", 8, 64),
+        ("return_slot", "", 0, 40),
+    ];
+    for (name, before, offset, slot) in cases {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+mov %rsp,%rax
+mov %rbx,16(%rax)
+mov %r9d,32(%rax)
+push %rdi
+.seh_pushreg %rdi
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_savereg %rbx,56
+mov %ecx,%edi
+{before}
+mov %r12,{offset}(%rax)
+.seh_savereg %r12,{slot}
+.seh_endprologue
+mov %rdi,%r12
+mov %r12,%rbx
+mov %rbx,%rax
+mov {slot}(%rsp),%r12
+mov 56(%rsp),%rbx
+add $32,%rsp
+pop %rdi
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("captured.s"), asm).unwrap();
+    let bytes = assembly_image(dir.path(), "captured");
+    let a = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&a).unwrap();
+    for (name, ..) in cases {
+        let mut trace = vec![];
+        let result = index.compile_traced(entry(&a, name), |stage, e| {
+            trace.push((stage, e.to_string()))
+        });
+        if name == "captured" {
+            assert!(matches!(result, Ok(CompiledRange::Fixed(_))), "{trace:?}");
+        } else {
+            assert!(result.is_err(), "{name} {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn local_unwind_from_a_filter_landing_or_shared_loop_needs_a_proven_target() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("runtime.def"),
+        "LIBRARY VCRUNTIME140.dll\nEXPORTS\n__C_specific_handler\n_local_unwind\n",
+    )
+    .unwrap();
+    run(
+        dir,
+        Path::new("dlltool"),
+        &["-d", "runtime.def", "-l", "runtime.a"],
+    );
+    fs::write(
+        dir.join("resume.s"),
+        r#"
+.text
+.globl landing_owner,loop_owner,filter,cleanup,again,returning,done
+.seh_proc landing_owner
+landing_owner:
+sub $56,%rsp
+.seh_stackalloc 56
+.seh_endprologue
+mov %rsp,40(%rsp)
+movl $0,32(%rsp)
+protected:
+mov $42,%ecx
+call helper
+jmp ordinary
+landing:
+incl 32(%rsp)
+lea done(%rip),%rdx
+mov 40(%rsp),%rcx
+call _local_unwind
+nop
+ordinary:
+incl 32(%rsp)
+done:
+mov 32(%rsp),%eax
+add $56,%rsp
+ret
+.seh_handler __C_specific_handler,@unwind,@except
+.seh_handlerdata
+.long 2
+.rva protected,landing,filter,landing
+.rva protected,ordinary,cleanup
+.long 0
+.text
+.seh_endproc
+.p2align 4
+.seh_proc helper
+helper:
+.seh_endprologue
+mov %ecx,%eax
+ret
+.seh_endproc
+.p2align 4
+.seh_proc loop_owner
+loop_owner:
+sub $56,%rsp
+.seh_stackalloc 56
+.seh_endprologue
+mov %rsp,40(%rsp)
+movl $0,32(%rsp)
+jmp test_count
+again:
+incl 32(%rsp)
+test_count:
+cmpl $8,32(%rsp)
+jae finish
+inner:
+incl 32(%rsp)
+inner_end:
+incl 32(%rsp)
+lea again(%rip),%rdx
+mov 40(%rsp),%rcx
+call _local_unwind
+nop
+outer_end:
+incl 32(%rsp)
+jmp again
+finish:
+mov 32(%rsp),%eax
+add $56,%rsp
+ret
+.seh_handler __C_specific_handler,@unwind
+.seh_handlerdata
+.long 2
+.rva inner,inner_end,returning
+.long 0
+.rva inner,outer_end,cleanup
+.long 0
+.text
+.seh_endproc
+.macro action name
+.p2align 4
+.seh_proc \name
+\name:
+.byte 0x40,0x55
+.seh_pushreg rbp
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_endprologue
+.byte 0x48,0x8b,0xea
+.endm
+.macro end_action
+add $32,%rsp
+pop %rbp
+ret
+int3
+.seh_endproc
+.endm
+action filter
+mov %rcx,%rax
+mov (%rax),%rax
+test %rax,%rax
+je filter_end
+mov $1,%eax
+filter_end:
+end_action
+action cleanup
+incl 32(%rbp)
+end_action
+action returning
+incl 32(%rbp)
+lea again(%rip),%rdx
+mov 40(%rbp),%rcx
+call _local_unwind
+nop
+end_action
+"#,
+    )
+    .unwrap();
+    gcc(
+        dir,
+        &[
+            "-nostdlib",
+            "-shared",
+            "resume.s",
+            "runtime.a",
+            "-Wl,--export-all-symbols",
+            "-Wl,--entry,0",
+            "-o",
+            "resume.dll",
+        ],
+    );
+    let bytes = fs::read(dir.join("resume.dll")).unwrap();
+    let image = Analyzer::new(&bytes).unwrap();
+    let index = RangeCompiler::new(&image).unwrap();
+    let file = |pc: u32| {
+        let s = image.map().headers.section(pc).unwrap();
+        (s.file_offset + pc - s.rva) as usize
+    };
+    let check = |name: &str, target: &str, expected: usize| {
+        let owner = entry(&image, name);
+        let body = index.compile(owner).unwrap();
+        let frag = match &body {
+            CompiledRange::Exception(e) if expected == 1 => &e.fragment,
+            CompiledRange::Joined(j) if expected == 2 => {
+                assert_eq!(j.funclets.len(), 1);
+                &j.body.fragment
+            }
+            _ => panic!("unexpected product for {name}"),
+        };
+        let refs = frag
+            .references
+            .iter()
+            .filter(|r| r.kind == "local_unwind")
+            .collect::<Vec<_>>();
+        assert_eq!(refs.len(), expected);
+        for r in refs {
+            let dest = entry(&image, target);
+            assert_eq!(r.target_rva, frag.begin_rva + (dest - owner));
+            let off = (r.relocated_rva - frag.begin_rva) as usize;
+            let delta = i32::from_le_bytes(frag.bytes[off + 3..off + 7].try_into().unwrap());
+            assert_eq!(
+                (r.relocated_rva + 7).checked_add_signed(delta),
+                Some(r.target_rva)
+            );
+            for wrong in [owner, dest + 1] {
+                let mut bad = bytes.clone();
+                let pos = file(r.source_rva + 3);
+                bad[pos..pos + 4]
+                    .copy_from_slice(&((wrong as i32) - (r.source_rva as i32) - 7).to_le_bytes());
+                let a = Analyzer::new(&bad).unwrap();
+                assert!(RangeCompiler::new(&a).unwrap().compile(owner).is_err());
+            }
+        }
+    };
+    check("landing_owner", "done", 1);
+    check("loop_owner", "again", 2);
+    // The unwind LEAs alone cannot establish a loop header.
+    let loop_start = entry(&image, "loop_owner");
+    let latch = image
+        .at(loop_start)
+        .unwrap()
+        .instructions()
+        .find(|l| {
+            l.instruction.mnemonic == "jmp"
+                && l.instruction.direct_target() == Some(i64::from(entry(&image, "again")))
+        })
+        .unwrap()
+        .rva;
+    let mut changed = bytes.clone();
+    assert_eq!(bytes[file(latch)], 0xeb);
+    changed[file(latch + 1)] = 0;
+    let changed = Analyzer::new(&changed).unwrap();
+    assert!(
+        RangeCompiler::new(&changed)
+            .unwrap()
+            .compile(loop_start)
+            .is_err()
+    );
+    for (name, at) in [("landing_owner", "filter"), ("loop_owner", "cleanup")] {
+        let mut bad = bytes.clone();
+        let pos = file(entry(&image, at) + 9);
+        bad[pos..pos + 3].copy_from_slice(&[0xff, 0x45, 40]);
+        let a = Analyzer::new(&bad).unwrap();
+        assert!(
+            RangeCompiler::new(&a)
+                .unwrap()
+                .compile(entry(&image, name))
+                .is_err()
+        );
     }
 }

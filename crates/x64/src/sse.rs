@@ -164,6 +164,7 @@ forms! {
     0x66 0x7d "hsubpd" 128 rm false;
     0x66 0x3804 "pmaddubsw" 128 rm false;
     0x66 0x380b "pmulhrsw" 128 rm false;
+    0x66 0x3814 "blendvps" 128 rm false;
     0x66 0x3817 "ptest" 128 rm false;
     0x66 0x381c "pabsb" 128 rm false;
     0x66 0x381d "pabsw" 128 rm false;
@@ -185,6 +186,7 @@ forms! {
     0x66 0x3835 "pmovzxdq" 64 rm false;
     0x66 0x3837 "pcmpgtq" 128 rm false;
     0x66 0x3840 "pmulld" 128 rm false;
+    0x66 0x3841 "phminposuw" 128 rm false;
     0xf2 0xd0 "addsubps" 128 rm false;
     0x66 0xd0 "addsubpd" 128 rm false;
     0x66 0x3801 "phaddw" 128 rm false;
@@ -207,6 +209,7 @@ forms! {
     0x66 0x3a0b "roundsd" 64 rm true;
     0x66 0x3a0c "blendps" 128 rm true;
     0x66 0x3a0d "blendpd" 128 rm true;
+    0x66 0x3a0f "palignr" 128 rm true selected;
     0x66 0x3a21 "insertps" 32 rm true;
 }
 

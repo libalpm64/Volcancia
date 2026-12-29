@@ -38,6 +38,42 @@ impl State {
         self.base(frame, name)?.checked_add(displacement)
     }
 
+    // With a variable RSP displacement, RBP and other aliases no longer
+    // denote fixed outgoing slots. Count only direct stores at current
+    // RSP, and discard the mask on any other potential memory write.
+    pub(super) fn rsp_step(self, frame: &Frame, i: &Decoded) -> Option<Self> {
+        // A constant read-modify-write defines the addressed bits on
+        // normal completion. Retain the original memory read and flags.
+        if super::fixed::constant_update(i)
+            && matches!(i.operands.first(), Some(base_mem!("rsp", _, _)))
+        {
+            let mut next = self.step_constants(frame, i)?;
+            next.aliases.fill(None);
+            return Some(next);
+        }
+        let mut next = self.step(frame, i)?;
+        next.aliases.fill(None);
+        match i.operands.first() {
+            Some(base_mem!("rsp", _, _)) if i.mnemonic == "mov" && i.modifier.is_none() => {}
+            Some(Memory { .. }) if !matches!(i.mnemonic, "test" | "cmp" | "bt") => next.written = 0,
+            _ => next.written &= self.written,
+        }
+        Some(next)
+    }
+
+    // Only the final caller replay can use this evidence. A direct AND
+    // with zero or OR with all ones defines every bit on the normal
+    // path. It does not remove the original read, flags or possible fault.
+    pub(super) fn step_constants(mut self, frame: &Frame, i: &Decoded) -> Option<Self> {
+        if let Some(base_mem!("rsp", offset, bits)) = i.operands.first()
+            && super::fixed::constant_update(i)
+        {
+            self.written |= bytes(offset.checked_sub(32)?, bits / 8);
+            return Some(self);
+        }
+        self.step(frame, i)
+    }
+
     pub fn step(mut self, frame: &Frame, i: &Decoded) -> Option<Self> {
         let op = i.mnemonic;
         // Only vector destinations in the explicit computation set.
@@ -127,6 +163,66 @@ impl State {
         }
         Some(self)
     }
+}
+
+// A chained caller can run ordinary code between its allocation and
+// its final save. The full chain has already passed depth, entry, gap
+// and secondary-save checks. The handler, when present, is a verified GS
+// cookie. Use the checked physical prefix, including a saved working RBP.
+// For a split setup replay from allocation so intervening calls consume
+// the previous outgoing writes.
+pub(super) fn chained_setup(
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    handler: Option<u32>,
+) -> Option<(Frame, u32)> {
+    if u.version != 1
+        || u.handler_rva != handler
+        || u.chain.is_some()
+        || u.frame_register.is_some()
+        || g.exception.is_some()
+        || !g.issues.is_empty()
+        || g.origin != cfg::Origin::Runtime
+    {
+        return None;
+    }
+    let root = g.range.begin_rva;
+    // A register guard can return before any allocation. EntrySplit
+    // checks both edges, the bare RET and every edge into setup. Only
+    // the fallthrough can reach a call in this verified chain.
+    if handler.is_none() && crate::framed::frame::EntrySplit::prove(g, u).is_some() {
+        let frame = homes::decode(g, u, None, true).ok()?;
+        frame.check_fixed_record(u, None).ok()?;
+        return Some((frame, allocation_end(root, u)?));
+    }
+    let (frame, start) = homes::call_frame(g, u, handler, true).ok().or_else(|| {
+        // A cold path can tail out before delayed saves. Reuse the
+        // region proof for its release and replay the body from SUB.
+        if handler.is_some() {
+            return None;
+        }
+        let frame = homes::split_region(g, u, None).ok()?;
+        frame.check_fixed_record(u, None).ok()?;
+        Some((frame, allocation_end(root, u)?))
+    })?;
+    if start <= root
+        || start > root.checked_add(u.prologue_size.into())?
+        || g.edges().any(|edge| {
+            edge.resolution == Resolution::Block
+                && edge.target_rva.is_none_or(|pc| pc < i64::from(start))
+        })
+    {
+        return None;
+    }
+    Some((frame, start))
+}
+
+fn allocation_end(root: u32, u: &UnwindInfo) -> Option<u32> {
+    let code = u
+        .codes
+        .iter()
+        .find(|c| matches!(c.op, Operation::Allocate { .. }))?;
+    root.checked_add(code.end_offset.into())
 }
 
 #[cfg(test)]

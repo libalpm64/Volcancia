@@ -35,3 +35,29 @@ fn backend_hard_limit_rejects_pressure_and_fixed_operand_conflicts() {
             .is::<Spill>()
     );
 }
+
+#[test]
+fn pinned_frame_restore_requires_identical_register_expression_and_pc() {
+    use volcanica_core::cfg::{Block as NativeBlock, Located};
+    let lea = |disp| volcanica_x64::decode_typed(&[0x48, 0x8d, 0x65, disp], 0x1000).unwrap();
+    let src = NativeBlock {
+        begin_rva: 0x1000,
+        end_rva: 0x1004,
+        instructions: vec![Located {
+            rva: 0x1000,
+            instruction: lea(32),
+        }],
+        edges: vec![],
+    };
+    let code = [Selected::new(0x1000, lea(32))];
+    verify_source_sequence(&src, &code, true).unwrap();
+    assert!(verify_source_sequence(&src, &code, false).is_err());
+    assert!(verify_fixed_sequence(&src, &code, None, None).is_err());
+    for changed in [
+        Selected::new(0x1000, lea(40)),
+        Selected::new(0x1001, lea(32)),
+    ] {
+        assert!(verify_source_sequence(&src, &[changed], true).is_err());
+    }
+    assert!(verify_source_sequence(&src, &[], true).is_err());
+}

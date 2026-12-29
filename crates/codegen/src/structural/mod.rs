@@ -11,10 +11,50 @@ use volcanica_core::{
 use volcanica_x64::{Decoded, Flow, Operand, decode_typed, encode, integer_view};
 
 use volcanica_core::cfg::bounds;
+mod c_unwind;
 mod cold;
+mod packing;
+use packing::Packing;
 mod discovery;
 mod evidence;
 mod regions;
+
+#[derive(Debug)]
+pub(crate) struct UnresolvedSwitches(Vec<String>);
+
+impl std::fmt::Display for UnresolvedSwitches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "open dispatch in disconnected owner: {}",
+            self.0.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for UnresolvedSwitches {}
+
+/// Expanding the case edges invalidated at least one local dispatch proof.
+#[derive(Debug)]
+pub(crate) struct ChangedSwitchProof;
+impl std::fmt::Display for ChangedSwitchProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("changed runtime switch proof")
+    }
+}
+impl std::error::Error for ChangedSwitchProof {}
+
+#[derive(Debug)]
+pub(crate) struct DisconnectedDispatch;
+
+impl std::fmt::Display for DisconnectedDispatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("disconnected chain")
+    }
+}
+
+impl std::error::Error for DisconnectedDispatch {}
+
 mod registers;
 pub(crate) use registers::image_base_before;
 mod terminal;
@@ -205,6 +245,46 @@ fn relocated_form(d: &Decoded) -> Option<Vec<u8>> {
             bytes[0] = 0x48;
             bytes
         }
+        // A stack store can carry an explicit zero disp8. Preserve the
+        // original slot width without changing its decoded stack location.
+        "mov"
+            if matches!(
+                d.operands.as_slice(),
+                [
+                    Operand::Memory {
+                        base: Some("rsp"),
+                        index: None,
+                        displacement: 0,
+                        bits: 64,
+                        address_bits: 64,
+                        segment: None,
+                        ..
+                    },
+                    Operand::Register { bits: 64, .. }
+                ]
+            ) =>
+        {
+            let canonical = encode::encode(d).ok()?.bytes;
+            let [rex @ (0x48 | 0x4c), 0x89, mode, 0x24] = canonical.as_slice() else {
+                return None;
+            };
+            if mode & 0xc7 != 4 {
+                return None;
+            }
+            vec![*rex, 0x89, *mode | 0x40, 0x24, 0]
+        }
+        // MOVMSK writes a zero-extended mask. Some assemblers include
+        // REX.W even though it does not change the resulting GPR bits.
+        "movmskpd" | "movmskps" => {
+            let mut bytes = encode::encode(d).ok()?.bytes;
+            let at = usize::from(d.mnemonic == "movmskpd");
+            match *bytes.get(at)? {
+                0x0f => bytes.insert(at, 0x48),
+                0x40..=0x47 => bytes[at] |= 8,
+                _ => return None,
+            }
+            bytes
+        }
         _ if d.repeat_width() == Some(2) => {
             let mut bytes = encode::encode(d).ok()?.bytes;
             if !bytes.starts_with(&[0xf3, 0x66]) {
@@ -230,20 +310,28 @@ pub(crate) fn thunk(a: &Analyzer<'_>, rva: u32) -> Option<u32> {
     a.imports().contains_key(&slot).then_some(slot)
 }
 
-// GCC emits a final NOP after the non-returning resume call so its return
-// PC belongs to the same unwind range. Preserve that byte in the copy.
-fn padding_call(a: &Analyzer<'_>, g: &Graph, roots: &BTreeSet<u32>) -> Result<Option<(u32, u32)>> {
+// Both GCC and MSVC leave a return PC in the unwind range after some
+// non-returning calls. Keep all alignment NOPs at their original offsets.
+// The final NOP owns the fallthrough edge, while the first is the return PC.
+fn padding_site<'g>(
+    a: &Analyzer<'_>,
+    g: &'g Graph,
+    roots: &BTreeSet<u32>,
+) -> Result<Option<(u32, &'g volcanica_core::cfg::Edge)>> {
     let [.., caller, tail] = g.blocks.as_slice() else {
         return Ok(None);
     };
-    let [nop] = tail.instructions.as_slice() else {
+    let Some(last) = tail.instructions.last() else {
         return Ok(None);
     };
-    if nop.instruction.mnemonic != "nop"
-        || nop.instruction.len != 1
+    if tail.end_rva.saturating_sub(tail.begin_rva) > 15
+        || tail.instructions.iter().any(|l| {
+            let i = &l.instruction;
+            i.mnemonic != "nop" || i.flow != Flow::Next || i.modifier.is_some() || i.len == 0
+        })
+        || roots.range(tail.begin_rva..tail.end_rva).next().is_some()
         || tail.end_rva != g.range.end_rva
         || caller.end_rva != tail.begin_rva
-        || roots.contains(&tail.begin_rva)
         || a.referenced_span(tail.begin_rva, tail.end_rva)?
     {
         return Ok(None);
@@ -264,10 +352,20 @@ fn padding_call(a: &Analyzer<'_>, g: &Graph, roots: &BTreeSet<u32>) -> Result<Op
     else {
         return Ok(None);
     };
-    Ok(call
-        .target_rva
-        .and_then(|v| u32::try_from(v).ok())
-        .map(|target| (tail.begin_rva, target)))
+    Ok(Some((last.rva, call)))
+}
+
+fn padding_call(a: &Analyzer<'_>, g: &Graph, roots: &BTreeSet<u32>) -> Result<Option<(u32, u32)>> {
+    // Recursive and cleanup proofs retain their original single-byte rule.
+    if !g
+        .blocks
+        .last()
+        .is_some_and(|b| b.end_rva.checked_sub(b.begin_rva) == Some(1))
+    {
+        return Ok(None);
+    }
+    Ok(padding_site(a, g, roots)?
+        .and_then(|(site, call)| Some((site, u32::try_from(call.target_rva?).ok()?))))
 }
 
 fn resume_padding(a: &Analyzer<'_>, g: &Graph, roots: &BTreeSet<u32>) -> Result<Option<u32>> {
@@ -294,6 +392,7 @@ pub struct Image<'a, 'data> {
     cold: cold::ColdIndex,
     siblings: cold::SiblingIndex,
     cleanup: regions::CleanupIndex,
+    chains: std::sync::OnceLock<regions::ChainIndex>,
     transfers: std::sync::OnceLock<evidence::Transfers>,
     symbols: BTreeSet<u32>,
     // Cache only owner-independent endpoints. Corroborating transfers
@@ -317,10 +416,18 @@ pub struct LandingEvidence {
 pub struct StructuralIr<'data> {
     #[serde(skip)]
     pub(crate) relocated_forms: bool,
+    // Only the closed RBP region builder can supply this evidence.
+    #[serde(skip)]
+    pub(crate) biased_cookie: Option<volcanica_core::cfg::CookieHandler>,
+    // Only the equivalent 66 F3 spelling of a word REP in a verified frame.
+    #[serde(skip)]
+    pub(crate) word_repeats: bool,
     #[serde(skip)]
     unwind_spans: Vec<std::ops::Range<usize>>,
     graph: Graph,
     exception_table: Option<ExceptionTable>,
+    #[serde(skip)]
+    local_unwind: BTreeMap<u32, u32>,
     /// Extra decode roots only. The copied dispatch still reads its original table.
     disconnected: BTreeSet<u32>,
     landing_import_slots: BTreeMap<u32, u32>,
@@ -349,7 +456,9 @@ pub struct StructuralIr<'data> {
     padding: u32,
     indirect: usize,
     #[serde(skip)]
-    original: &'data [u8],
+    original: std::borrow::Cow<'data, [u8]>,
+    #[serde(skip)]
+    packing: Packing,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -376,6 +485,7 @@ impl<'a, 'data> Image<'a, 'data> {
             cold: Default::default(),
             siblings: Default::default(),
             cleanup: Default::default(),
+            chains: Default::default(),
             transfers: Default::default(),
             symbols: analyzer.declared_function_entries(),
             endpoints: Default::default(),
@@ -414,6 +524,17 @@ impl<'a, 'data> Image<'a, 'data> {
         .then_some(target)
     }
     fn external_instruction(&self, entry: u32, pc: u32) -> Result<volcanica_x64::Decoded> {
+        self.boundary_instruction(entry, pc, false)
+    }
+
+    // Only a closed leaf can use the slot decoder to establish instruction
+    // boundaries. Its caller still needs the complete body and entry proof.
+    fn boundary_instruction(
+        &self,
+        entry: u32,
+        pc: u32,
+        status: bool,
+    ) -> Result<volcanica_x64::Decoded> {
         let a = self.analyzer;
         let section = a
             .map()
@@ -431,7 +552,19 @@ impl<'a, 'data> Image<'a, 'data> {
             .checked_add(available)
             .context("code overflow")?
             .min(pc.saturating_add(15));
-        let inst = decode_typed(a.code_bytes(pc, limit)?, pc)?;
+        let raw = a.code_bytes(pc, limit)?;
+        let inst = decode_typed(raw, pc).or_else(|e| {
+            if status
+                && let Ok(slot) = volcanica_x64::decode_slot(raw, pc)
+                && matches!(
+                    slot.mnemonic,
+                    "ldmxcsr" | "stmxcsr" | "read_cr8" | "pcmpistri"
+                )
+            {
+                return Ok(slot);
+            }
+            Err(e)
+        })?;
         let end = pc + u32::from(inst.len);
         ensure!(
             section.rva <= entry
@@ -546,7 +679,7 @@ impl<'a, 'data> Image<'a, 'data> {
     }
 
     fn landing(&self, owner: u32, pc: u32) -> Option<LandingEvidence> {
-        self.checked_landing(owner, pc, None)
+        self.checked_landing(owner, pc, None, false)
     }
 
     fn checked_landing(
@@ -554,6 +687,7 @@ impl<'a, 'data> Image<'a, 'data> {
         owner: u32,
         pc: u32,
         via_stub: Option<(u32, u32)>,
+        leaf_call: bool,
     ) -> Option<LandingEvidence> {
         let a = self.analyzer;
         let disc = a.discovery().ok()?;
@@ -578,8 +712,17 @@ impl<'a, 'data> Image<'a, 'data> {
         // aligned_end and transfer-conflict checks below still apply.
         let mut other = disc.other_landing(owner, pc).or(via_stub);
         if !pc.is_multiple_of(16) {
-            if !pc.is_multiple_of(4) || other.is_none() {
+            if !pc.is_multiple_of(4) {
                 return None;
+            }
+            // A relocated direct call may be the only reference to a
+            // sub-aligned leaf. Require trap padding, decode every arm
+            // and still prove the left boundary and padding below.
+            if other.is_none() {
+                if !leaf_call || run == 0 {
+                    return None;
+                }
+                self.packed_leaf(pc, true)?;
             }
             if run == 0 && !pc.is_multiple_of(8) {
                 let prev = a.map().lookup(pc - 1)?;
@@ -675,7 +818,7 @@ impl<'a, 'data> Image<'a, 'data> {
         })
     }
 
-    fn forwarded_landing(&self, owner: u32, pc: u32) -> Option<LandingEvidence> {
+    fn forwarded_landing(&self, owner: u32, pc: u32, leaf_call: bool) -> Option<LandingEvidence> {
         let a = self.analyzer;
         let dst = a.forwarding_end(pc).ok()?;
         if pc == dst || dst == owner {
@@ -686,7 +829,8 @@ impl<'a, 'data> Image<'a, 'data> {
         // its unique checked endpoint. Never propagate a guessed target or
         // register an entry globally. Keep the emitted transfer to the stub.
         let other = disc.other_landing(owner, pc);
-        if !self.known_endpoint(dst) && self.checked_landing(owner, dst, other).is_none() {
+        if !self.known_endpoint(dst) && self.checked_landing(owner, dst, other, leaf_call).is_none()
+        {
             return None;
         }
         Some(LandingEvidence {
@@ -752,6 +896,18 @@ impl<'a, 'data> Image<'a, 'data> {
         rows: &[RuntimeFunction],
         address_taken: impl Fn(u32) -> bool,
     ) -> Result<(StructuralIr<'data>, BTreeSet<u32>)> {
+        self.trailing_table_layout(rows, address_taken, false)
+    }
+
+    // A base loaded by the primary can survive across child boundaries.
+    // Use only for group placement. The caller must reconcile all child
+    // references with the final graph before consuming the layout.
+    pub(crate) fn trailing_table_layout(
+        &self,
+        rows: &[RuntimeFunction],
+        address_taken: impl Fn(u32) -> bool,
+        joined: bool,
+    ) -> Result<(StructuralIr<'data>, BTreeSet<u32>)> {
         let (table, code) = rows.split_last().context("missing table row")?;
         let a = self.analyzer;
         let start = table.begin_rva;
@@ -800,6 +956,15 @@ impl<'a, 'data> Image<'a, 'data> {
             Ok((graph, resumes))
         };
         let (mut graph, resumes) = walk(&BTreeSet::new())?;
+        if joined {
+            let primary = code[0];
+            ensure!(
+                resumes.is_empty()
+                    && !a.referenced_span(primary.begin_rva + 1, primary.end_rva)?
+                    && !(primary.begin_rva + 1..end).any(&address_taken),
+                "independent chained table entry"
+            );
+        }
         let roots = code[1..]
             .iter()
             .map(|r| r.begin_rva)
@@ -822,7 +987,11 @@ impl<'a, 'data> Image<'a, 'data> {
             &mut graph,
             &roots,
             &resumes,
-            discovery::SwitchMode::ChainedTable(child),
+            if joined {
+                discovery::SwitchMode::JoinedImage
+            } else {
+                discovery::SwitchMode::ChainedTable(child)
+            },
         )?;
         ensure!(
             evidence::covers_table(*table, proofs.values()),
@@ -861,6 +1030,68 @@ impl<'a, 'data> Image<'a, 'data> {
         Ok(())
     }
 
+    // The caller must verify every child entry against this complete
+    // graph. No handler, trap continuation or detached code may inject
+    // a register state outside the replayed edges.
+    pub(crate) fn joined_image_layout(
+        &self,
+        rows: &[RuntimeFunction],
+    ) -> Result<(StructuralIr<'data>, BTreeSet<u32>)> {
+        let a = self.analyzer;
+        let (mut graph, resumes) = a.runtime_graph_with_resumes(rows)?;
+        // A standalone GS checker has no landing pad or continuation.
+        // Validate the exact owner independently of switch recovery.
+        let handler = rows
+            .first()
+            .and_then(|r| a.region_cookie_handler(*r).ok())
+            .map(|c| c.handler_rva);
+        ensure!(
+            rows.len() > 1
+                && resumes.is_empty()
+                && graph.issues.is_empty()
+                && !Packing::needed(rows)
+                && rows.iter().all(|r| a
+                    .map()
+                    .lookup(r.begin_rva)
+                    .and_then(|f| f.unwind.as_ref())
+                    .is_some_and(|u| u.handler_rva == if *r == rows[0] { handler } else { None }))
+                && !a.referenced_span(rows[0].begin_rva + 1, rows[0].end_rva)?,
+            "independent joined entry"
+        );
+        let roots = rows[1..].iter().map(|r| r.begin_rva).collect();
+        let proofs = self.replay_switches(
+            &|cases| a.runtime_graph_with_cases(rows, cases),
+            &mut graph,
+            &roots,
+            &resumes,
+            discovery::SwitchMode::JoinedImage,
+        )?;
+        ensure!(
+            !proofs.is_empty()
+                && graph.blocks.iter().all(|b| {
+                    // A declared import tail contributes no local successor.
+                    // The joined frame still has to prove its full epilogue.
+                    !b.edges
+                        .iter()
+                        .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect)
+                        || (b.edges.len() == 1
+                            && terminal::indirect_slot(b, EdgeKind::Jump)
+                                .is_some_and(|slot| a.imports().contains_key(&slot)))
+                }),
+            "incomplete joined dispatch"
+        );
+        a.preserved_dispatch_bytes(&graph, &proofs)?;
+        let layout = self.runtime_layout(
+            rows,
+            graph,
+            &resumes,
+            (handler, Landings::Fixed),
+            None,
+            proofs,
+        )?;
+        Ok((layout, resumes))
+    }
+
     pub(crate) fn chained_layout(
         &self,
         rows: &[RuntimeFunction],
@@ -897,6 +1128,65 @@ impl<'a, 'data> Image<'a, 'data> {
         Ok((layout, resumes))
     }
 
+    // Repeated frame bias is evidence for a single, immutable GS owner.
+    // Keep the ordinary metadata path strict, including all split layouts.
+    pub(crate) fn biased_layout(&self, row: RuntimeFunction) -> Result<StructuralIr<'data>> {
+        let a = self.analyzer;
+        let (u, c) = a.rbp_cookie_caller(row)?;
+        let graph = a.at(row.begin_rva)?;
+        let start = row
+            .begin_rva
+            .checked_add(u.prologue_size.into())
+            .context("cookie extent")?;
+        ensure!(
+            graph.range.begin_rva == row.begin_rva
+                && graph.range.end_rva == row.end_rva
+                && graph.origin == Origin::Runtime
+                && graph.range.unwind_rva == Some(row.unwind_rva)
+                && graph.exception.is_none()
+                && graph.unvisited.is_empty()
+                && graph.issues.is_empty()
+                && !graph.edges().any(|e| {
+                    (e.kind != EdgeKind::Call && e.resolution == Resolution::Indirect)
+                        || e.target_rva.is_some_and(|t| {
+                            (i64::from(row.begin_rva)..i64::from(start)).contains(&t)
+                        })
+                })
+                && graph
+                    .blocks
+                    .first()
+                    .is_some_and(|b| b.begin_rva == row.begin_rva && b.end_rva >= start)
+                && !self
+                    .fields
+                    .range(row.begin_rva.saturating_sub(7)..row.end_rva)
+                    .any(|(&at, &width)| at
+                        .checked_add(width)
+                        .is_none_or(|end| end > row.begin_rva)),
+            "open biased frame"
+        );
+        let walk = Walk {
+            graph,
+            exception_table: None,
+            roots: Default::default(),
+            protected_calls: Default::default(),
+            disconnected: Default::default(),
+            table_roots: Default::default(),
+            open_tables: Default::default(),
+            bounded_sites: Default::default(),
+            dispatch_proofs: Default::default(),
+        };
+        let mut layout = self.finish_metadata(
+            row.begin_rva,
+            walk,
+            Landings::Relocated,
+            (Some(c.handler_rva), Some(&u)),
+            None,
+            &[],
+        )?;
+        layout.biased_cookie = Some(c);
+        Ok(layout)
+    }
+
     pub(crate) fn relocated_cookie(
         &self,
         row: RuntimeFunction,
@@ -913,6 +1203,56 @@ impl<'a, 'data> Image<'a, 'data> {
         )?;
         layout.relocated_forms = true;
         Ok((layout, resumes))
+    }
+
+    // Resolve switches before validating EH state thresholds. The footprint
+    // profile excludes placement-only wrappers and catches. No handler can
+    // seed a path that bypasses an ordinary branch guard.
+    pub(crate) fn cleanup_caller_graph(
+        &self,
+        row: RuntimeFunction,
+    ) -> Result<(Graph, volcanica_core::cfg::SourceHandler)> {
+        let a = self.analyzer;
+        let start = row.begin_rva;
+        ensure!(
+            !self.findings.contains(&start)
+                && !self
+                    .fields
+                    .range(start.saturating_sub(7)..row.end_rva)
+                    .any(|(&at, &width)| at + width > start),
+            "unsafe caller range"
+        );
+        let mut proofs = BTreeMap::new();
+        let (g, resumes, proof) =
+            a.caller_eh_with_switches(row, &mut |g, resumes, entries, walk| {
+                ensure!(
+                    resumes.is_empty() && entries.is_empty(),
+                    "caller has alternate entry"
+                );
+                if !g.unvisited.is_empty() {
+                    proofs = self.runtime_switches(walk, g, entries, resumes)?;
+                }
+                Ok(())
+            })?;
+        ensure!(
+            resumes.is_empty()
+                && proof.scopes.regions.is_empty()
+                && proof.scopes.continuations.is_empty(),
+            "caller can resume"
+        );
+        ensure!(
+            g.range.begin_rva == start
+                && g.range.end_rva == row.end_rva
+                && g.origin == Origin::Runtime
+                && g.issues.is_empty()
+                && proof.cookie.is_none()
+                && !g
+                    .edges()
+                    .any(|e| e.kind != EdgeKind::Call && e.resolution == Resolution::Indirect),
+            "incomplete cleanup caller"
+        );
+        a.preserved_handler_gaps(&g, &proof, &proofs)?;
+        Ok((g, proof))
     }
 
     pub(crate) fn eh_layout(
@@ -947,7 +1287,7 @@ impl<'a, 'data> Image<'a, 'data> {
             graph,
             &resumes,
             (Some(proof.handler_rva), Landings::Fixed),
-            Some(&proof.scopes),
+            Some(&proof),
             dispatches,
         )?;
         Ok((layout, resumes, proof))
@@ -959,20 +1299,22 @@ impl<'a, 'data> Image<'a, 'data> {
         mut graph: Graph,
         resumes: &BTreeSet<u32>,
         (handler, mode): (Option<u32>, Landings),
-        scopes: Option<&volcanica_core::cfg::ScopeMap>,
+        scopes: Option<&volcanica_core::cfg::SourceHandler>,
         dispatches: BTreeMap<u32, bounds::Proof>,
     ) -> Result<StructuralIr<'data>> {
         let empty = BTreeSet::new();
-        let catches = scopes.map_or(&empty, |s| &s.continuations);
+        let catches = scopes.map_or(&empty, |s| &s.scopes.continuations);
         let entry = graph.range.begin_rva;
-        let end = graph.range.end_rva;
+        let split = Packing::needed(rows);
         ensure!(
             graph.issues.is_empty()
-                && rows.iter().all(|r| !self.findings.contains(&r.begin_rva))
-                && !self
-                    .fields
-                    .range(entry.saturating_sub(7)..end)
-                    .any(|(&r, &w)| r + w > entry),
+                && rows
+                    .iter()
+                    .all(|row| !self.findings.contains(&row.begin_rva)
+                        && !self
+                            .fields
+                            .range(row.begin_rva.saturating_sub(7)..row.end_rva)
+                            .any(|(&r, &w)| r + w > row.begin_rva)),
             "unsafe chained range"
         );
         let roots: BTreeSet<_> = rows[1..]
@@ -981,7 +1323,8 @@ impl<'a, 'data> Image<'a, 'data> {
             .chain(resumes.iter().copied())
             .chain(catches.iter().copied())
             .collect();
-        let dispatch_proofs = if scopes.is_none()
+        let dispatch_proofs = if !split
+            && scopes.is_none()
             && dispatches.is_empty()
             && !graph.unvisited.is_empty()
             && graph
@@ -1059,12 +1402,18 @@ impl<'a, 'data> Image<'a, 'data> {
                 }
             }
         }
-        ensure!(
-            reached.len() == graph.blocks.len() && roots.is_subset(&reached),
-            "disconnected chain"
-        );
+        if reached.len() != graph.blocks.len() || !roots.is_subset(&reached) {
+            if graph
+                .edges()
+                .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect)
+            {
+                bail!(DisconnectedDispatch);
+            }
+            bail!("disconnected chain");
+        }
         let mut roots = roots;
-        if scopes.is_none()
+        if !split
+            && scopes.is_none()
             && !graph.unvisited.is_empty()
             && let Err(original) = self
                 .analyzer
@@ -1114,14 +1463,16 @@ impl<'a, 'data> Image<'a, 'data> {
     }
 
     fn slot_graph(&self, entry: u32, mode: Landings) -> Result<StructuralIr<'data>> {
-        let graph = self.analyzer.relocation_graph(entry)?;
+        let mut graph = self.analyzer.relocation_graph(entry)?;
         let end = graph.range.end_rva;
         ensure!(
             graph.issues.is_empty()
                 && !graph.blocks.is_empty()
-                && graph
-                    .instructions()
-                    .any(|l| l.instruction.is_system_effect() || l.instruction.is_streaming_store())
+                && graph.instructions().any(|l| l.instruction.is_bnd_transfer()
+                    || l.instruction.is_system_effect()
+                    || l.instruction.is_streaming_store()
+                    || l.instruction.mnemonic == "pcmpistri"
+                    || l.instruction.scan_width().is_some())
                 && !self.findings.contains(&entry)
                 && !self
                     .fields
@@ -1133,6 +1484,65 @@ impl<'a, 'data> Image<'a, 'data> {
             self.handlers.table(&graph)?.is_none(),
             "unexpected slot handler"
         );
+        // A slot-only instruction can stop ordinary traversal before the
+        // dispatch is visible. Replay the same bounded switch proof with
+        // the slot decoder. Each new edge must survive rediscovery.
+        let mut dispatch_proofs = BTreeMap::new();
+        if mode == Landings::Relocated
+            && graph
+                .edges()
+                .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect)
+            && let Err(original) = self.analyzer.preserved_gap_bytes(&graph)
+        {
+            dispatch_proofs = self
+                .runtime_switches(
+                    &|roots| {
+                        Ok((
+                            self.analyzer.relocation_graph_with_cases(entry, roots)?,
+                            BTreeSet::new(),
+                        ))
+                    },
+                    &mut graph,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                )
+                .context(original)?;
+            ensure!(
+                !dispatch_proofs.is_empty()
+                    && !graph
+                        .edges()
+                        .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect),
+                "incomplete slot dispatch"
+            );
+        }
+        if graph
+            .instructions()
+            .any(|l| l.instruction.scan_width().is_some())
+        {
+            ensure!(
+                mode == Landings::Relocated
+                    && dispatch_proofs.is_empty()
+                    && graph
+                        .edges()
+                        .all(|e| e.kind == EdgeKind::Call || e.resolution == Resolution::Block),
+                "open scan layout"
+            );
+        }
+        // PCMPISTRI implicitly replaces ECX. Keep these graphs out of
+        // caller and switch proofs that track explicit destinations only.
+        if graph
+            .instructions()
+            .any(|l| l.instruction.mnemonic == "pcmpistri")
+        {
+            ensure!(
+                mode == Landings::Relocated
+                    && dispatch_proofs.is_empty()
+                    && graph
+                        .edges()
+                        .all(|e| e.kind != EdgeKind::Call && e.resolution == Resolution::Block),
+                "open string comparison layout"
+            );
+        }
         let walk = Walk {
             graph,
             exception_table: None,
@@ -1141,8 +1551,8 @@ impl<'a, 'data> Image<'a, 'data> {
             disconnected: Default::default(),
             table_roots: Default::default(),
             open_tables: Default::default(),
-            bounded_sites: Default::default(),
-            dispatch_proofs: Default::default(),
+            bounded_sites: dispatch_proofs.keys().copied().collect(),
+            dispatch_proofs,
         };
         self.finish_with_cookie(entry, walk, mode, None, None, &[])
     }
@@ -1154,7 +1564,9 @@ impl<'a, 'data> Image<'a, 'data> {
                 && walk.graph.exception.is_none()
                 && walk.graph.issues.is_empty()
                 && walk.roots.is_empty()
-                && walk.graph.unvisited.is_empty(),
+                && (walk.graph.unvisited.is_empty()
+                    || (walk.dispatch_proofs.is_empty()
+                        && self.analyzer.preserved_gap_bytes(&walk.graph).is_ok())),
             "open call layout"
         );
         self.finish_with_cookie(entry, walk, Landings::Relocated, None, None, &[])
@@ -1166,7 +1578,19 @@ impl<'a, 'data> Image<'a, 'data> {
         walk: Walk,
         mode: Landings,
         handler: Option<u32>,
-        scopes: Option<&volcanica_core::cfg::ScopeMap>,
+        scopes: Option<&volcanica_core::cfg::SourceHandler>,
+        rows: &[RuntimeFunction],
+    ) -> Result<StructuralIr<'data>> {
+        self.finish_metadata(entry, walk, mode, (handler, None), scopes, rows)
+    }
+
+    fn finish_metadata(
+        &self,
+        entry: u32,
+        walk: Walk,
+        mode: Landings,
+        (handler, legacy): (Option<u32>, Option<&volcanica_core::unwind::UnwindInfo>),
+        scopes: Option<&volcanica_core::cfg::SourceHandler>,
         rows: &[RuntimeFunction],
     ) -> Result<StructuralIr<'data>> {
         let a = self.analyzer;
@@ -1181,15 +1605,25 @@ impl<'a, 'data> Image<'a, 'data> {
             bounded_sites,
             dispatch_proofs,
         } = walk;
-        let end = graph.range.end_rva;
-        let padding = if let Some(scopes) = scopes {
+        let padding = if Packing::needed(rows) {
+            a.preserved_split_bytes(&graph, rows)?
+        } else if let Some(scopes) = scopes {
             ensure!(
                 mode == Landings::Fixed && handler.is_some(),
                 "unexpected FH4 placement"
             );
-            a.preserved_eh_gaps(&graph, scopes, &dispatch_proofs)?
+            a.preserved_handler_gaps(&graph, scopes, &dispatch_proofs)?
         } else {
-            a.preserved_dispatch_bytes(&graph, &dispatch_proofs)?
+            a.preserved_dispatch_bytes(&graph, &dispatch_proofs)
+                .or_else(|err| {
+                    if dispatch_proofs.is_empty()
+                        && open_tables.is_empty()
+                        && let Some(table) = exception_table.as_ref()
+                    {
+                        return a.preserved_c_gaps(&graph, table).map_err(|_| err);
+                    }
+                    Err(err)
+                })?
         };
         let mut landing_evidence = BTreeMap::new();
         let mut landing_import_slots = BTreeMap::new();
@@ -1201,7 +1635,13 @@ impl<'a, 'data> Image<'a, 'data> {
             None
         };
         let terminal_padding = if resume_padding.is_none() {
-            terminal::check(a, &graph, &roots)?
+            terminal::check(
+                a,
+                &graph,
+                &roots,
+                scopes.is_some(),
+                exception_table.as_ref(),
+            )?
         } else {
             None
         };
@@ -1224,20 +1664,73 @@ impl<'a, 'data> Image<'a, 'data> {
                         && !self.symbols.contains(&pc)
                         && let Some(proof) = self
                             .landing(entry, pc)
-                            .or_else(|| self.forwarded_landing(entry, pc))
+                            .or_else(|| self.forwarded_landing(entry, pc, false))
                             .or_else(|| {
-                                if mode == Landings::Relocated && edge.kind == EdgeKind::Call {
-                                    let packed = if handler.is_some() {
-                                        self.isolated_call(entry, pc)
-                                    } else {
-                                        self.packed_call(entry, pc)
-                                    };
-                                    packed.or_else(|| self.padded_call(entry, pc))
+                                if edge.kind == EdgeKind::Call
+                                    && (handler.is_some() || exception_table.is_some())
+                                {
+                                    self.native_cookie_landing(entry, pc, exception_table.as_ref())
                                 } else {
                                     None
                                 }
                             })
+                            .or_else(|| {
+                                if mode == Landings::Relocated && edge.kind == EdgeKind::Call {
+                                    self.relocated_call_landing(entry, pc, handler.is_some())
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| {
+                                // An explicit runtime layout supplies the caller
+                                // extent even for a single row. Ordinary slot graphs
+                                // must still discharge their relocation obligations.
+                                (edge.kind == EdgeKind::Call
+                                    && (mode == Landings::Relocated
+                                        || handler.is_some()
+                                        || !rows.is_empty()))
+                                .then(|| self.closed_leaf_call(entry, pc))
+                                .flatten()
+                            })
+                            .or_else(|| {
+                                // A checked runtime layout can use the same local
+                                // boundary evidence as a relocated direct call.
+                                // Keep this last so existing proofs retain priority.
+                                (mode == Landings::Fixed
+                                    && !rows.is_empty()
+                                    && edge.kind == EdgeKind::Call)
+                                    .then(|| {
+                                        self.relocated_call_landing(entry, pc, handler.is_some())
+                                    })
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                if mode != Landings::Relocated || edge.kind != EdgeKind::Call {
+                                    return None;
+                                }
+                                self.checked_landing(entry, pc, None, true)
+                                    .or_else(|| self.forwarded_landing(entry, pc, true))
+                            })
+                            .or_else(|| {
+                                (edge.kind == EdgeKind::Call)
+                                    .then(|| self.dispatcher_call(entry, pc))
+                                    .flatten()
+                            })
                     {
+                        landing_evidence.insert(edge.from_rva, proof);
+                    } else if edge.kind == EdgeKind::Call
+                        && !self.symbols.contains(&pc)
+                        && let Some(table) = exception_table.as_ref()
+                        && let Some(h) = graph.exception.as_ref().and_then(|ex| ex.handler.as_ref())
+                        && table.matches_c_handler(h)
+                        && let Some(proof) = self
+                            .closed_leaf_call(entry, pc)
+                            .or_else(|| self.checked_landing(entry, pc, None, true))
+                            .or_else(|| self.closed_leaf_landing(entry, pc, Some(&graph)))
+                    {
+                        // The checked C table supplies all exceptional roots.
+                        // Reuse the direct-call boundary proof, keeping the
+                        // original target and a witness for this call only.
                         landing_evidence.insert(edge.from_rva, proof);
                     } else {
                         self.verify_declared_entry(pc).map_err(|error| {
@@ -1266,8 +1759,21 @@ impl<'a, 'data> Image<'a, 'data> {
         }
         let mut unwind_spans = Vec::new();
         if let Some(record) = a.map().lookup(entry) {
-            ensure!(!self.findings.contains(&entry), "metadata finding");
-            let u = record.unwind.as_ref().context("missing unwind")?;
+            let u = if let Some(u) = legacy {
+                ensure!(
+                    record.unwind.is_none()
+                        && self.findings.contains(&entry)
+                        && mode == Landings::Relocated
+                        && scopes.is_none()
+                        && rows.is_empty()
+                        && handler.is_some(),
+                    "invalid repeated-bias owner"
+                );
+                u
+            } else {
+                ensure!(!self.findings.contains(&entry), "metadata finding");
+                record.unwind.as_ref().context("missing unwind")?
+            };
             ensure!(
                 matches!(u.version, 1 | 2)
                     && u.chain.is_none()
@@ -1285,7 +1791,7 @@ impl<'a, 'data> Image<'a, 'data> {
                 );
             }
             if u.version == 2 {
-                unwind_spans = unwind_v2::verify(&graph, u, a, rows)?;
+                unwind_spans = unwind_v2::verify(&graph, u, a, rows, exception_table.as_ref())?;
             }
             let boundary = |offset: u8| {
                 offset == 0
@@ -1322,11 +1828,34 @@ impl<'a, 'data> Image<'a, 'data> {
             );
         }
         Self::verify_intervals(&graph, &exception_table)?;
-        let original = a.code_bytes(entry, end)?;
+        let (packing, original) = Packing::prepare(a, &graph, rows)?;
+        if !packing.is_empty() {
+            ensure!(
+                scopes.is_none()
+                    && handler.is_none_or(|rva| {
+                        rows.first().is_some_and(|&row| {
+                            a.split_cookie_descriptor(row)
+                                .is_ok_and(|c| c.handler_rva == rva)
+                        })
+                    })
+                    && exception_table.is_none()
+                    && terminal_padding.is_none()
+                    && resume_padding.is_none()
+                    && dispatch_proofs.is_empty()
+                    && open_tables.is_empty(),
+                "unsupported split metadata"
+            );
+            for span in &mut unwind_spans {
+                *span = packing.translate_span(entry, span.clone())?;
+            }
+        }
         let live = liveness(&graph)?;
         Ok(StructuralIr {
             relocated_forms: false,
+            biased_cookie: None,
+            word_repeats: false,
             unwind_spans,
+            local_unwind: BTreeMap::new(),
             exception_table,
             landing_import_slots,
             landing_evidence,
@@ -1344,6 +1873,7 @@ impl<'a, 'data> Image<'a, 'data> {
             graph,
             live,
             original,
+            packing,
             image_size: a.map().headers.image_size,
             padding,
             indirect,
@@ -1453,9 +1983,23 @@ impl StructuralIr<'_> {
     }
 
     pub(crate) fn relocation_tables(&self) -> Result<&BTreeMap<u32, bounds::Proof>> {
+        ensure!(!self.has_region_roots(), "open relocation layout");
+        self.chained_tables()
+    }
+
+    pub(crate) fn has_switch_roots(&self) -> bool {
+        !self.table_roots.is_empty()
+    }
+
+    // A verified caller chain has row leaders in disconnected. Its caller
+    // proof checks their incoming edges, inherited depth and saves, and
+    // rejects any independent roots. Keep the dispatch checks identical.
+    pub(crate) fn chained_tables(&self) -> Result<&BTreeMap<u32, bounds::Proof>> {
         ensure!(
-            !self.has_region_roots()
-                && self.open_tables.is_empty()
+            // add_switch_roots records only local targets of proven
+            // jumps. Caller replay follows those edges from entry,
+            // without seeding any additional states at case labels.
+            self.open_tables.is_empty()
                 && self.terminal_site().is_none()
                 && self.bounded_sites.len() == self.dispatch_proofs.len()
                 && self
@@ -1474,7 +2018,28 @@ impl StructuralIr<'_> {
     pub(crate) fn lift_region_ssa(&self) -> Result<volcanica_ir::RegionSsa> {
         let mut roots = self.disconnected.clone();
         roots.extend(&self.table_roots);
+        if self.relocated_forms
+            && self
+                .graph
+                .instructions()
+                .any(|l| matches!(l.instruction.mnemonic, "read_cr8" | "write_cr8"))
+        {
+            return volcanica_ir::lift_slot_regions(&self.graph, roots);
+        }
         volcanica_ir::lift_regions(&self.graph, roots)
+    }
+
+    pub(crate) fn c_cookie(&self) -> Option<volcanica_core::cfg::CookieHandler> {
+        self.exception_table.as_ref()?.c_cookie()
+    }
+
+    pub(crate) fn bind_local_unwind(&mut self, a: &Analyzer<'_>) {
+        self.local_unwind = self
+            .exception_table
+            .as_ref()
+            .and_then(|table| table.local_unwind_resume(a, &self.graph))
+            .into_iter()
+            .collect();
     }
 
     pub(crate) fn lift_exception_ssa(&self) -> Result<volcanica_ir::ExceptionSsa> {
@@ -1521,9 +2086,8 @@ impl StructuralIr<'_> {
         let range = self.graph.range;
         let delta = begin_rva - range.begin_rva;
         ensure!(delta.is_multiple_of(16), "destination changes alignment");
-        let end_rva = range
-            .end_rva
-            .checked_add(delta)
+        let end_rva = begin_rva
+            .checked_add(u32::try_from(self.original.len())?)
             .context("destination overflow")?;
         let pending_unwind = self
             .exception_table
@@ -1552,7 +2116,7 @@ impl StructuralIr<'_> {
             changed: 0,
             bytes: self.original.to_vec(),
         };
-        let mut covered = self.padding;
+        let mut covered = self.padding + self.packing.fill;
         let mut image_loads = BTreeMap::new();
         let mut image_tables = BTreeMap::new();
         for p in self.dispatch_proofs.values() {
@@ -1580,7 +2144,8 @@ impl StructuralIr<'_> {
         }
         for inst in self.graph.instructions() {
             let pc = inst.rva;
-            let new_pc = pc + delta;
+            let offset = self.placement_offset(pc)?;
+            let new_pc = begin_rva + offset;
             let d = match selected {
                 Some(forms) => {
                     let form = forms.get(&pc).context("missing SSA selection")?;
@@ -1590,7 +2155,7 @@ impl StructuralIr<'_> {
                 None => &inst.instruction,
             };
             let len = u32::from(d.len);
-            let offset = (pc - range.begin_rva) as usize;
+            let offset = offset as usize;
             let dst = &mut out.bytes[offset..offset + len as usize];
             let mut desired = d.clone();
             let mut fixup = None;
@@ -1631,7 +2196,7 @@ impl StructuralIr<'_> {
                             d.flow != Flow::Call || old != pc + len,
                             "call materializes PC"
                         );
-                        let local = (range.begin_rva..range.end_rva).contains(&old);
+                        let local = self.owns_pc(old);
                         let target = if local {
                             ensure!(
                                 self.graph
@@ -1640,7 +2205,7 @@ impl StructuralIr<'_> {
                                     .is_ok(),
                                 "non-block local target"
                             );
-                            old + delta
+                            begin_rva + self.placement_offset(old)?
                         } else {
                             old
                         };
@@ -1659,11 +2224,21 @@ impl StructuralIr<'_> {
                     } => {
                         let target = u32::try_from(i64::from(pc + len) + i64::from(*displacement))?;
                         ensure!(target < self.image_size, "ambiguous RIP reference");
-                        // Only rebase the isolated LEA of a bounded
-                        // LEA/MOVSXD/ADD/JMP whose entire table and all arms
-                        // move by this same delta. Other local pointers may
-                        // escape and remain ineligible.
-                        let target = if (range.begin_rva..range.end_rva).contains(&target) {
+                        // Only certified LEA sites can name C continuations.
+                        // Other local references still require
+                        // a bounded switch whose table and arms move together.
+                        let resume = self.local_unwind.get(&pc) == Some(&target);
+                        let target = if resume {
+                            ensure!(
+                                out.pending_unwind.is_some()
+                                    && self.owns_pc(target)
+                                    && self.placement_offset(target)? == target - range.begin_rva,
+                                "missing C unwind placement"
+                            );
+                            target
+                                .checked_add(delta)
+                                .context("unwind target overflow")?
+                        } else if self.owns_pc(target) {
                             let block = self
                                 .graph
                                 .blocks
@@ -1684,7 +2259,7 @@ impl StructuralIr<'_> {
                         };
                         *displacement = relative(new_pc + len, target, 32)?;
                         fixup = Some((*displacement, 32));
-                        (target, "rip")
+                        (target, if resume { "local_unwind" } else { "rip" })
                     }
                     _ => continue,
                 };
@@ -1728,14 +2303,19 @@ impl StructuralIr<'_> {
                     Some(moved.bytes)
                 });
             let encoded = encoded.or_else(|| {
-                if !self.relocated_forms || selected.is_none() || delta == 0 || desired != *d {
+                let word = self.word_repeats && d.repeat_width() == Some(2);
+                if !(self.relocated_forms || word)
+                    || selected.is_none()
+                    || delta == 0
+                    || desired != *d
+                {
                     return None;
                 }
                 let bytes = relocated_form(d)?;
                 (bytes == self.original[offset..offset + len as usize]).then_some(bytes)
             });
             if let Some((value, bits)) = fixup {
-                let (decoded, field) = volcanica_x64::decode_with_pc_field(dst, pc)?;
+                let (decoded, field) = volcanica_x64::decode_slot_with_pc_field(dst, pc)?;
                 ensure!(decoded == *d, "source mismatch");
                 let start = field.context("missing PC field")?;
                 let width = usize::from(bits / 8);
@@ -1795,8 +2375,8 @@ impl StructuralIr<'_> {
             );
         }
         for span in &self.graph.unvisited {
-            let lo = (span.begin_rva - range.begin_rva) as usize;
-            let hi = (span.end_rva - range.begin_rva) as usize;
+            let lo = self.placement_offset(span.begin_rva)? as usize;
+            let hi = lo + (span.end_rva - span.begin_rva) as usize;
             let mut start = lo;
             for (&base, &count) in image_tables.range(span.begin_rva..span.end_rva) {
                 let pos = (base - range.begin_rva) as usize;

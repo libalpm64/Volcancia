@@ -1,10 +1,11 @@
-//! Integer SIMD primitives local to a 128-bit lane. Inputs are two
-//! little-endian pairs of qwords. Each projection defines one SSA value.
+//! SIMD primitives local to a 128-bit lane. Each projection defines one
+//! qword. The floating-point primitives operate on one qword per input.
 use serde::Serialize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SimdLane {
     ByteShuffle,
+    ImplicitStringIndex(u8),
     ShiftLeft(u8),
     ShiftRight(u8),
     Carryless(u8),
@@ -12,6 +13,106 @@ pub enum SimdLane {
     AesLast,
     AddDwords,
     Ternary(u8),
+    MaxHalf,
+    FusedAddSingles,
+    FusedSubSingles,
+    FusedNegAddSingles,
+    FusedAddDouble,
+    FusedSubDouble,
+    FusedNegAddDouble,
+}
+
+// VMAXPH forwards the second payload on an unordered comparison or a
+// signed zero tie. Compare the remaining binary16 patterns in numeric order.
+fn max_half(x: u16, y: u16) -> u16 {
+    let key = |n: u16| if n & 0x8000 == 0 { n ^ 0x8000 } else { !n };
+    if x & 0x7fff > 0x7c00 || y & 0x7fff > 0x7c00 || (x | y) & 0x7fff == 0 || key(x) <= key(y) {
+        y
+    } else {
+        x
+    }
+}
+
+fn fused_single(kind: SimdLane, x: u32, y: u32, z: u32) -> u32 {
+    // Quiet the first NaN in arithmetic operand order. For invalid
+    // products or infinite cancellation x86 returns the indefinite NaN.
+    let [a, b, c] = [x, y, z].map(f32::from_bits);
+    for n in [a, b, c] {
+        if n.is_nan() {
+            return n.to_bits() | 0x0040_0000;
+        }
+    }
+    // The sign change applies to the arithmetic, never to an input NaN.
+    let value = match kind {
+        SimdLane::FusedSubSingles => a.mul_add(b, -c),
+        SimdLane::FusedNegAddSingles => (-a).mul_add(b, c),
+        _ => a.mul_add(b, c),
+    };
+    if value.is_nan() {
+        0xffc0_0000
+    } else {
+        value.to_bits()
+    }
+}
+
+// PCMPISTRI returns a zero-extended index and six status bits. Keep the
+// low dword for ECX and pack the flags at their RFLAGS offsets in the
+// high dword. Neither vector operand is modified.
+fn implicit_string_index(left: u128, right: u128, control: u8) -> u64 {
+    let width = if control & 1 == 0 { 8 } else { 16 };
+    let count = 128 / width;
+    let element = |v: u128, i: usize| {
+        let shifted = (v >> (i * width)) as i32;
+        let low = shifted << (32 - width);
+        if control & 2 == 0 {
+            ((low as u32) >> (32 - width)) as i32
+        } else {
+            low >> (32 - width)
+        }
+    };
+    let len = |v| (0..count).find(|&i| element(v, i) == 0).unwrap_or(count);
+    let (n, m) = (len(left), len(right));
+    let mut mask = 0u32;
+    for j in 0..count {
+        let b = element(right, j);
+        let bit = match (control >> 2) & 3 {
+            0 => j < m && (0..n).any(|i| element(left, i) == b),
+            1 => {
+                j < m
+                    && (0..n / 2)
+                        .any(|k| (element(left, 2 * k)..=element(left, 2 * k + 1)).contains(&b))
+            }
+            2 => {
+                if j < n && j < m {
+                    element(left, j) == b
+                } else {
+                    j >= n && j >= m
+                }
+            }
+            // A prefix may extend beyond the physical end of the right lane.
+            // An earlier NUL invalidates a required element.
+            _ => (0..n.min(count - j))
+                .all(|i| j + i < m && element(left, i) == element(right, j + i)),
+        };
+        mask |= u32::from(bit) << j;
+    }
+    match (control >> 4) & 3 {
+        1 => mask ^= (1 << count) - 1,
+        3 => mask ^= (1 << m) - 1,
+        _ => {}
+    }
+    let index = if mask == 0 {
+        count as u32
+    } else if control & 64 == 0 {
+        mask.trailing_zeros()
+    } else {
+        31 - mask.leading_zeros()
+    };
+    let flags = u32::from(mask != 0)
+        | (u32::from(m < count) << 6)
+        | (u32::from(n < count) << 7)
+        | ((mask & 1) << 11);
+    u64::from(index) | (u64::from(flags) << 32)
 }
 
 impl SimdLane {
@@ -20,6 +121,38 @@ impl SimdLane {
         let x = pair(a, b);
         let y = pair(c, d);
         let value = match self {
+            Self::ImplicitStringIndex(control) => return implicit_string_index(x, y, control),
+            Self::FusedAddDouble | Self::FusedSubDouble | Self::FusedNegAddDouble => {
+                let [x, y, z] = [a, b, c].map(f64::from_bits);
+                // NaN precedence follows arithmetic operand order. Quiet
+                // the selected payload before applying any sign changes.
+                for n in [x, y, z] {
+                    if n.is_nan() {
+                        return n.to_bits() | 0x0008_0000_0000_0000;
+                    }
+                }
+                let result = match self {
+                    Self::FusedSubDouble => x.mul_add(y, -z),
+                    Self::FusedNegAddDouble => (-x).mul_add(y, z),
+                    _ => x.mul_add(y, z),
+                };
+                return if result.is_nan() {
+                    0xfff8_0000_0000_0000
+                } else {
+                    result.to_bits()
+                };
+            }
+            Self::MaxHalf => {
+                return [0, 16, 32, 48].into_iter().fold(0u64, |out, shift| {
+                    out | (u64::from(max_half((a >> shift) as u16, (b >> shift) as u16)) << shift)
+                });
+            }
+            Self::FusedAddSingles | Self::FusedSubSingles | Self::FusedNegAddSingles => {
+                return [0, 32].into_iter().fold(0u64, |out, shift| {
+                    let [x, y, z] = [a, b, c].map(|n| (n >> shift) as u32);
+                    out | (u64::from(fused_single(self, x, y, z)) << shift)
+                });
+            }
             Self::ShiftLeft(n) => x.checked_shl(8 * u32::from(n)).unwrap_or(0),
             Self::ShiftRight(n) => x.checked_shr(8 * u32::from(n)).unwrap_or(0),
             Self::ByteShuffle => {

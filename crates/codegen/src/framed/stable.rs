@@ -63,7 +63,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
 }
 
 impl StablePlacement<'_, '_, '_> {
-    /// Identity-only EH4 emission. No relocatable fragment escapes.
+    /// Identity-only FH3/FH4 emission. No relocatable fragment escapes.
     pub fn compile_handler(&self, entry: u32) -> Result<(Vec<u8>, usize)> {
         let body = self
             .index
@@ -199,4 +199,140 @@ fn entry_read(b: &cfg::Block, u: &UnwindInfo) -> Result<u32> {
         }
     }
     read.context("no verified return PC read")
+}
+
+/// A diagnostic recompiled in the original image. The initial return PC,
+/// other paired reads and opaque calls must agree in both executions.
+/// No fragment or alternative entry address is exported.
+pub struct StableDiagnostic {
+    bytes: Vec<u8>,
+    encoded: usize,
+    read: u32,
+    ssa: ir::Function,
+    reads: Vec<Access>,
+    calls: Vec<PairedCallRead>,
+}
+
+impl StableDiagnostic {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn instruction_count(&self) -> usize {
+        self.encoded
+    }
+    pub fn return_read(&self) -> u32 {
+        self.read
+    }
+    pub fn ssa(&self) -> &ir::Function {
+        &self.ssa
+    }
+    pub fn paired_reads(&self) -> &[Access] {
+        &self.reads
+    }
+    pub fn paired_calls(&self) -> &[PairedCallRead] {
+        &self.calls
+    }
+}
+
+impl StablePlacement<'_, '_, '_> {
+    /// Independently recompile a fast-fail observer at its exact source
+    /// address. Unknown incoming transfers remain in the immutable PE.
+    pub fn compile_diagnostic(&self, entry: u32) -> Result<StableDiagnostic> {
+        let index = self.index;
+        let a = index.image_analyzer();
+        let row = a
+            .map()
+            .lookup(entry)
+            .filter(|row| row.range.begin_rva == entry)
+            .context("missing diagnostic owner")?;
+        let u = row.unwind.as_ref().context("missing diagnostic unwind")?;
+        ensure!(
+            u.chain.is_none()
+                && u.handler_rva.is_none()
+                && u.frame_register.is_none()
+                && !a
+                    .map()
+                    .lookup(row.range.end_rva)
+                    .and_then(|r| r.unwind.as_ref())
+                    .is_some_and(|next| next.chain == Some(row.range)),
+            "grouped diagnostic"
+        );
+        let mut layout = index.structural_image().fixed_layout(entry)?;
+        layout.relocated_forms = true;
+        let g = layout.graph();
+        ensure!(
+            g.origin == cfg::Origin::Runtime
+                && g.range.begin_rva == entry
+                && g.range.end_rva == row.range.end_rva
+                && g.unvisited.is_empty()
+                && g.exception.is_none()
+                && !layout.has_region_roots()
+                && layout.open_tables.is_empty()
+                && layout.terminal_site().is_none(),
+            "open diagnostic layout"
+        );
+        paired_calls::closure_relocated(g, false)?;
+        let ssa = fixed::lift_relocated(g)?;
+        ssa.verify()?;
+        ensure!(
+            ssa.blocks.len() == g.blocks.len()
+                && g.blocks.iter().any(|b| b
+                    .instructions
+                    .last()
+                    .is_some_and(|l| l.instruction.mnemonic == "int")
+                    && fixed::verified_fault(&ssa, b)),
+            "missing verified fast fail"
+        );
+        let (fragment, _, frame) = index.emit_regions(
+            &layout,
+            &ssa.blocks,
+            u,
+            (None, None, None, homes::relocated_frame(&layout, u)),
+            entry,
+            None,
+        )?;
+        ensure!(
+            frame.saved.is_empty()
+                && frame.frame_pointer.is_none()
+                && frame.valid_call_frame()
+                && fragment.runtime == Some(row.range)
+                && fragment.retained == 0
+                && fragment.encoded == g.instructions().count()
+                && fragment.bytes == a.code_bytes(entry, row.range.end_rva)?,
+            "diagnostic source replay mismatch"
+        );
+        partial::verify_links(index, g, &ssa, &frame, true)?;
+        let read =
+            PinnedReturn::single_read(g, &ssa, &frame).context("unverified diagnostic read")?;
+        let mut tails = tail::FixedTransfers::default();
+        // The fixed verifier checks the original stack offsets and trap
+        // encodings. Only this prevalidated load can read the return slot.
+        let (contract, reads, _, calls) = fixed::verify(
+            index,
+            Some(ReturnInput(read)),
+            g,
+            &ssa,
+            &frame,
+            (
+                None,
+                fixed::ReadCheck::Relocated(&BTreeSet::new()),
+                None,
+                fixed::Retry::default(),
+            ),
+            &mut tails,
+        )?;
+        ensure!(
+            tails.calls.is_empty() && contract.is_none(),
+            "open diagnostic interface"
+        );
+        paired_calls::verify(a, g, &ssa, &fragment, &calls, &frame, false)?;
+        Ok(StableDiagnostic {
+            bytes: fragment.bytes,
+            encoded: fragment.encoded,
+            read,
+            ssa,
+            reads,
+            calls,
+        })
+    }
 }

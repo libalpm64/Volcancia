@@ -79,6 +79,18 @@ impl Slots<'_> {
 }
 
 fn decode_codes(bytes: &[u8], prologue_size: u8, frame: u8) -> Result<(Vec<Code>, u64)> {
+    decode_slots(bytes, prologue_size, frame, None)
+}
+
+// Some v1 callers repeat the scaled RBP displacement in SET_FPREG.
+// Keep it out of the general decoder. The GS caller and dynamic frame
+// proofs separately verify the physical LEA, saves and cookie setup.
+fn decode_slots(
+    bytes: &[u8],
+    prologue_size: u8,
+    frame: u8,
+    mut repeated: Option<u8>,
+) -> Result<(Vec<Code>, u64)> {
     use Operation::*;
     let mut slots = Slots(bytes);
     let mut previous = prologue_size;
@@ -105,7 +117,11 @@ fn decode_codes(bytes: &[u8], prologue_size: u8, frame: u8) -> Result<(Vec<Code>
             (2, n) => Allocate {
                 bytes: 8 * (u32::from(n) + 1),
             },
-            (3, 0) if frame != 0 => SetFrame,
+            (3, 0) if frame != 0 && repeated.is_none() => SetFrame,
+            (3, n) if frame == 5 && n != 0 && repeated == Some(n) => {
+                repeated = None;
+                SetFrame
+            }
             (4, register) => Save {
                 register,
                 offset: u32::from(slots.next()?) * 8,
@@ -147,6 +163,7 @@ fn decode_codes(bytes: &[u8], prologue_size: u8, frame: u8) -> Result<(Vec<Code>
         };
         codes.push(Code { end_offset, op });
     }
+    ensure!(repeated.is_none(), "missing repeated frame displacement");
     Ok((codes, stack_bytes))
 }
 
@@ -198,6 +215,14 @@ pub(crate) fn trailer_offset(slots: u8) -> usize {
 }
 
 pub(crate) fn decode(pe: &Pe<'_>, function: RuntimeFunction) -> Result<UnwindInfo> {
+    decode_record(pe, function, false)
+}
+
+pub(crate) fn decode_rbp_caller(pe: &Pe<'_>, function: RuntimeFunction) -> Result<UnwindInfo> {
+    decode_record(pe, function, true)
+}
+
+fn decode_record(pe: &Pe<'_>, function: RuntimeFunction, rbp_caller: bool) -> Result<UnwindInfo> {
     let rva = function.unwind_rva;
     ensure!(
         rva != 0 && rva.is_multiple_of(4),
@@ -239,7 +264,25 @@ pub(crate) fn decode(pe: &Pe<'_>, function: RuntimeFunction) -> Result<UnwindInf
     } else {
         (vec![], slots)
     };
-    let (codes, stack_bytes) = decode_codes(slots, prologue_size, frame)?;
+    let (codes, stack_bytes) = if rbp_caller {
+        ensure!(
+            version == 1 && flags == 3 && frame == 5 && frame_offset != 0,
+            "not a biased GS caller"
+        );
+        let result = decode_slots(slots, prologue_size, frame, Some(header[3] >> 4))?;
+        ensure!(
+            result
+                .0
+                .iter()
+                .filter(|c| matches!(c.op, Operation::SetFrame))
+                .count()
+                == 1,
+            "duplicate frame setup"
+        );
+        result
+    } else {
+        decode_codes(slots, prologue_size, frame)?
+    };
     let handler_rva = if flags & 3 != 0 {
         let target = dword(&data[trailer..]);
         pe.code(target, target.checked_add(1).context("handler RVA wraps")?)

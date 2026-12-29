@@ -292,3 +292,189 @@ fn native_integer_float_strings_and_gaps() {
     link_assembly(dir, &["new.s"], "sample.dll", None);
     run(dir, &dir.join("check.exe"), &[]);
 }
+
+fn exchange_image(dir: &Path) -> Vec<u8> {
+    let mut asm = String::from(".text\n");
+    for (name, exchange) in [
+        ("original", "xchg %rax,(%rcx)"),
+        ("return_slot", "xchg %rax,(%rsp)"),
+        ("narrow", "xchg %eax,(%rcx)"),
+        ("indexed", "xchg %rax,(%rcx,%rdx,8)"),
+        ("register_only", "xchg %rcx,%rax"),
+    ] {
+        writeln!(
+            asm,
+            r#"
+.globl {name}
+.seh_proc {name}
+{name}:
+.seh_endprologue
+mov %rdx,%rax
+test %rcx,%rcx
+je 1f
+{exchange}
+ret
+1: mov $3,%ecx
+int $0x29
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.join("exchanges.s"), asm).unwrap();
+    assembly_image(dir, "exchanges")
+}
+
+#[test]
+fn relocated_exchange_keeps_implicit_lock_and_old_value() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let bytes = exchange_image(d);
+    let a = Analyzer::new(&bytes).unwrap();
+    let pc = entry(&a, "original");
+    let compiler = RangeCompiler::new(&a).unwrap();
+    let CompiledRange::Fixed(body) = compiler.compile(pc).unwrap() else {
+        panic!("expected fixed relocation")
+    };
+    assert!(
+        body.stack_writes.is_empty()
+            && body.paired_reads.is_empty()
+            && body.paired_call_reads.is_empty()
+    );
+    assert_eq!(
+        body.fragment
+            .bytes
+            .windows(3)
+            .filter(|op| *op == [0x48, 0x87, 0x01])
+            .count(),
+        1
+    );
+    fs::write(d.join("copy.bin"), body.fragment.bytes).unwrap();
+    fs::write(
+        d.join("copy.s"),
+        ".text\n.globl relocated\nrelocated:\n.incbin \"copy.bin\"\n",
+    )
+    .unwrap();
+    link_assembly(d, &["exchanges.s", "copy.s"], "both.dll", Some("both.a"));
+    fs::write(
+        d.join("driver.c"),
+        r#"
+#include <stdint.h>
+typedef uint64_t swap_fn(uint64_t *,uint64_t);
+__declspec(dllimport) extern swap_fn original, relocated;
+int main(void) {
+    for (uint64_t i = 0; i < 1024; ++i) {
+        uint64_t old = i * UINT64_C(0xa130cd1c7a294597);
+        uint64_t x = old, y = old, next = ~old;
+        if (original(&x,next)!=old || relocated(&y,next)!=old ||
+            x!=next || y!=next) return 1;
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    gcc(
+        d,
+        &[
+            "-O2",
+            "-Wall",
+            "-Werror",
+            "driver.c",
+            "both.a",
+            "-o",
+            "driver.exe",
+        ],
+    );
+    run(d, &d.join("driver.exe"), &[]);
+}
+
+#[test]
+fn relocated_exchange_rejects_unverified_forms() {
+    use volcanica::codegen::framed::RangeCompiler;
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = exchange_image(temp.path());
+    let a = Analyzer::new(&bytes).unwrap();
+    let compiler = RangeCompiler::new(&a).unwrap();
+    for name in ["return_slot", "narrow", "indexed", "register_only"] {
+        assert!(compiler.compile(entry(&a, name)).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn relocated_indexed_bits_and_dword_exchange() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let cases = [
+        ("reset", "btrl $31,8(%rcx,%rdx,4)", true),
+        ("set", "btsq $63,16(%rcx,%rdx,8)", true),
+        ("toggle", "btcw $15,2(%rcx,%rdx,2)", true),
+        ("test", "btl $0,(%rcx,%rdx,4)", true),
+        ("swap", "xchg %eax,8(%rcx)", true),
+        ("indexed_swap", "xchg %eax,8(%rcx,%rdx,4)", true),
+        ("bit_overflow", "btrl $32,8(%rcx,%rdx,4)", false),
+        ("variable_bit", "btrl %r8d,8(%rcx,%rdx,4)", false),
+        ("frame_base", "btrl $7,(%rsp,%rdx,4)", false),
+        (
+            "derived_index",
+            "lea 32(%rsp),%rdx\nbtrl $7,(%rcx,%rdx,4)",
+            false,
+        ),
+        ("swap_alias", "lea 40(%rsp),%rcx\nxchg %eax,(%rcx)", false),
+        ("swap_base", "xchg %ecx,8(%rcx)", false),
+        ("swap_index", "xchg %edx,8(%rcx,%rdx,4)", false),
+        ("swap_frame", "xchg %eax,(%rsp,%rdx,4)", false),
+        (
+            "alias_barrier",
+            "xchg %eax,8(%rcx)\nxor 32(%rsp),%eax",
+            false,
+        ),
+        ("unsaved", "xchg %ebx,8(%rcx)", false),
+    ];
+    let mut asm = String::from(".text\n");
+    for (name, op, _) in cases {
+        writeln!(
+            asm,
+            r#"
+.globl mem_{name}
+.seh_proc mem_{name}
+mem_{name}:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+mov %r8d,%eax
+xor 32(%rsp),%eax
+{op}
+btrl $1,16(%rcx,%rdx,4)
+add $40,%rsp
+ret
+.seh_endproc"#
+        )
+        .unwrap();
+    }
+    fs::write(dir.join("memforms.s"), asm).unwrap();
+    let bytes = assembly_image(dir, "memforms");
+    let a = Analyzer::new(&bytes).unwrap();
+    let compiler = RangeCompiler::new(&a).unwrap();
+    for (name, _, ok) in cases {
+        let pc = entry(&a, &format!("mem_{name}"));
+        let mut trace = vec![];
+        let result = compiler.compile_traced(pc, |s, e| trace.push((s, format!("{e:#}"))));
+        if !ok {
+            assert!(result.is_err(), "{name} {trace:?}");
+            continue;
+        }
+        let CompiledRange::Fixed(body) =
+            result.unwrap_or_else(|e| panic!("{name} {e:#} {trace:?}"))
+        else {
+            panic!("expected fixed relocation for {name}");
+        };
+        assert!(
+            body.paired_reads
+                .iter()
+                .any(|op| op.entry_offset == -8 && op.bytes == 4 && op.read),
+            "{name}"
+        );
+    }
+}

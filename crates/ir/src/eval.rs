@@ -104,7 +104,10 @@ pub(super) fn eval(d: &Definition, slots: &[(Type, Bits)]) -> Bits {
     let partial = |bits, known| Bits::new(bits, known & mask);
     let width = |id: Value| slots[id.0 as usize].0;
     match d.op {
-        Op::MaskedBytes { .. } | Op::RepeatString { .. } => Bits::default(),
+        Op::MaskedBytes { .. }
+        | Op::ScanString { .. }
+        | Op::ScanLast { .. }
+        | Op::RepeatString { .. } => Bits::default(),
         Op::SimdLane { kind, inputs, high } => match inputs.map(|v| read(v).concrete(Type::I64)) {
             [Some(a), Some(b), Some(c), Some(d)] => exact(kind.eval(high, [a, b, c, d])),
             _ => Bits::default(),
@@ -218,6 +221,8 @@ pub(super) fn eval(d: &Definition, slots: &[(Type, Bits)]) -> Bits {
         | Op::LFence
         | Op::SystemBarrier { .. }
         | Op::ProcessorRead { .. }
+        | Op::WriteCr8 { .. }
+        | Op::WriteMxcsr { .. }
         | Op::ProcessorWrite { .. }
         | Op::PortIo { .. }
         | Op::ProcessorQuery { .. } => Bits::default(),
@@ -652,8 +657,72 @@ impl Runner<'_, '_> {
                 h.update([0]);
                 h.update(at.to_le_bytes());
             }
+            let mut scan_result = None;
             for d in &block.definitions {
                 let bits = match d.op {
+                    Op::ScanLast { scan } => {
+                        let (id, bits) = scan_result.take().context("missing scan result")?;
+                        ensure!(id == scan, "mismatched scan projection");
+                        bits
+                    }
+                    Op::ScanString {
+                        dst,
+                        source,
+                        count,
+                        backwards,
+                        element,
+                    } => {
+                        let get = |v: Value| slots[v.0 as usize].1;
+                        let count = get(count)
+                            .concrete(Type::I64)
+                            .context("unknown scan count")?;
+                        let mut used = 0;
+                        let mut last = Bits::exact(0, element);
+                        if count != 0 {
+                            let mut addr = get(dst)
+                                .concrete(Type::I64)
+                                .context("unknown scan address")?;
+                            let stride = u64::from(element.bits() / 8);
+                            let delta = if get(backwards)
+                                .concrete(Type::I1)
+                                .context("unknown scan direction")?
+                                == 0
+                            {
+                                stride
+                            } else {
+                                stride.wrapping_neg()
+                            };
+                            let needle = get(source);
+                            // A sentinel count may be all ones. Charge each actual
+                            // access individually and stop before the next read.
+                            while used < count {
+                                if self.steps >= self.limit {
+                                    return Err(super::BudgetExceeded {
+                                        resource: "IR step limit",
+                                        limit: self.limit,
+                                        location: format!("REPNE SCAS at {:#x}", d.rva),
+                                    }
+                                    .into());
+                                }
+                                self.steps += 1;
+                                last = self.access(d.rva, addr, element, None)?;
+                                used += 1;
+                                if used == count {
+                                    break;
+                                }
+                                if (last.value ^ needle.value) & last.known & needle.known == 0 {
+                                    ensure!(
+                                        last.known & needle.known == element.mask(),
+                                        "unknown scan comparison"
+                                    );
+                                    break;
+                                }
+                                addr = addr.wrapping_add(delta);
+                            }
+                        }
+                        scan_result = Some((d.value, last));
+                        Bits::exact(used, Type::I64)
+                    }
                     Op::MaskedBytes {
                         address,
                         data,
@@ -781,7 +850,7 @@ impl Runner<'_, '_> {
                         }
                         Bits::default()
                     }
-                    Op::ProcessorWrite { .. } => {
+                    Op::WriteCr8 { .. } | Op::WriteMxcsr { .. } | Op::ProcessorWrite { .. } => {
                         bail!("external processor state required at {:#x}", d.rva)
                     }
                     Op::PortIo { port, output } => {
@@ -864,8 +933,10 @@ impl Runner<'_, '_> {
                         let span = match range {
                             super::RangeTag::VectorStart
                             | super::RangeTag::StreamingVectorStart => 16u8,
-                            super::RangeTag::Vector256Start => 32,
-                            super::RangeTag::Vector512Start => 64,
+                            super::RangeTag::Vector256Start
+                            | super::RangeTag::StreamingVector256Start => 32,
+                            super::RangeTag::Vector512Start
+                            | super::RangeTag::StreamingVector512Start => 64,
                             _ => 0,
                         };
                         if span != 0 {
@@ -884,15 +955,15 @@ impl Runner<'_, '_> {
                                     .with_context(context)?;
                             }
                         }
-                        if matches!(
-                            range,
-                            super::RangeTag::Streaming | super::RangeTag::StreamingVectorStart
-                        ) && let Some(h) = self.trace.as_deref_mut()
-                        {
-                            h.update([
-                                12,
-                                u8::from(range == super::RangeTag::StreamingVectorStart),
-                            ]);
+                        let stream = match range {
+                            super::RangeTag::Streaming => Some(0),
+                            super::RangeTag::StreamingVectorStart => Some(1),
+                            super::RangeTag::StreamingVector256Start => Some(2),
+                            super::RangeTag::StreamingVector512Start => Some(4),
+                            _ => None,
+                        };
+                        if let (Some(width), Some(h)) = (stream, self.trace.as_deref_mut()) {
+                            h.update([12, width]);
                         }
                         if let super::RangeTag::Atomic(kind) = range
                             && let Some(h) = self.trace.as_deref_mut()

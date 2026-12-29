@@ -7,6 +7,11 @@ use volcanica::{
     x64::{Operand, decode_typed},
 };
 
+#[path = "structural/cross_eh.rs"]
+mod cross_eh;
+#[path = "common/functions.rs"]
+mod functions;
+
 #[test]
 fn fixed_layout_preserves_local_edges_external_references_and_unwind() {
     let dir = tempfile::tempdir().unwrap();
@@ -1205,14 +1210,90 @@ fn linked_cpp_exception_frame_reuses_relative_sites() {
 fn linked_rust_exception_frame_reuses_relative_sites() {
     linked_frame(true)
 }
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct ExceptionObservation {
+    mode: i32,
+    held_out: bool,
+    replay: bool,
+    value: i32,
+    cleanups: u32,
+    outer_caught: bool,
+}
+
+fn observe_exception(p: &std::path::Path, name: &str, delta: u32) -> Vec<ExceptionObservation> {
+    let mut observed = Vec::new();
+    for (extra, modes, expected) in [
+        (false, &[0, 1, 2][..], "11 1\n17 1\n23 1\n"),
+        (
+            true,
+            &[-7, 2, 1, i32::MAX, 2],
+            "11 1\n23 1\n17 1\n11 1\n23 1\n",
+        ),
+    ] {
+        let mut cmd = Command::new(p.join(name));
+        if delta != 0 {
+            cmd.arg("copy");
+        } else if extra {
+            cmd.arg("native");
+        }
+        if extra {
+            cmd.arg("sequence");
+        }
+        let run = cmd.current_dir(p).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{name}: {:?} {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8(run.stdout).unwrap().replace('\r', "");
+        let stderr = String::from_utf8(run.stderr).unwrap().replace('\r', "");
+        assert_eq!(stdout, expected, "{name}, extra={extra}");
+        // A successful default run on a relinked file cannot stand in for
+        // executing the copy. Verify the selected symbol delta under ASLR.
+        let mut trace = stderr.lines();
+        assert_eq!(
+            trace.next().unwrap().parse::<u32>().unwrap(),
+            delta,
+            "{name}, selected frame"
+        );
+        assert_eq!(trace.clone().count(), modes.len(), "{name}, outer catches");
+        for ((&mode, line), caught) in modes.iter().zip(stdout.lines()).zip(trace) {
+            let (value, count) = line.split_once(' ').unwrap();
+            assert_eq!(
+                caught,
+                if mode == 2 { "1" } else { "0" },
+                "{name}, mode {mode}"
+            );
+            observed.push(ExceptionObservation {
+                mode,
+                held_out: matches!(mode, -7 | i32::MAX),
+                replay: extra && matches!(mode, 1 | 2),
+                value: value.parse().unwrap(),
+                cleanups: count.parse().unwrap(),
+                outer_caught: caught == "1",
+            });
+        }
+    }
+    observed
+}
+
+fn first_exception_difference(
+    a: &[ExceptionObservation],
+    b: &[ExceptionObservation],
+) -> Option<usize> {
+    (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i))
+}
+
 fn linked_frame(rust: bool) {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
-    fs::write(
-        p.join("frame.cpp"),
-        include_bytes!("native/structural_eh.cpp"),
-    )
-    .unwrap();
+    let driver = if rust {
+        include_bytes!("native/structural_eh.rs").as_slice()
+    } else {
+        include_bytes!("native/structural_eh.cpp").as_slice()
+    };
+    fs::write(p.join(if rust { "frame.rs" } else { "frame.cpp" }), driver).unwrap();
     fs::write(
         p.join("copy.s"),
         r#"
@@ -1224,11 +1305,6 @@ copied_frame:
 .section .pdata,"dr"
 .incbin "row.bin"
 "#,
-    )
-    .unwrap();
-    fs::write(
-        p.join("frame.rs"),
-        include_bytes!("native/structural_eh.rs"),
     )
     .unwrap();
     fs::write(p.join("frame.def"), "EXPORTS\nprotected_frame\n").unwrap();
@@ -1322,18 +1398,14 @@ copied_frame:
         .unwrap()
         .0;
     let dest = a.map().headers.image_size + (entry & 15);
-    let f = Image::new(&a)
-        .unwrap()
-        .lift(entry)
-        .unwrap()
-        .relocate(dest)
-        .unwrap();
+    let layout = Image::new(&a).unwrap().lift(entry).unwrap();
+    let structural = layout.relocate(dest).unwrap();
     let compiler = volcanica::codegen::framed::RangeCompiler::new(&a).unwrap();
     let body = compiler.compile_exception(entry, dest).unwrap();
     body.ssa.verify().unwrap();
     assert!(!body.ssa.entries().is_empty());
-    assert_eq!(body.fragment.bytes, f.bytes);
-    assert_eq!(body.fragment.pdata(), f.pdata());
+    assert_eq!(body.fragment.bytes, structural.bytes);
+    assert_eq!(body.fragment.pdata(), structural.pdata());
     assert_eq!(body.fragment.retained, 0);
     assert!(body.allocation.peak_gpr <= 14 && body.allocation.peak_xmm <= 16);
     let mut wrong = body.ssa.table().clone();
@@ -1342,8 +1414,11 @@ copied_frame:
         volcanica::ir::lift_exception_regions(&a.at(entry).unwrap(), &wrong, Default::default())
             .is_err()
     );
-    let f = body.fragment;
-    let table = f.exception_table.as_ref().unwrap();
+    let table = structural.exception_table.as_ref().unwrap();
+    assert_eq!(
+        serde_json::to_value(table).unwrap(),
+        serde_json::to_value(body.fragment.exception_table.as_ref().unwrap()).unwrap()
+    );
     assert_eq!(
         table.personality,
         if rust {
@@ -1353,26 +1428,6 @@ copied_frame:
         }
     );
     assert!(table.ranges.iter().any(|r| r.action != 0));
-    fs::write(p.join("body.bin"), &f.bytes).unwrap();
-    fs::write(p.join("row.bin"), f.pdata().unwrap()).unwrap();
-    fs::write(p.join("pad.bin"), vec![0u8; (dest - original) as usize]).unwrap();
-    let output = link(original, "linked.exe");
-    let b = Analyzer::new(&output).unwrap();
-    let row = b.map().lookup(dest).unwrap();
-    assert_eq!(row.range.begin_rva, dest);
-    assert_eq!(row.range.end_rva, f.end_rva);
-    assert_eq!(row.range.unwind_rva, f.runtime.unwrap().unwind_rva);
-    assert_eq!(b.code_bytes(dest, f.end_rva).unwrap(), f.bytes);
-    let copy = Image::new(&b)
-        .unwrap()
-        .lift(dest)
-        .unwrap()
-        .relocate(dest + 0x100000)
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(copy.exception_table.as_ref().unwrap()).unwrap(),
-        serde_json::to_value(table).unwrap()
-    );
     // A well-formed handler name is insufficient when the table itself is bad.
     let mut corrupt = src.clone();
     let section = a.map().headers.section(table.data_rva).unwrap();
@@ -1393,16 +1448,104 @@ copied_frame:
             .to_string()
             .contains("landing pad base")
     );
-    for (name, args) in [("source.exe", vec![]), ("linked.exe", vec!["copy"])] {
-        let run = Command::new(p.join(name))
-            .current_dir(p)
-            .args(args)
-            .output()
+    let case = if rust { "rust" } else { "cpp" };
+    let version = Command::new(if rust { "rustc" } else { "g++" })
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    let version = String::from_utf8(version.stdout).unwrap();
+    let image_sha256 = volcanica::sha256(&src);
+    functions::inventory(&src, &[(if rust { "rust" } else { "cpp" }, entry)]);
+    let observe = |route: &str,
+                   name: &str,
+                   image: &[u8],
+                   selected: u32,
+                   reference: Option<&[ExceptionObservation]>| {
+        let observed = observe_exception(p, name, selected.checked_sub(entry).unwrap());
+        let matched = reference.map(|native| {
+            if let Some(i) = first_exception_difference(native, &observed) {
+                panic!(
+                    "{case} {route} case {i}: native {:?}, copy {:?}",
+                    native.get(i),
+                    observed.get(i)
+                );
+            }
+            observed.len()
+        });
+        let ssa = route == "ssa";
+        let generated = reference.is_some();
+        let report = serde_json::json!({
+            "case": case,
+            "route": route,
+            "image_sha256": image_sha256,
+            "output_sha256": volcanica::sha256(image),
+            "discovered": true,
+            "emitted": generated.then_some(true),
+            "linked": generated.then_some(true),
+            "executed": true,
+            "matched": matched,
+            "total": observed.len(),
+            "held_out": observed.iter().filter(|o| o.held_out).count(),
+            "paths": ["normal_return", "local_handling", "outward_propagation"],
+            "conditional": ssa.then_some(!body.paired_reads.is_empty() || !body.paired_call_reads.is_empty()),
+            "detail": {
+                "fixture_sha256": volcanica::sha256(driver),
+                "replayed_modes": observed.iter().filter(|o| o.replay).map(|o| o.mode).collect::<Vec<_>>(),
+                "compiler": version.lines().next().unwrap(),
+                "flags": if rust { "--edition=2024 -Copt-level=2 -Cpanic=unwind -Cstrip=none" }
+                         else { "-O0 -fno-reorder-blocks-and-partition" },
+                "entry_rva": entry, "selected_rva": selected,
+                "scope": "Only protected_frame is selected. Original callees, language runtime and unwind data remain mapped.",
+                "interpreter": "not run",
+                "blocks": layout.graph().blocks.len(),
+                "ssa_verified": ssa.then_some(true),
+                "ssa_entries": ssa.then_some(body.ssa.entries().len()),
+                "personality": table.personality,
+                "handler_rva": table.handler_rva,
+                "landing_sites": table.ranges.iter().filter(|r| r.landing_offset.is_some()).count(),
+                "observations": observed,
+            }
+        });
+        println!("VOLCANICA_PILOT {report}");
+        observed
+    };
+    let native = observe("native", "source.exe", &src, entry, None);
+    assert_eq!(native.iter().filter(|o| o.held_out).count(), 2);
+    assert_eq!(native.iter().filter(|o| o.replay).count(), 3);
+    let mut bad = native.clone();
+    bad[1].cleanups = 0;
+    assert_eq!(first_exception_difference(&native, &bad), Some(1));
+    bad[1] = native[1].clone();
+    bad[1].outer_caught = true;
+    assert_eq!(first_exception_difference(&native, &bad), Some(1));
+
+    // Both routes share layout information and are expected to emit identical
+    // bytes. Link each actual fragment and its own .pdata row from scratch.
+    fs::write(p.join("pad.bin"), vec![0u8; (dest - original) as usize]).unwrap();
+    for (route, name, f) in [
+        ("structural", "structural.exe", &structural),
+        ("ssa", "ssa.exe", &body.fragment),
+    ] {
+        fs::write(p.join("body.bin"), &f.bytes).unwrap();
+        fs::write(p.join("row.bin"), f.pdata().unwrap()).unwrap();
+        let output = link(original, name);
+        let b = Analyzer::new(&output).unwrap();
+        let row = b.map().lookup(dest).unwrap();
+        assert_eq!(row.range.begin_rva, dest);
+        assert_eq!(row.range.end_rva, f.end_rva);
+        assert_eq!(row.range.unwind_rva, f.runtime.unwrap().unwind_rva);
+        assert_eq!(b.code_bytes(dest, f.end_rva).unwrap(), f.bytes);
+        let copy = Image::new(&b)
+            .unwrap()
+            .lift(dest)
+            .unwrap()
+            .relocate(dest + 0x100000)
             .unwrap();
-        assert!(run.status.success(), "{name}: {:?}", run.status);
         assert_eq!(
-            String::from_utf8(run.stdout).unwrap().replace('\r', ""),
-            "11 1\n17 1\n23 1\n"
+            serde_json::to_value(copy.exception_table.as_ref().unwrap()).unwrap(),
+            serde_json::to_value(table).unwrap()
         );
+        observe(route, name, &output, dest, Some(&native));
     }
 }

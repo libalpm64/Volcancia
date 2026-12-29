@@ -29,6 +29,9 @@ struct Args {
     /// Separate identity-at-source results for rejected return-PC observers.
     #[arg(long, requires = "blockers", conflicts_with = "fixed_regions")]
     stable_ledger: Option<PathBuf>,
+    /// Separate, source-only diagnostic coverage. Never changes the survey score.
+    #[arg(long, requires = "blockers", conflicts_with = "fixed_regions")]
+    diagnostic_ledger: Option<PathBuf>,
     /// Source-pinned cleanup handlers, independent of the return-PC ledger.
     #[arg(long, requires = "blockers", conflicts_with = "fixed_regions")]
     handler_ledger: Option<PathBuf>,
@@ -132,6 +135,14 @@ fn main() -> Result<()> {
         Some((index.stable_placement(&data, a.map().headers.preferred_base)?,
               std::sync::Mutex::new(fs::File::create(path)?)))
     } else { None };
+    let diagnostic = if let Some(file) = args.diagnostic_ledger {
+        Some((
+            index.stable_placement(&data, a.map().headers.preferred_base)?,
+            std::sync::Mutex::new(fs::File::create(file)?),
+        ))
+    } else {
+        None
+    };
     let stable = if let Some(file) = args.stable_ledger {
         Some((
             index.stable_placement(&data, a.map().headers.preferred_base)?,
@@ -229,6 +240,32 @@ fn main() -> Result<()> {
                                 ledger.lock().expect("handler ledger poisoned"),
                                 "{}",
                                 serde_json::to_string(&(at, end, digest, h, n, why))?
+                            )?;
+                        }
+                        if let Some((placement, ledger)) = &diagnostic
+                            && result.is_err()
+                            && rejected.iter().any(|(_, err)| err.contains("protected return address"))
+                        {
+                            let (digest, read, encoded, why) = match placement.compile_diagnostic(at) {
+                                Ok(body) => {
+                                    ensure!(
+                                        body.bytes() == a.code_bytes(at, end)?
+                                            && body.instruction_count() > 0,
+                                        "invalid diagnostic source emission"
+                                    );
+                                    (
+                                        Some(sha256(body.bytes())),
+                                        Some(body.return_read()),
+                                        body.instruction_count(),
+                                        None,
+                                    )
+                                }
+                                Err(e) => (None, None, 0, Some(format!("{e:#}"))),
+                            };
+                            writeln!(
+                                ledger.lock().expect("diagnostic ledger poisoned"),
+                                "{}",
+                                serde_json::to_string(&(at, end, digest, read, encoded, why))?
                             )?;
                         }
                         // Keep the ordinary result intact even on stable success.

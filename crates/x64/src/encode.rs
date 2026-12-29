@@ -231,6 +231,15 @@ pub fn anchored(i: &Decoded) -> Result<Encoded> {
 
 /// SSA output can also select packed arithmetic and lane operations.
 pub fn selected(i: &Decoded) -> Result<Encoded> {
+    if i.is_bnd_transfer() {
+        let mut plain = i.clone();
+        plain.modifier = None;
+        plain.len -= 1;
+        let mut code = encode(&plain)?;
+        code.bytes.insert(0, 0xf2);
+        code.field = code.field.map(|pos| pos + 1);
+        return Ok(code);
+    }
     // The decoder treats F3 C3 as a two-byte near return. Only propose
     // this spelling in fixed slots, where the original bytes must match.
     if i.mnemonic == "ret" && i.len == 2 && i.operands.is_empty() {
@@ -351,9 +360,19 @@ pub(super) fn vector_memory(
 }
 
 fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> Result<Encoded> {
+    if let Some(width) = i.scan_width() {
+        let bytes = match width {
+            1 => vec![0xf2, 0xae],
+            2 => vec![0x66, 0xf2, 0xaf],
+            4 => vec![0xf2, 0xaf],
+            8 => vec![0xf2, 0x48, 0xaf],
+            _ => bail!("invalid scan width"),
+        };
+        return Ok(Encoded { bytes, field: None });
+    }
     if i.modifier.is_none()
         && i.flow == super::Flow::Next
-        && (i.mnemonic.starts_with('v') || i.mnemonic.starts_with("kmov"))
+        && (i.mnemonic.starts_with('v') || i.mnemonic.starts_with("kmov") || i.mnemonic == "kxnorw")
     {
         return super::vex::encode(i, wide_disp);
     }
@@ -415,7 +434,8 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             e.imm(*imm)?;
         }
         (
-            "pextrd" | "pextrq" | "pextrb" | "extractps" | "pinsrb" | "pinsrd" | "pinsrq",
+            "pextrd" | "pextrq" | "pextrb" | "pextrw" | "extractps" | "pinsrb" | "pinsrd"
+            | "pinsrq",
             [
                 dst,
                 src,
@@ -425,7 +445,9 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
                     ..
                 },
             ],
-        ) if i.modifier.is_none() => {
+        ) if i.modifier.is_none() && (name != "pextrw" || matches!(dst, Memory { .. })) => {
+            // PEXTRW m16 uses 0F 3A 15 with the XMM source in ModRM.reg.
+            // Keep using the shorter 0F C5 encoding for GPR destinations.
             let (reg, rm) = if name.starts_with("pins") {
                 (*dst, *src)
             } else {
@@ -433,6 +455,7 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             };
             let (op, bits) = match name {
                 "pextrb" => (0x14, 8),
+                "pextrw" => (0x15, 16),
                 "pextrq" => (0x16, 64),
                 "pextrd" => (0x16, 32),
                 "extractps" => (0x17, 32),
@@ -612,7 +635,27 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
                 matches!(xmm, Register { bits: 128, .. }),
                 "missing vector register"
             );
+            // The REX.W load is one byte longer than F3 0F 7E with a
+            // low XMM destination. Keep the canonical form for compact
+            // emission and whenever the lengths are ambiguous.
+            let wide_load = selected
+                && i.len == 9
+                && i.modifier.is_none()
+                && !store
+                && matches!(xmm, Register { name, .. } if XMM[..8].contains(&name))
+                && matches!(
+                    operand,
+                    Memory {
+                        base: Some("rip"),
+                        segment: None,
+                        index: None,
+                        address_bits: 64,
+                        bits: 64,
+                        ..
+                    }
+                );
             if name == "movq"
+                && !wide_load
                 && matches!(
                     operand,
                     Memory { bits: 64, .. } | Register { bits: 128, .. }
@@ -834,6 +877,7 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             e.imm(*imm)?;
         }
         ("ret", []) => e.body.push(0xc3),
+        ("ret", [_]) if i.is_ret_imm_zero() => e.body.extend([0xc2, 0, 0]),
         ("pause", []) => e.body.extend([0xf3, 0x90]),
         ("endbr64", []) => e.body.extend([0xf3, 0x0f, 0x1e, 0xfa]),
         (
@@ -912,15 +956,42 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
         ("xgetbv", []) => e.body.extend([0x0f, 0x01, 0xd0]),
         ("cli", []) => e.body.push(0xfa),
         ("sti", []) => e.body.push(0xfb),
+        ("read_cr8" | "write_cr8", [r @ Register { bits: 64, .. }]) => {
+            ensure!(
+                !matches!(r, Register { name: "rsp", .. }),
+                "stack pointer in CR8 transfer"
+            );
+            let rm = e.reg(*r, 1)?;
+            e.rex |= 4;
+            let op = if name == "read_cr8" { 0x20 } else { 0x22 };
+            e.body.extend([0x0f, op, 0xc0 | rm]);
+        }
         ("wrmsr", []) => e.body.extend([0x0f, 0x30]),
         ("rdtsc", []) => e.body.extend([0x0f, 0x31]),
         ("rdmsr", []) => e.body.extend([0x0f, 0x32]),
         ("rdpmc", []) => e.body.extend([0x0f, 0x33]),
+        (
+            "stmxcsr" | "ldmxcsr",
+            [
+                mem @ Memory {
+                    bits: 32,
+                    address_bits: 64,
+                    segment: None,
+                    base: Some("rsp"),
+                    index: None,
+                    ..
+                },
+            ],
+        ) if i.modifier.is_none() => {
+            e.body.extend([0x0f, 0xae]);
+            e.rm(if name == "stmxcsr" { 3 } else { 2 }, *mem)?;
+        }
         ("hlt", []) => e.body.push(0xf4),
         ("sfence", []) => e.body.extend([0x0f, 0xae, 0xf8]),
         ("mfence", []) => e.body.extend([0x0f, 0xae, 0xf0]),
         ("lfence", []) => e.body.extend([0x0f, 0xae, 0xe8]),
         ("nop", []) if i.modifier.is_none() && i.len <= 1 => e.body.push(0x90),
+        ("lahf", []) if i.modifier.is_none() => e.body.push(0x9f),
         ("leave", []) => e.body.push(0xc9),
         ("cbw" | "cwde" | "cdqe" | "cwd" | "cdq" | "cqo", []) => {
             e.size(match name {
@@ -1157,7 +1228,7 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             e.pair(&[0x0f, 0x38, 0], *dst, *src)?;
         }
         (
-            "pblendw",
+            "pblendw" | "pcmpistri",
             [
                 dst @ Register { bits: 128, .. },
                 src,
@@ -1167,9 +1238,10 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
                     ..
                 },
             ],
-        ) if selected && width(*src) == 128 && i.modifier.is_none() => {
+        ) if (selected || name == "pcmpistri") && width(*src) == 128 && i.modifier.is_none() => {
             e.prefix.push(0x66);
-            e.pair(&[0x0f, 0x3a, 14], *dst, *src)?;
+            let opcode = if name == "pcmpistri" { 0x63 } else { 0x0e };
+            e.pair(&[0x0f, 0x3a, opcode], *dst, *src)?;
             e.imm(*imm)?;
         }
         (_, [dst @ Register { bits: 128, .. }, src, rest @ ..]) if i.modifier.is_none() => {

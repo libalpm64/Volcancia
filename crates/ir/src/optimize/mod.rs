@@ -344,7 +344,9 @@ impl Function {
         if self.blocks.values().flat_map(|b| &b.definitions).any(|d| {
             matches!(
                 d.op,
-                Op::RepeatString { .. }
+                Op::ScanString { .. }
+                    | Op::ScanLast { .. }
+                    | Op::RepeatString { .. }
                     | Op::MaskedBytes { .. }
                     | Op::SimdLane { .. }
                     | Op::ScalarFloat { .. }

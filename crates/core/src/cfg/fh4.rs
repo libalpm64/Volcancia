@@ -2,8 +2,10 @@
 //! Catch handlers are external unwind entries, never ordinary call edges.
 use super::*;
 use anyhow::ensure;
+mod rethrow;
+mod stationary;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Catch {
     pub adjectives: u32,
     pub type_rva: Option<u32>,
@@ -13,7 +15,7 @@ pub struct Catch {
     pub from_funclet_return: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct TryRegion {
     pub first: u32,
     pub last: u32,
@@ -60,6 +62,38 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 }
 
+fn ip_boundaries(g: &Graph) -> BTreeSet<u32> {
+    g.instructions()
+        .map(|l| l.rva)
+        .chain(g.blocks.iter().map(|b| b.end_rva))
+        .chain([g.range.end_rva])
+        .collect()
+}
+
+// Only ordinary, unsplit FH4 owners with an unwind map, optionally
+// followed by a try map. The remaining flags do not add descriptor fields.
+fn terminal_header(bits: u8) -> bool {
+    matches!(bits & !0x10, 0x08 | 0x28 | 0x68)
+}
+
+fn same_roots(g: &Graph, scopes: &ScopeMap, regions: &[TryRegion], prologue: u8) -> bool {
+    if scopes.regions != regions {
+        return false;
+    }
+    let roots: BTreeSet<_> = regions
+        .iter()
+        .flat_map(|t| &t.handlers)
+        .flat_map(|h| h.continuations.iter().copied())
+        .collect();
+    roots == scopes.continuations
+        && roots.iter().all(|&pc| {
+            pc > g.range.begin_rva
+                && pc < g.range.end_rva
+                && pc - g.range.begin_rva >= u32::from(prologue)
+                && g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).is_ok()
+        })
+}
+
 fn continuation_count(flags: u8) -> Result<usize> {
     ensure!(flags < 0x30, "reserved FH4 catch flags");
     Ok((flags >> 4) as usize)
@@ -80,9 +114,8 @@ impl Analyzer<'_> {
     /// A zero continuation count delegates the address to the funclet.
     /// Require every normal exit to produce a constant RIP-relative address
     /// in RAX in the same block. No execution or pointer dereference.
-    fn catch_returns(&self, entry: u32) -> Result<Vec<u32>> {
+    pub(super) fn catch_returns(entry: u32, g: &Graph) -> Result<Vec<u32>> {
         use x64::Operand::*;
-        let g = self.at(entry)?;
         ensure!(
             g.range.begin_rva == entry && g.issues.is_empty() && g.instructions().count() <= 4096,
             "invalid catch body"
@@ -168,31 +201,52 @@ impl Analyzer<'_> {
         Ok(out.into_iter().collect())
     }
 
+    // A one-byte empty IP map may be shared by many descriptors. It
+    // cannot borrow a zero inside another field of this owner or be
+    // changed by the loader. Keep the regular map reader independent.
+    fn check_empty_map_extent(&self, empty: Option<u32>, start: u32, end: u32) -> Result<()> {
+        if let Some(pc) = empty {
+            ensure!(!(start..end).contains(&pc), "overlapping empty FH4 map");
+            self.unpatched_fh3(start, end)?;
+        }
+        Ok(())
+    }
+
     fn read_tries(
         &self,
         at: u32,
         states: u32,
         row: RuntimeFunction,
         frame: u64,
-        relocating: bool,
+        usage: cookie::EhUse,
+        empty: Option<u32>,
     ) -> Result<Vec<TryRegion>> {
         let mut r = self.fh4_reader(at);
         let mut budget = 65536;
+        let relocating = usage != cookie::EhUse::Source;
+        let mut remaining = 4096usize;
         let mut regions = Vec::new();
         for _ in 0..r.count(&mut budget)? {
             let first = r.packed()?;
             let last = r.packed()?;
             let catch_last = r.packed()?;
             interval(first, last, catch_last, states)?;
-            let mut h = self.fh4_reader(r.word()?);
+            let handlers_at = r.word()?;
+            let mut h = self.fh4_reader(handlers_at);
             let mut handlers = Vec::new();
             for _ in 0..h.count(&mut budget)? {
                 let flags = h.take(1)?[0];
                 let count = continuation_count(flags)?;
                 // A returned address or an image-relative continuation would
-                // resume the original owner. Only indexed local offsets move.
+                // resume the original owner. Only indexed local offsets move. A
+                // catch with no continuation must prove a terminal rethrow.
+                let stationary = usage == cookie::EhUse::Stationary;
+                // Stationary catches with no index must end in a verified throw.
+                let terminal = count == 0
+                    && ((usage == cookie::EhUse::Placement && matches!(flags, 1 | 7))
+                        || stationary);
                 ensure!(
-                    !relocating || (count > 0 && flags & 8 == 0),
+                    !relocating || terminal || (count > 0 && flags & 8 == 0),
                     "FH4 catch needs continuation rebinding"
                 );
                 let adjectives = if flags & 1 != 0 { h.packed()? } else { 0 };
@@ -225,8 +279,20 @@ impl Analyzer<'_> {
                     "invalid catch entry"
                 );
                 self.pe.code(funclet, f.range.end_rva)?;
-                let mut continuations = if count == 0 {
-                    self.catch_returns(funclet)?
+                if terminal && !stationary {
+                    ensure!(
+                        (flags == 1 && adjectives == 0x40)
+                            || (flags == 7 && adjectives == 8 && object_offset.is_some()),
+                        "FH4 catch needs continuation rebinding"
+                    );
+                    remaining = remaining
+                        .checked_sub((f.range.end_rva - f.range.begin_rva) as usize)
+                        .context("FH4 rethrow budget")?;
+                    self.fh4_rethrow(row, f.range, object_offset)
+                        .context("FH4 catch needs continuation rebinding")?;
+                }
+                let mut continuations = if count == 0 && !terminal {
+                    Self::catch_returns(funclet, &self.at(funclet)?)?
                 } else {
                     Vec::new()
                 };
@@ -246,9 +312,18 @@ impl Analyzer<'_> {
                     object_offset,
                     funclet,
                     continuations,
-                    from_funclet_return: count == 0,
+                    from_funclet_return: count == 0 && !terminal,
                 });
             }
+            if handlers.iter().any(|c| {
+                c.object_offset.is_some() && c.continuations.is_empty() && !c.from_funclet_return
+            }) {
+                self.unpatched_fh3(handlers_at, h.at)?;
+            }
+            if usage == cookie::EhUse::Stationary {
+                self.unpatched_fh3(handlers_at, h.at)?;
+            }
+            self.check_empty_map_extent(empty, handlers_at, h.at)?;
             regions.push(TryRegion {
                 first,
                 last,
@@ -256,16 +331,87 @@ impl Analyzer<'_> {
                 handlers,
             });
         }
+        if usage == cookie::EhUse::Stationary {
+            self.unpatched_fh3(at, r.at)?;
+        }
+        self.check_empty_map_extent(empty, at, r.at)?;
         Ok(regions)
+    }
+
+    // Recheck the public scope map against the owner's immutable descriptor.
+    // Only function-relative continuations can move with the table.
+    pub(super) fn fh4_terminal_table(
+        &self,
+        g: &Graph,
+        handler: &SourceHandler,
+    ) -> Option<(u32, bounds::Proof)> {
+        let start = g.range.begin_rva;
+        let scopes = &handler.scopes;
+        let expected = scopes.contributions.get(&start)?;
+        let (&pc, Some(0)) = expected.last_key_value()? else {
+            return None;
+        };
+        let gap = g.unvisited.last()?;
+        if pc <= gap.begin_rva || pc >= gap.end_rva || scopes.contributions.len() != 1 {
+            return None;
+        }
+        let f = self.map.lookup(start)?;
+        let u = f.unwind.as_ref()?;
+        let at = f.range.unwind_rva;
+        if f.range.begin_rva != start
+            || f.range.end_rva != g.range.end_rva
+            || Some(at) != g.range.unwind_rva
+            || u.version != 1
+            || u.chain.is_some()
+            || !u.termination_handler
+            || u.handler_rva != Some(handler.handler_rva)
+        {
+            return None;
+        }
+        let trail = crate::unwind::trailer_offset(self.pe.readonly_data(at, 4)?[2]);
+        let data = self.pe.readonly_data(at, trail + 8)?;
+        let info = u32::from_le_bytes(data[trail + 4..].try_into().ok()?);
+        let mut desc = self.fh4_reader(info);
+        let bits = desc.take(1).ok()?[0];
+        if !terminal_header(bits) {
+            return None;
+        }
+        let states = self.fh4_reader(desc.word().ok()?).packed().ok()?;
+        let regions = if bits & 0x10 != 0 {
+            self.read_tries(
+                desc.word().ok()?,
+                states,
+                f.range,
+                u.stack_bytes,
+                cookie::EhUse::Placement,
+                None,
+            )
+            .ok()?
+        } else {
+            Vec::new()
+        };
+        if !same_roots(g, scopes, &regions, u.prologue_size) {
+            return None;
+        }
+        let mut ips = self.fh4_reader(desc.word().ok()?);
+        let bounds = ip_boundaries(g);
+        let actual =
+            cookie::verify_ips(start, &bounds, states, || ips.packed(), |last| last == pc).ok()?;
+        if &actual != expected {
+            return None;
+        }
+        self.cleanup_terminal_table(g, pc, &scopes.continuations)
     }
 
     pub(super) fn fh4_scopes(
         &self,
         row: RuntimeFunction,
         info: u32,
-        relocating: bool,
+        record_len: usize,
+        usage: cookie::EhUse,
         expand: &mut EhExpansion<'_>,
     ) -> Result<(Graph, BTreeSet<u32>, ScopeMap)> {
+        let relocating = usage != cookie::EhUse::Source;
         let mut r = self.fh4_reader(info);
         let bits = r.take(1)?[0];
         ensure!(
@@ -281,6 +427,37 @@ impl Analyzer<'_> {
         let unwind = (bits & 8 != 0).then(|| r.word()).transpose()?;
         let tries = (bits & 16 != 0).then(|| r.word()).transpose()?;
         let ip = r.word()?;
+        if usage == cookie::EhUse::Stationary {
+            ensure!(bits == 0x38, "unsupported stationary FH4 header");
+            self.unpatched_fh3(info, r.at)?;
+            self.unpatched_fh3(
+                row.unwind_rva,
+                row.unwind_rva
+                    .checked_add(u32::try_from(record_len)?)
+                    .context("owner record overflow")?,
+            )?;
+        }
+        // Unsplit synchronous owners can have a canonical zero count.
+        // Placement preserves the original descriptor and all relative
+        // offsets. An empty contribution supplies no state or entry point
+        // and cannot be used as a caller footprint.
+        let empty = (usage == cookie::EhUse::Placement
+            && matches!(bits, 0x28 | 0x38 | 0x60 | 0x68 | 0x78)
+            && ip != 0
+            && self.pe.readonly_data(ip, 1) == Some(&[0][..]))
+        .then_some(ip);
+        if empty.is_some() {
+            let at = row.unwind_rva;
+            let size = record_len;
+            self.check_empty_map_extent(
+                empty,
+                at,
+                at.checked_add(u32::try_from(size)?)
+                    .context("FH4 unwind overflow")?,
+            )?;
+            self.check_empty_map_extent(empty, info, r.at)?;
+            self.unpatched_fh3(ip, ip.checked_add(1).context("FH4 IP overflow")?)?;
+        }
         let mut budget = 65536;
         let mut states = 0;
         if let Some(at) = unwind {
@@ -303,11 +480,26 @@ impl Analyzer<'_> {
                     );
                     self.pe
                         .code(a, a.checked_add(1).context("cleanup overflow")?)?;
+                    ensure!(
+                        usage != cookie::EhUse::Stationary || tag & 3 != 3,
+                        "unverified stationary cleanup"
+                    );
                     if tag & 3 != 3 {
-                        actions.packed()?;
+                        let offset = actions.packed()?;
+                        if usage == cookie::EhUse::Stationary {
+                            ensure!(
+                                tag & 3 == 1 && offset == 64,
+                                "unverified stationary destructor"
+                            );
+                            self.stationary_destructor(a)?;
+                        }
                     }
                 }
             }
+            if usage == cookie::EhUse::Stationary {
+                self.unpatched_fh3(at, actions.at)?;
+            }
+            self.check_empty_map_extent(empty, at, actions.at)?;
         }
         let owner = self
             .map
@@ -316,7 +508,7 @@ impl Analyzer<'_> {
             .context("missing FH4 owner")?;
         let mut scopes = ScopeMap::default();
         if let Some(at) = tries {
-            scopes.regions = self.read_tries(at, states, row, owner.stack_bytes, relocating)?;
+            scopes.regions = self.read_tries(at, states, row, owner.stack_bytes, usage, empty)?;
         }
         let mut pieces = BTreeMap::new();
         if bits & 2 == 0 {
@@ -391,12 +583,7 @@ impl Analyzer<'_> {
             };
             // A map may end a state at the first byte after a terminal
             // instruction. The gap verifier still checks all padding.
-            let boundaries: BTreeSet<_> = g
-                .instructions()
-                .map(|l| l.rva)
-                .chain(g.blocks.iter().map(|b| b.end_rva))
-                .chain([f.range.end_rva])
-                .collect();
+            let boundaries = ip_boundaries(&g);
             work = work
                 .checked_sub(boundaries.len())
                 .context("FH4 graph budget")?;
@@ -407,8 +594,29 @@ impl Analyzer<'_> {
                         .all(|pc| g.blocks.binary_search_by_key(pc, |b| b.begin_rva).is_ok()),
                 "invalid FH4 instruction boundary"
             );
-            let mut ips = self.fh4_reader(map);
-            let ips = cookie::verify_ips(start, &boundaries, states, || ips.packed())?;
+            let ips = if empty == Some(map) {
+                BTreeMap::new()
+            } else {
+                let mut ips = self.fh4_reader(map);
+                // A final state-zero comparison can coincide with aligned
+                // inline data. No IP map entry is ever used to seed traversal.
+                let checked = cookie::verify_ips(
+                    start,
+                    &boundaries,
+                    states,
+                    || ips.packed(),
+                    |pc| {
+                        usage == cookie::EhUse::Placement
+                            && terminal_header(bits)
+                            && resumes.is_empty()
+                            && self.cleanup_terminal_table(&g, pc, &entries).is_some()
+                    },
+                )?;
+                if usage == cookie::EhUse::Stationary {
+                    self.unpatched_fh3(map, ips.at)?;
+                }
+                checked
+            };
             scopes.contributions.insert(start, ips);
             if start == row.begin_rva {
                 scopes.continuations = entries;

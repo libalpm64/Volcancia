@@ -16,6 +16,8 @@ pub(super) struct Inputs(
 mod memory;
 #[path = "objects.rs"]
 mod objects;
+#[path = "short_copy.rs"]
+mod short_copy;
 pub(in crate::framed) use objects::ObjectCache;
 
 #[path = "homes_guards.rs"]
@@ -380,6 +382,22 @@ impl Inputs {
         }
         let dst = match (i.mnemonic, i.operands.as_slice()) {
             ("inc" | "dec" | "neg" | "not", [dst]) => dst,
+            // A register bit index can select a different word. Restrict
+            // this proof to an immediate inside the decoded operand.
+            (
+                "bts" | "btr" | "btc",
+                [
+                    dst @ Memory {
+                        bits: width @ (16 | 32 | 64),
+                        ..
+                    },
+                    Operand::Immediate {
+                        raw,
+                        encoded_bits: 8,
+                        ..
+                    },
+                ],
+            ) if *raw < u64::from(*width) => dst,
             ("add" | "sub" | "adc" | "sbb" | "and" | "or" | "xor", [dst, src])
                 if matches!(src, Operand::Immediate { .. })
                     || reg(*src).is_some_and(|id| state[id] == Origin::Other) =>
@@ -440,15 +458,110 @@ impl Inputs {
             return false;
         };
         matches!(bits, 8 | 16 | 32 | 64 | 128)
-            && lo.checked_add(i32::from(bits / 8)).is_some_and(|hi| {
-                (lo..hi).all(|n| {
-                    self.0
-                        .get(&(n >> 6))
-                        .is_some_and(|bits| bits & (1u64 << (n & 63)) != 0)
-                })
-            })
+            && lo
+                .checked_add(i32::from(bits / 8))
+                .is_some_and(|hi| self.initialized(lo, hi))
+    }
+
+    fn initialized(&self, lo: i32, hi: i32) -> bool {
+        (lo..hi).all(|n| {
+            self.0
+                .get(&(n >> 6))
+                .is_some_and(|bits| bits & (1u64 << (n & 63)) != 0)
+        })
+    }
+
+    fn scratch_source(&self, prefix: &[cfg::Located], state: &State) -> bool {
+        let Origin::Stack(start @ 40..=135) = state[2] else {
+            return false;
+        };
+        [0, 1, 8, 9, 10, 11]
+            .iter()
+            .all(|&r| state[r] == Origin::Other)
+            && copy_width(prefix)
+                .is_some_and(|n| start + n <= 136 && self.initialized(start, start + n))
+    }
+
+    pub(super) fn scratch_copy(
+        &self,
+        a: &Analyzer<'_>,
+        i: &Decoded,
+        prefix: &[cfg::Located],
+        state: &State,
+    ) -> bool {
+        i.flow == Flow::Call
+            && i.modifier.is_none()
+            && self.scratch_source(prefix, state)
+            && i.direct_target()
+                .and_then(|t| u32::try_from(t).ok())
+                .and_then(|t| a.forwarding_end(t).ok())
+                .and_then(|t| library::import_slot(a, t))
+                .is_some_and(|(_, symbol)| copy_import(symbol))
     }
 }
+
+fn copy_import(symbol: &str) -> bool {
+    symbol.split_once('!').is_some_and(|(dll, name)| {
+        name == "memcpy"
+            && (dll.eq_ignore_ascii_case("vcruntime140.dll")
+                || dll.eq_ignore_ascii_case("vcruntime140d.dll"))
+    })
+}
+
+// Win64 size_t is the whole R8. Require a zero-extending literal in this
+// block with only destination/source setup between it and the call.
+fn copy_width(prefix: &[cfg::Located]) -> Option<i32> {
+    for loc in prefix.iter().rev().take(3) {
+        let i = &loc.instruction;
+        if i.modifier.is_some() || i.flow != Flow::Next {
+            return None;
+        }
+        match (i.mnemonic, i.operands.as_slice()) {
+            (
+                "mov",
+                [
+                    Register {
+                        name: "r8d",
+                        bits: 32,
+                    },
+                    Operand::Immediate {
+                        raw: n @ (1 | 2 | 4 | 8),
+                        encoded_bits: 32,
+                        ..
+                    },
+                ],
+            ) => return Some(*n as i32),
+            (
+                "mov" | "lea",
+                [
+                    Register {
+                        name: "rcx" | "rdx",
+                        bits: 64,
+                    },
+                    _,
+                ],
+            ) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[derive(Debug)]
+pub(super) struct UnmodeledPointerUse {
+    pub(super) mnemonic: &'static str,
+    site: u32,
+}
+impl std::fmt::Display for UnmodeledPointerUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unverified callee pointer use: {}: unmodeled register use at {:#x}",
+            self.mnemonic, self.site
+        )
+    }
+}
+impl std::error::Error for UnmodeledPointerUse {}
 
 #[derive(Debug)]
 pub(super) struct ReadObligation {
@@ -506,6 +619,7 @@ pub(super) struct Footprints<'a, 'b, 'data> {
     index: &'a RangeCompiler<'b, 'data>,
     trace: Option<&'a paired_calls::Trace>,
     pub(super) composed: bool,
+    pub(super) scratch: bool,
     aggregates: usize,
     scalars: usize,
     inspections: usize,
@@ -524,6 +638,7 @@ impl<'a, 'b, 'data> Footprints<'a, 'b, 'data> {
             index,
             trace,
             composed: false,
+            scratch: false,
             aggregates: 4096,
             scalars: 4096,
             inspections: 4096,
@@ -616,17 +731,21 @@ pub(super) fn bounded_call(
     loc: &cfg::Located,
     regs: &State,
     budget: &mut usize,
-    (inputs, spills, incoming, binding): (
+    (inputs, spills, incoming, binding, count, counted_tail): (
         &mut Inputs,
         &super::origins::Spills,
         &Restores,
         Option<u32>,
+        Option<u8>,
+        bool,
     ),
     footprints: Option<&mut Footprints<'_, '_, '_>>,
 ) -> Result<Origin> {
     let call = &loc.instruction;
     let spill = inputs.3.take();
     let depth = Depth {
+        scratch: footprints.as_ref().is_some_and(|fp| fp.scratch),
+        count,
         pair: footprints
             .as_ref()
             .and_then(|p| p.trace)
@@ -716,6 +835,22 @@ pub(super) fn bounded_call(
         }
         Some(n)
     });
+    // A counted tail is a closed walk. Inspect just the direct callee's
+    // guarded frame using this walk's budget. Re-entering the footprint
+    // cache here could restart a proof on the same call cycle.
+    let reserved = reserved.or_else(|| {
+        if !counted_tail
+            || !keep.locals
+            || !spills.is_empty()
+            || !incoming.is_empty()
+            || frame.usable() < 32
+            || inputs.0.range(..0).next().is_none()
+        {
+            return None;
+        }
+        let target = u32::try_from(call.direct_target()?).ok()?;
+        tail::guarded_private(a, target, budget)
+    });
     if checked_local {
         // Limit the local proof to bytes present on every checked exit.
         // Homes keep their independent Win64 ownership rule.
@@ -801,6 +936,9 @@ pub(super) fn bounded_call(
 type Restores = BTreeMap<u32, (usize, Origin)>;
 #[derive(Clone, Copy, Default)]
 struct Depth<'a> {
+    scratch: bool,
+    // Only the direct invocation may use its caller's stabilized count.
+    count: Option<u8>,
     pair: Option<(u32, &'a paired_calls::Trace)>,
     root_call: Option<u32>,
     path: [Option<(u32, u32)>; 4],
@@ -829,6 +967,61 @@ fn transfer_slot(
     let mut accesses = scan_slot(a, g, offset, store, budget, false)?;
     ensure!(accesses.len() == 1, "ambiguous pointer argument");
     accesses.pop().context("missing argument transfer")
+}
+
+// A compiler-generated stack probe belongs to the prologue. The complete
+// helper preserves the argument registers and touches only memory below
+// this invocation. Require its original, unique continuation and the
+// matching unwind allocation before carrying a pointer across it.
+fn callee_probe(a: &Analyzer<'_>, g: &cfg::Graph) -> Option<(Frame, allocate::Probe)> {
+    let entry = g.range.begin_rva;
+    let first = g.blocks.first()?;
+    if first.begin_rva != entry
+        || first.instructions.last()?.instruction.flow != Flow::Call
+        || g.origin != cfg::Origin::Runtime
+        || g.exception.is_some()
+        || !g.issues.is_empty()
+    {
+        return None;
+    }
+    let row = a.map().lookup(entry)?;
+    let u = row.unwind.as_ref()?;
+    let end = entry.checked_add(u32::from(u.prologue_size))?;
+    if row.range.begin_rva != entry
+        || row.range.end_rva != g.range.end_rva
+        || first.end_rva >= end
+        || u.chain.is_some()
+        || u.handler_rva.is_some()
+    {
+        return None;
+    }
+    let probe = joined::region_probe(a, g)?;
+    // This fallback is for a helper whose complete encoding is known
+    // but whose instructions cannot be lifted (e.g. BND branches).
+    // Keep the ordinary callee analysis for decodable implementations.
+    let helper = u32::try_from(first.instructions.last()?.instruction.direct_target()?).ok()?;
+    let helper = a.forwarding_end(helper).ok()?;
+    // A helper with no runtime row can also be rejected outright by
+    // discovery. In both cases region_probe already verified every byte.
+    if a.at(helper).is_ok_and(|body| body.issues.is_empty()) {
+        return None;
+    }
+    if !first.edges.iter().any(|e| {
+        e.kind == cfg::EdgeKind::Continuation
+            && e.from_rva == probe.call
+            && e.resolution == cfg::Resolution::Block
+            && e.target_rva == Some(i64::from(probe.subtract))
+    }) || g.edges().any(|e| {
+        e.target_rva
+            .is_some_and(|pc| (i64::from(entry)..i64::from(end)).contains(&pc))
+            && !(e.kind == cfg::EdgeKind::Continuation
+                && e.from_rva == probe.call
+                && e.target_rva == Some(i64::from(probe.subtract)))
+    }) {
+        return None;
+    }
+    let frame = super::decode(g, u, Some(probe), false).ok()?;
+    (frame.allocation == probe.bytes).then_some((frame, probe))
 }
 
 // Offsets 0..32 denote register homes in the incoming shadow space.
@@ -886,7 +1079,18 @@ fn scan_object(
         unwind.chain.is_none() && unwind.handler_rva.is_none() && !super::captures_entry(g),
         "inherited argument frame"
     );
-    let (frame, body) = super::call_frame(g, unwind, None, false)?;
+    let probed = home.then(|| callee_probe(a, g)).flatten();
+    let (frame, body, probe) = if let Some((frame, p)) = probed {
+        (
+            frame,
+            root.checked_add(u32::from(unwind.prologue_size))
+                .context("probe end")?,
+            Some(p),
+        )
+    } else {
+        let (frame, body) = super::call_frame(g, unwind, None, false)?;
+        (frame, body, None)
+    };
     ensure!(
         (home || frame.frame_pointer.is_none())
             && frame.size() % 16 == 8
@@ -936,13 +1140,22 @@ fn scan_object(
         ensure!(
             b.edges.iter().all(|e| e.kind == cfg::EdgeKind::Call
                 || e.resolution == cfg::Resolution::Block
-                    && e.target_rva.is_some_and(|pc| pc >= i64::from(body))),
+                    && (e.target_rva.is_some_and(|pc| pc >= i64::from(body))
+                        || probe.is_some_and(|p| e.from_rva == p.call
+                            && e.kind == cfg::EdgeKind::Continuation
+                            && e.target_rva == Some(i64::from(p.subtract))))),
             "open argument frame"
         );
         let code: Vec<_> = b.instructions.iter().map(|l| &l.instruction).collect();
         let end = match code.last().context("empty argument block")?.flow {
             Flow::Return => frame.epilogue(&code)?,
             Flow::Trap => bail!("argument trap"),
+            Flow::Call
+                if probe
+                    .is_some_and(|p| b.instructions.last().is_some_and(|l| l.rva == p.call)) =>
+            {
+                code.len()
+            }
             Flow::Call => {
                 if let Some(index) = local {
                     let target = code
@@ -972,6 +1185,15 @@ fn scan_object(
         };
         for (pos, loc) in b.instructions[..end].iter().enumerate() {
             if loc.rva < body {
+                if probe.is_some_and(|p| {
+                    loc.rva == p.call
+                        || loc.rva == p.subtract
+                        || (loc.rva.checked_add(u32::from(loc.instruction.len)) == Some(p.call)
+                            && loc.instruction.mnemonic == "mov")
+                }) {
+                    adjusted = true;
+                    continue;
+                }
                 ensure!(b.begin_rva == root, "split argument setup");
                 if !home && store.is_none() {
                     ensure!(
@@ -1359,7 +1581,7 @@ fn narrow_argument(
             name,
             bits: width @ (8 | 16),
         },
-        Operand::Immediate { .. },
+        Operand::Immediate { .. } | Memory { .. },
     ] = i.operands.as_slice()
     else {
         return None;
@@ -1392,6 +1614,8 @@ fn narrow_argument(
         let end = pc.checked_add(u32::from(op.len))?;
         match op.flow {
             Flow::Return if op.mnemonic == "ret" && op.operands.is_empty() => continue,
+            // For a partial load, demand a complete overwrite before calls.
+            Flow::Call if matches!(i.operands.last(), Some(Memory { .. })) => return None,
             Flow::Jump | Flow::Conditional | Flow::Call => {
                 if op.flow == Flow::Conditional {
                     if structural::effects(&op).0 & mask != 0 {
@@ -1405,8 +1629,25 @@ fn narrow_argument(
             Flow::Next => {}
             _ => return None,
         }
+        // A backedge to this same byte load only rewrites the low lane.
+        // Its address must not depend on the stale high bits. The ordinary
+        // walk still checks initialization at every iteration.
+        if end == next
+            && op == *i
+            && let [_, base_mem!(base, _, _)] = i.operands.as_slice()
+            && integer_view(base, 64)?.0 != r
+        {
+            continue;
+        }
         let (uses, defs) = structural::effects(&op);
         let low_only = match (op.mnemonic, op.operands.as_slice()) {
+            (
+                "shr",
+                [
+                    dst @ Register { bits: 32 | 64, .. },
+                    Operand::Immediate { .. },
+                ],
+            ) => matches!(i.operands.last(), Some(Memory { .. })) && reg(*dst)? != r,
             ("movzx" | "movsx", [Register { bits: 32 | 64, .. }, Register { name, bits }]) => {
                 *bits <= *width && integer_view(name, *bits) == Some((r, 0))
             }
@@ -1423,6 +1664,178 @@ fn narrow_argument(
         }
     }
     Some(r)
+}
+
+// The count belongs only to the original R8D at this call. In particular,
+// reject partial writes and implicit clobbers. A successful endpoint setup
+// consumes the count, so it cannot be reused after a later call or backedge.
+fn preserves_count(i: &Decoded) -> bool {
+    if i.modifier.is_some() {
+        return false;
+    }
+    if matches!(i.flow, Flow::Conditional | Flow::Jump) {
+        return i.mnemonic.starts_with('j');
+    }
+    if i.flow != Flow::Next {
+        return false;
+    }
+    match (i.mnemonic, i.operands.first()) {
+        ("push" | "cmp" | "test" | "nop", _) => true,
+        (
+            "mov" | "movsxd" | "lea" | "shr" | "add" | "sub" | "and" | "movzx" | "movsx",
+            Some(dst),
+        ) => matches!(dst, Memory { .. }) || reg(*dst).is_some_and(|r| r != 8),
+        _ => false,
+    }
+}
+
+// RDX points to a private buffer and R8D is its stabilized element
+// count. Follow MOVSXD through a short straight-line schedule to
+// LEA end,[rdx + temp*2]. Keep every intervening memory check.
+fn word_endpoint(
+    prefix: &[cfg::Located],
+    state: &State,
+    base: Origin,
+    n: u8,
+) -> Option<(usize, Origin)> {
+    let Origin::Stack(at) = base else { return None };
+    if at >= 0 || n > 16 || state[2] != base || state[8] != Origin::Other {
+        return None;
+    }
+    let (lea, prior) = prefix.split_last()?;
+    let i = &lea.instruction;
+    if i.mnemonic != "lea" || i.modifier.is_some() || i.flow != Flow::Next {
+        return None;
+    }
+    let [
+        dst @ Register { bits: 64, .. },
+        Memory {
+            base: Some("rdx"),
+            index: Some(index),
+            scale: 2,
+            displacement: 0,
+            address_bits: 64,
+            segment: None,
+            ..
+        },
+    ] = i.operands.as_slice()
+    else {
+        return None;
+    };
+    let temp = integer_view(index, 64)?.0;
+    let out = reg(*dst)?;
+    if matches!(out, 2 | 4 | 8) || matches!(temp, 2 | 4 | 8) {
+        return None;
+    }
+    let mut next = lea.rva;
+    for loc in prior.iter().rev().take(5) {
+        let d = &loc.instruction;
+        if loc.rva.checked_add(u32::from(d.len))? != next {
+            return None;
+        }
+        next = loc.rva;
+        if d.modifier.is_some() || d.flow != Flow::Next {
+            return None;
+        }
+        match (d.mnemonic, d.operands.as_slice()) {
+            (
+                "movsxd",
+                [
+                    v @ Register { bits: 64, .. },
+                    Register {
+                        name: "r8d",
+                        bits: 32,
+                    },
+                ],
+            ) if reg(*v) == Some(temp) => {
+                let end = at.checked_add(2 * i32::from(n))?;
+                return (end <= 0).then_some((out, Origin::Stack(end)));
+            }
+            ("mov", [v @ Register { bits: 32 | 64, .. }, Memory { .. }])
+                if reg(*v).is_some_and(|r| r != temp && !matches!(r, 2 | 4 | 8)) => {}
+            ("and", [Memory { .. }, Operand::Immediate { .. }]) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+fn byte_endpoint(
+    pair: &[cfg::Located],
+    state: &State,
+    base: Origin,
+    n: u8,
+) -> Option<(usize, Origin)> {
+    let [load, add] = pair else {
+        return None;
+    };
+    let a = &load.instruction;
+    let b = &add.instruction;
+    if a.mnemonic != "movsxd"
+        || b.mnemonic != "add"
+        || a.modifier.is_some()
+        || b.modifier.is_some()
+        || load.rva.checked_add(u32::from(a.len))? != add.rva
+        || state[8] != Origin::Other
+        || state[2] != base
+    {
+        return None;
+    }
+    let [
+        dst @ Register { bits: 64, .. },
+        Register {
+            name: "r8d",
+            bits: 32,
+        },
+    ] = a.operands.as_slice()
+    else {
+        return None;
+    };
+    let [
+        out @ Register { bits: 64, .. },
+        Register {
+            name: "rdx",
+            bits: 64,
+        },
+    ] = b.operands.as_slice()
+    else {
+        return None;
+    };
+    let r = reg(*dst)?;
+    let Origin::Stack(at @ 8..=39) = base else {
+        return None;
+    };
+    let end = at.checked_add(i32::from(n))?;
+    (dst == out && !matches!(r, 2 | 4 | 8) && end <= 40).then_some((r, Origin::Stack(end)))
+}
+
+// Only a full-width equality test of two exact stack offsets with its
+// adjacent branch can rule out a successor. No code is removed.
+fn home_comparison(rest: &[cfg::Located], state: &State) -> Option<bool> {
+    let [cmp, jump] = rest else {
+        return None;
+    };
+    let a = &cmp.instruction;
+    let b = &jump.instruction;
+    if a.mnemonic != "cmp"
+        || b.flow != Flow::Conditional
+        || !matches!(b.mnemonic, "je" | "jne")
+        || a.modifier.is_some()
+        || b.modifier.is_some()
+        || cmp.rva.checked_add(u32::from(a.len))? != jump.rva
+    {
+        return None;
+    }
+    let [x @ Register { bits: 64, .. }, y @ Register { bits: 64, .. }] = a.operands.as_slice()
+    else {
+        return None;
+    };
+    let (Origin::Stack(p), Origin::Stack(q)) = (state[reg(*x)?], state[reg(*y)?]) else {
+        return None;
+    };
+    if !((p <= 0 && q <= 0) || ((8..=40).contains(&p) && (8..=40).contains(&q))) {
+        return None;
+    }
+    Some((p == q) == (b.mnemonic == "je"))
 }
 
 // Track a single proven image word along one path. Only the explicit
@@ -1583,6 +1996,10 @@ fn follow(
     }
     // Only a contiguous prefix of ABI argument stores can use the
     // entry register file. Check the entire frame before admitting one.
+    let probe = (!depth.interior && target == g.range.begin_rva)
+        .then(|| callee_probe(a, &g))
+        .flatten()
+        .map(|(_, p)| p);
     let mut saves = BTreeSet::new();
     let mut restores = depth.incoming.cloned().unwrap_or_default();
     if let Some(args) = depth.argument {
@@ -1597,7 +2014,21 @@ fn follow(
             }
         }
     }
+    let count = depth.count.filter(|_| {
+        g.instructions().any(|l| {
+            l.instruction.mnemonic == "movsxd"
+                && matches!(
+                    l.instruction.operands.get(1),
+                    Some(Register {
+                        name: "r8d",
+                        bits: 32
+                    })
+                )
+        })
+    });
+    let copy = count.and_then(|cap| short_copy::prove(a, &g, cap, initial[2], budget));
     let depth = Depth {
+        count: None,
         argument: None,
         incoming: None,
         ..depth
@@ -1660,6 +2091,7 @@ fn follow(
             None,
             None::<(i32, u32)>,
             [None::<(i32, i32)>; 4],
+            count.map(|_| 0u8),
         ),
         (inputs.clone(), Inputs::default()),
         |(old, previous), (incoming, generated)| {
@@ -1667,9 +2099,19 @@ fn follow(
         },
     )
     .coalesced();
+    if let Some(max) = count {
+        // Include every count in the hull, even zero. States can merge once
+        // the incoming size is dead and all remaining bindings agree.
+        for n in 1..=max {
+            flow.send(
+                (target, initial, None, None, [None; 4], Some(n)),
+                &(inputs.clone(), Inputs::default()),
+            );
+        }
+    }
     let mut returned = None;
     'blocks: while let Some(key) = flow.pop() {
-        let (pc, mut state, mut word, mut guard, mut private) = key;
+        let (pc, mut state, mut word, mut guard, mut private, mut size) = key;
         let mut tested = None;
         let (mut known, mut writes) = flow.state(key);
         let b = &g.blocks[g
@@ -1697,6 +2139,36 @@ fn follow(
             }
             if i.flow != Flow::Call {
                 known.invalidate(i);
+            }
+            if count.is_some() {
+                if let Some(n) = size
+                    && pos > 0
+                    && let Some((r, end)) =
+                        byte_endpoint(&b.instructions[pos - 1..=pos], &state, initial[2], n)
+                            .or_else(|| {
+                                word_endpoint(&b.instructions[..=pos], &state, initial[2], n)
+                            })
+                {
+                    state[r] = end;
+                    size = None;
+                    continue;
+                }
+                if size.is_some() && !preserves_count(i) {
+                    size = None;
+                }
+                if i.mnemonic == "inc"
+                    && i.modifier.is_none()
+                    && let [dest @ Register { bits: 64, .. }] = i.operands.as_slice()
+                    && let Some(r) = reg(*dest)
+                    && !matches!(r, 4 | 8)
+                    && let Origin::Stack(at @ 8..=39) = state[r]
+                {
+                    state[r] = Origin::Stack(at + 1);
+                    continue;
+                }
+                if decision.is_none() {
+                    decision = home_comparison(&b.instructions[pos..], &state);
+                }
             }
             if let Some(fields) = depth.fields {
                 ensure!(i.repeat_width().is_none(), "implicit pointer field access");
@@ -1848,7 +2320,7 @@ fn follow(
                     .is_ok()
             {
                 flow.send(
-                    (b.end_rva, state, None, None, private),
+                    (b.end_rva, state, None, None, private, None),
                     &(Inputs::default(), Inputs::default()),
                 );
                 continue 'blocks;
@@ -1858,6 +2330,17 @@ fn follow(
                 break;
             }
             if i.flow == Flow::Call {
+                if probe.is_some_and(|p| p.call == loc.rva) {
+                    ensure!(
+                        outgoing.is_none()
+                            && state[0] == Origin::Other
+                            && state[4] == Origin::Other
+                            && private.iter().all(Option::is_none),
+                        "ambiguous probe inputs"
+                    );
+                    guard = None;
+                    continue;
+                }
                 let volatile_clear = [0, 1, 2, 8, 9, 10, 11]
                     .iter()
                     .all(|&r| state[r] == Origin::Other);
@@ -1943,20 +2426,29 @@ fn follow(
                     child.root_call = Some(depth.root_call.unwrap_or(target));
                     child.pair = Some((outer, trace));
                 }
-                let result = invoke(
-                    a,
-                    frame,
-                    (loc, binding),
-                    &state,
-                    budget,
-                    &known,
-                    Depth {
-                        calls: depth.calls + 1,
-                        argument: outgoing.as_ref(),
-                        interior: false,
-                        ..child
-                    },
-                )?;
+                // Keep the ordinary post-call invalidations. The short path
+                // returns RCX (independent) and earns no write credit.
+                let result = if outgoing.is_none()
+                    && binding.is_none()
+                    && short_copy::applies(copy, loc.rva, initial[2], &state, &known)
+                {
+                    Summary::default()
+                } else {
+                    invoke(
+                        a,
+                        frame,
+                        (loc, binding),
+                        &state,
+                        budget,
+                        &known,
+                        Depth {
+                            calls: depth.calls + 1,
+                            argument: outgoing.as_ref(),
+                            interior: false,
+                            ..child
+                        },
+                    )?
+                };
                 outgoing = None;
                 // These bytes belong to the ancestor frame, outside this
                 // callee's outgoing area. A checked direct nested call may
@@ -2040,7 +2532,21 @@ fn follow(
                 known.access_version(frame, &state, *src, false);
                 if let Some(r) = reg(*dst) {
                     ensure!(
-                        r != 4 && (matches!(bits, 32 | 64) || state[r] == Origin::Other),
+                        r != 4
+                            && (matches!(bits, 32 | 64)
+                                || state[r] == Origin::Other
+                                || count.is_some()
+                                    && narrow_argument(
+                                        i,
+                                        &state,
+                                        loc.rva + u32::from(i.len),
+                                        budget,
+                                        |pc| {
+                                            let bytes =
+                                                a.code_bytes(pc, pc.checked_add(15)?).ok()?;
+                                            volcanica_x64::decode_typed(bytes, pc).ok()
+                                        }
+                                    ) == Some(r)),
                         "partial overwrite of stack argument"
                     );
                     state[r] = Origin::Other;
@@ -2129,7 +2635,14 @@ fn follow(
                 ensure!(
                     matches!(bits, 8 | 16 | 32 | 64 | 128)
                         && ((start >= 32 - frame.size() && end <= frame.private_end())
-                            || (start >= 8 && end <= 40))
+                            || (start >= 8 && end <= 40)
+                            // A direct leaf may update the same initialized
+                            // bytes. This never establishes new output facts.
+                            || (depth.scratch && depth.calls == 0 && depth.transfers == 0
+                                && g.blocks.len() == 1
+                                && b.instructions.last().is_some_and(|l| l.instruction.flow == Flow::Return)
+                                && start >= 40 && end <= 136 && i.mnemonic == "mov"
+                                && i.modifier.is_none() && known.covers(&state, i.operands[0])))
                         && frame.homes().all(|(_, at)| end <= at || start >= at + 8),
                     "callee write outside buffer"
                 );
@@ -2181,10 +2694,13 @@ fn follow(
                 state[r] = Origin::Other;
                 continue;
             }
-            if let Some(r) = narrow_argument(i, &state, loc.rva + u32::from(i.len), budget, |pc| {
-                let bytes = a.code_bytes(pc, pc.checked_add(15)?).ok()?;
-                volcanica_x64::decode_typed(bytes, pc).ok()
-            }) {
+            if matches!(i.operands.last(), Some(Operand::Immediate { .. }))
+                && let Some(r) =
+                    narrow_argument(i, &state, loc.rva + u32::from(i.len), budget, |pc| {
+                        let bytes = a.code_bytes(pc, pc.checked_add(15)?).ok()?;
+                        volcanica_x64::decode_typed(bytes, pc).ok()
+                    })
+            {
                 state[r] = Origin::Other;
                 continue;
             }
@@ -2239,6 +2755,17 @@ fn follow(
                         matches!(i.operands.first(), Some(Memory { .. })),
                     );
                 }
+                continue;
+            }
+            // A frameless selector may lack unwind data. Its input reads
+            // still pass the ordinary callee walk before this return suffix.
+            if depth.pair.is_some_and(|(_, trace)| trace.opaque_relocated)
+                && depth.calls == 0
+                && depth.transfers == 0
+                && let Some((dst, choice)) =
+                    super::origins::selected_return(frame, &state, &b.instructions[pos..])
+            {
+                state[dst] = choice;
                 continue;
             }
             let (reads, defs) = structural::effects(i);
@@ -2330,9 +2857,10 @@ fn follow(
                 if *value != Origin::Other {
                     ensure!(
                         reads & (1 << r) == 0,
-                        "unverified callee pointer use: {}: unmodeled register use at {:#x}",
-                        i.mnemonic,
-                        loc.rva
+                        UnmodeledPointerUse {
+                            mnemonic: i.mnemonic,
+                            site: loc.rva
+                        }
                     );
                     if defs & (1 << r) != 0 {
                         *value = Origin::Other
@@ -2354,7 +2882,10 @@ fn follow(
                 && edge.resolution == cfg::Resolution::Block
                 && edge.target_rva == Some(i64::from(b.end_rva))
             {
-                flow.send((b.end_rva, state, None, None, private), &(known, writes));
+                flow.send(
+                    (b.end_rva, state, None, None, private, None),
+                    &(known, writes),
+                );
             } else {
                 Summary::merge(
                     &mut returned,
@@ -2393,7 +2924,7 @@ fn follow(
                     .then_some(test);
                 }
                 flow.send(
-                    (next, state, word, guard, private),
+                    (next, state, word, guard, private, size),
                     &(known.clone(), writes.clone()),
                 );
             } else {

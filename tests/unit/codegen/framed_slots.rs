@@ -167,6 +167,62 @@ fn locked_register_or_requires_zero_on_every_incoming_path() {
 }
 
 #[test]
+fn home_and_needs_a_zero_source_on_every_path() {
+    let mut f = diamond();
+    let loc = |rva, bytes: &[u8]| cfg::Located {
+        rva,
+        instruction: volcanica_x64::decode_typed(bytes, rva).unwrap(),
+    };
+    let mut g = cfg::Graph {
+        range: f.range,
+        origin: cfg::Origin::Runtime,
+        exception: None,
+        issues: vec![],
+        unvisited: vec![],
+        blocks: (0..4)
+            .map(|pc| cfg::Block {
+                begin_rva: pc,
+                end_rva: pc + 1,
+                instructions: vec![],
+                edges: vec![],
+            })
+            .collect(),
+    };
+    g.blocks[0].instructions.push(loc(0, &[0x31, 0xdb]));
+    g.blocks[1].instructions.push(loc(1, &[0xe8, 0, 0, 0, 0]));
+    for opcode in [
+        &[0x21, 0x5c, 0x24, 0x30][..],
+        &[0x48, 0x21, 0x5c, 0x24, 0x30],
+        &[0x20, 0x5c, 0x24, 0x30],
+    ] {
+        g.blocks[3].instructions = vec![loc(3, opcode)];
+        assert!(zero_updates(&g, &f).contains(&3));
+        assert!(proven_barriers(&g, &f).is_empty());
+    }
+    for bad in [&[0xb7, 1][..], &[0x5b], &[0x48, 0x87, 0xd8], &[0x89, 0xcb]] {
+        g.blocks[2].instructions = vec![loc(2, bad)];
+        assert!(zero_updates(&g, &f).is_empty(), "{bad:x?}");
+    }
+    g.blocks[2].instructions.clear();
+    for bad in [
+        &[0xf0, 0x21, 0x5c, 0x24, 0x30][..],
+        &[0x09, 0x5c, 0x24, 0x30],
+        &[0x21, 0x44, 0x24, 0x30],
+    ] {
+        g.blocks[3].instructions = vec![loc(3, bad)];
+        assert!(zero_updates(&g, &f).is_empty());
+    }
+    g.blocks[3].instructions = vec![loc(3, &[0x21, 0x5c, 0x24, 0x30]), loc(4, &[0xb3, 1])];
+    f.blocks.get_mut(&3).unwrap().exit = Exit::Jump {
+        target: Target {
+            rva: 3,
+            arguments: BTreeMap::new(),
+        },
+    };
+    assert!(zero_updates(&g, &f).is_empty());
+}
+
+#[test]
 fn reject_partial_slot_at_a_diamond_join() {
     let f = diamond();
     let slot = |read, bytes| Access {

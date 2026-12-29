@@ -303,8 +303,16 @@ impl Reader<'_> {
             op = self.byte()?;
         }
         ensure!(!self.count16 || op == 0x0f, "invalid combined 66/F3 prefix");
+        if self.slot_effects
+            && self.at == 2
+            && self.prefix == 0xf2
+            && matches!(op, 0x70..=0x7f | 0xc3)
+        {
+            modifier = Some("bnd");
+        }
         ensure!(
             self.prefix == 0
+                || modifier == Some("bnd")
                 || op == 0x0f
                 || (self.prefix == 0xf3 && matches!(op, 0x90 | 0xc3 | 0xa4 | 0xa5 | 0xaa | 0xab))
                 || (self.prefix == 0x66 && matches!(op, 0x98 | 0x99 | 0xa4 | 0xa5 | 0xaa | 0xab))
@@ -590,7 +598,32 @@ pub fn decode_with_pc_field(data: &[u8], rva: u32) -> Result<(Decoded, Option<us
 
 /// Decode one exact relocation slot without changing image discovery or caller evidence.
 pub fn decode_slot(data: &[u8], rva: u32) -> Result<Decoded> {
-    Ok(decode_mode(data, rva, true)?.0)
+    Ok(decode_slot_with_pc_field(data, rva)?.0)
+}
+
+/// As decode_slot, with the displacement offset including any prefix.
+pub fn decode_slot_with_pc_field(data: &[u8], rva: u32) -> Result<(Decoded, Option<usize>)> {
+    // Keep implicit string reads out of discovery and caller proofs.
+    let scan = match data {
+        [0xf2, 0xae, ..] => Some(("scasb", 2)),
+        [0x66, 0xf2, 0xaf, ..] => Some(("scasw", 3)),
+        [0xf2, 0xaf, ..] => Some(("scasd", 2)),
+        [0xf2, 0x48, 0xaf, ..] => Some(("scasq", 3)),
+        _ => None,
+    };
+    if let Some((mnemonic, len)) = scan {
+        return Ok((
+            Decoded {
+                mnemonic,
+                len,
+                modifier: Some("repne"),
+                operands: vec![],
+                flow: Flow::Next,
+            },
+            None,
+        ));
+    }
+    decode_mode(data, rva, true)
 }
 
 fn decode_mode(data: &[u8], rva: u32, slot_effects: bool) -> Result<(Decoded, Option<usize>)> {

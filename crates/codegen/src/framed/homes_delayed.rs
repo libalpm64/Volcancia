@@ -24,6 +24,21 @@ pub(super) fn captured_store(i: &Decoded, code: &Code, alias: Option<&str>, size
         if Some(*base) == alias && reg_num(*src) == Some(register)
             && displacement.checked_add(size).and_then(|s| u32::try_from(s).ok()) == Some(offset))
 }
+
+pub(super) fn direct_tail(b: &cfg::Block) -> bool {
+    let [edge] = b.edges.as_slice() else {
+        return false;
+    };
+    edge.kind == cfg::EdgeKind::Jump
+        && edge.resolution == cfg::Resolution::OtherRange
+        && b.instructions.last().is_some_and(|l| {
+            l.rva == edge.from_rva
+                && l.instruction.flow == Flow::Jump
+                && l.instruction.direct_target().is_some()
+                && l.instruction.direct_target() == edge.target_rva
+        })
+}
+
 impl Frame {
     pub(in crate::framed) fn late_home(&self, entry: u32, l: &cfg::Located) -> bool {
         let Some(end) = l
@@ -45,12 +60,18 @@ pub(in crate::framed) fn decode_split(g: &cfg::Graph, u: &UnwindInfo) -> Result<
 
 // Only for region emission after any handler has been independently
 // identified. Handler bytes and the original unwind record stay intact.
-pub(in crate::framed) fn split_region(g: &cfg::Graph, u: &UnwindInfo) -> Result<Frame> {
+// The caller must verify the helper first. Decode the prefix with its
+// exact size, call PC and subtraction, then check the delayed suffix.
+pub(in crate::framed) fn split_region(
+    g: &cfg::Graph,
+    u: &UnwindInfo,
+    probe: Option<allocate::Probe>,
+) -> Result<Frame> {
     let mut physical = u.clone();
     physical.handler_rva = None;
     physical.exception_handler = false;
     physical.termination_handler = false;
-    split_frame(g, &physical, Split::Region)
+    split_frame(g, &physical, Split::Region(probe))
 }
 
 // A divisor is read, not written. The dividend proof runs again over
@@ -67,14 +88,15 @@ pub(super) fn dividend_writes(i: &Decoded) -> Option<u16> {
 
 pub(super) enum Split<'a> {
     Ordinary,
-    Region,
+    Region(Option<allocate::Probe>),
     VerifiedCaller,
     Captured(&'a str),
     Relocated,
 }
 
 pub(super) fn split_frame(g: &cfg::Graph, u: &UnwindInfo, mode: Split<'_>) -> Result<Frame> {
-    let region = matches!(mode, Split::Region);
+    let region = matches!(mode, Split::Region(_));
+    let probe = if let Split::Region(p) = mode { p } else { None };
     let verified_dispatch = matches!(mode, Split::VerifiedCaller | Split::Relocated);
     let relocated_capture = if let Split::Captured(alias) = mode {
         Some(alias)
@@ -106,7 +128,7 @@ pub(super) fn split_frame(g: &cfg::Graph, u: &UnwindInfo, mode: Split<'_>) -> Re
     let mut prefix = u.clone();
     prefix.codes.drain(..split);
     prefix.prologue_size = alloc;
-    let mut frame = decode(g, &prefix, None, region || relocated_capture.is_some())?;
+    let mut frame = decode(g, &prefix, probe, region || relocated_capture.is_some())?;
     let first = entry.checked_add(alloc.into()).context("frame overflow")?;
     let mut sites = BTreeMap::new();
     // Low half tracks integer saves, high half tracks XMM6..15.
@@ -164,23 +186,55 @@ pub(super) fn split_frame(g: &cfg::Graph, u: &UnwindInfo, mode: Split<'_>) -> Re
             .range(..=pc)
             .fold(0u32, |mask, (_, (_, bit))| mask | bit)
     };
+    // A save scheduled after the early exit has no restore obligation
+    // on that path. Keep prefix saves separate from the full record.
+    let prefix_vectors = prefix
+        .codes
+        .iter()
+        .any(|c| matches!(c.op, Operation::SaveXmm { .. }));
+    let prefix_homes = prefix.codes.iter().fold(0u16, |mask, c| match c.op {
+        Operation::Save { register, .. } => mask | (1 << register),
+        _ => mask,
+    });
     let mut early_releases = BTreeSet::new();
     for b in &g.blocks {
         let from = b.end_rva;
+        let tail = region && direct_tail(b);
         if from < end
-            && b.instructions
-                .last()
-                .is_some_and(|l| l.instruction.flow == Flow::Return)
+            && (tail
+                || b.instructions
+                    .last()
+                    .is_some_and(|l| l.instruction.flow == Flow::Return))
         {
-            // A shrink-wrapped path can return before the first delayed
+            // A shrink-wrapped path can exit before the first delayed
             // save. Require an exact release of the common prefix and
             // prove all pending registers untouched up to that release.
             ensure!(
-                completed(from) == 0 && frame.xmm_saves().next().is_none() && b.edges.is_empty(),
+                completed(from) == 0
+                    && (frame.xmm_saves().next().is_none() || region && !prefix_vectors)
+                    && (b.edges.is_empty() || tail),
                 "partial delayed return"
             );
             let code: Vec<_> = b.instructions.iter().map(|l| &l.instruction).collect();
-            let release = frame.epilogue(&code)?;
+            let release = if tail {
+                let release = frame.tail_epilogue(&code)?;
+                // The tail must reload every prefix save from its own
+                // unwind slot immediately before the physical release.
+                // A deferred register cannot substitute for a prefix save.
+                let start = release
+                    .checked_sub(prefix_homes.count_ones() as usize)
+                    .context("missing prefix restores")?;
+                let mut remaining = prefix_homes;
+                for ins in &code[start..release] {
+                    let r = frame.home_restore(ins).context("invalid prefix restore")?;
+                    ensure!(remaining & (1 << r) != 0, "unexpected prefix restore");
+                    remaining &= !(1 << r);
+                }
+                ensure!(remaining == 0, "missing prefix restore");
+                release
+            } else {
+                frame.epilogue(&code)?
+            };
             ensure!(
                 b.instructions[release].rva >= first,
                 "early release before allocation"
@@ -215,6 +269,16 @@ pub(super) fn split_frame(g: &cfg::Graph, u: &UnwindInfo, mode: Split<'_>) -> Re
         for edge in &b.edges {
             if edge.resolution == cfg::Resolution::Block {
                 let to = u32::try_from(edge.target_rva.context("missing frame successor")?)?;
+                // The probe returns just before the allocation. Every
+                // other local edge must stay past it, even a back edge
+                // targeting that same subtraction.
+                if probe.is_some_and(|p| {
+                    edge.kind == cfg::EdgeKind::Continuation
+                        && edge.from_rva == p.call
+                        && to == p.subtract
+                }) {
+                    continue;
+                }
                 ensure!(
                     edge.kind != cfg::EdgeKind::Call
                         && to >= first
@@ -226,6 +290,9 @@ pub(super) fn split_frame(g: &cfg::Graph, u: &UnwindInfo, mode: Split<'_>) -> Re
     }
     let mut next = first;
     let mut alias = relocated_capture.or_else(|| {
+        if probe.is_some() {
+            return None;
+        }
         g.blocks[0]
             .instructions
             .first()
@@ -296,7 +363,7 @@ pub(super) fn split_frame(g: &cfg::Graph, u: &UnwindInfo, mode: Split<'_>) -> Re
                 [Operand::Memory { .. }, Register { .. }]
             );
         let compare = matches!(i.mnemonic, "comiss" | "comisd" | "ucomiss" | "ucomisd");
-        let implicit = if matches!(mode, Split::Relocated) {
+        let implicit = if region || matches!(mode, Split::Relocated) {
             dividend_writes(i)
         } else {
             None
@@ -304,6 +371,7 @@ pub(super) fn split_frame(g: &cfg::Graph, u: &UnwindInfo, mode: Split<'_>) -> Re
         let explicit = region
             && (exchange
                 || compare
+                || matches!(i.mnemonic, "bsf" | "bsr" | "cmovs" | "cmovns")
                 || i.is_prefetch()
                 || i.mnemonic.starts_with("set")
                 || matches!(i.mnemonic, "bt" | "btr" | "bts" | "btc")

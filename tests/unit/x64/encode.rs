@@ -144,3 +144,28 @@ fn backend_encoder_known_forms_and_rex_exclusions() {
     };
     assert!(encode(&invalid).is_err());
 }
+
+#[test]
+fn fixed_movq_preserves_long_rip_load_and_canonical_alternatives() {
+    for disp in [-64i32, 0, 0x12345678] {
+        let mut bytes = vec![0x66, 0x48, 0x0f, 0x6e, 0x1d];
+        bytes.extend(disp.to_le_bytes());
+        let i = crate::decode_typed(&bytes, 0).unwrap();
+        let out = selected(&i).unwrap();
+        assert_eq!(out.bytes, bytes);
+        assert_eq!(out.field, Some(5));
+        let short = encode(&i).unwrap();
+        assert_eq!(&short.bytes[..4], &[0xf3, 0x0f, 0x7e, 0x1d]);
+        assert_eq!(short.field, Some(4));
+    }
+    for bytes in [
+        &[0xf3, 0x0f, 0x7e, 0x1d, 0, 0, 0, 0][..],
+        &[0xf3, 0x44, 0x0f, 0x7e, 0x1d, 0, 0, 0, 0],
+        &[0x66, 0x0f, 0xd6, 0x1d, 0, 0, 0, 0],
+        &[0x66, 0x48, 0x0f, 0x6e, 0xc1],
+    ] {
+        let i = crate::decode_typed(bytes, 0).unwrap();
+        assert_eq!(selected(&i).unwrap().bytes, bytes);
+        assert_eq!(encode(&i).unwrap().bytes, bytes);
+    }
+}

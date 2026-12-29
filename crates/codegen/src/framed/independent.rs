@@ -372,6 +372,7 @@ pub(super) fn compile_indexed(
 
 pub(super) enum Boundary<'a> {
     Ordinary,
+    HomeCalls,
     Landings(&'a BTreeMap<u32, u32>),
     Adapter(fixed::ReadCheck<'a>),
 }
@@ -433,8 +434,13 @@ pub(super) fn compile_bound(
     } else {
         graph
     };
+    let mode = if index.is_some() && !matches!(boundary, Boundary::HomeCalls) {
+        Lowering::PreferExisting
+    } else {
+        Lowering::Independent
+    };
     let (layout, inferred) = match boundary {
-        Boundary::Ordinary => (None, false),
+        Boundary::Ordinary | Boundary::HomeCalls => (None, false),
         Boundary::Landings(sites) => (Some(sites), false),
         Boundary::Adapter(fixed::ReadCheck::Relocated(reads)) if reads.is_empty() => (None, true),
         Boundary::Adapter(_) => bail!("unverified adapter reads"),
@@ -519,7 +525,7 @@ pub(super) fn compile_bound(
     }
     let source = ir::lift_independent(&graph)?;
     let args = BTreeMap::from([(entry, arguments)]);
-    let (body, pending) = lower(a, &graph, &source, &args, None, true, evidence)?;
+    let (body, pending) = lower(a, &graph, &source, &args, None, mode, evidence)?;
     let f = &body.fragment;
     let mut decoded = replay::graph(f)?;
     let calls = validate_calls(a, &graph, &mut decoded, f)?;
@@ -617,14 +623,23 @@ pub(super) fn compile_bound(
         }
     }
     generated.verify()?;
-    if !locked.is_empty() || breakpoint {
+    // Stack atomics have bounded, checked slots rather than external
+    // pointer obligations. Pair each locked load after re-decoding.
+    let mut replay_sites = locked;
+    replay_sites.extend(
+        graph
+            .instructions()
+            .filter(|l| slots::locked_stack(&l.instruction) || slots::bit_string(&l.instruction))
+            .map(|l| l.rva),
+    );
+    if !replay_sites.is_empty() || breakpoint {
         // Compare every instruction, including LOCK, operand widths, order,
         // branch destinations and source provenance, after encoding.
         equivalence::compare_stream(
             &graph,
             &decoded,
             f,
-            &locked,
+            &replay_sites,
             &switches,
             range_continuation.as_ref(),
         )?;

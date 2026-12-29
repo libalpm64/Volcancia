@@ -89,6 +89,122 @@ fn processor_reads_split_one_sample_and_preserve_order() {
 }
 
 #[test]
+fn cr8_transfers_are_ordered_full_width_slot_effects() {
+    use volcanica_ir::{Location, Op, Type, lowering};
+    use volcanica_x64::{decode_slot, decode_typed, encode::encode};
+    for (n, loc) in Location::GPRS.iter().copied().enumerate() {
+        if loc == Location::Rsp {
+            continue;
+        }
+        for opcode in [0x20, 0x22] {
+            let raw = [0x44 | (n as u8 >> 3), 0x0f, opcode, 0xc0 | (n as u8 & 7)];
+            assert!(decode_typed(&raw, 0).is_err());
+            let i = decode_slot(&raw, 0).unwrap();
+            assert_eq!(encode(&i).unwrap().bytes, raw);
+            assert!(i.is_system_effect());
+            let p = lowering::pattern(0, &i, false).unwrap();
+            let mut effects = p.definitions.iter().filter(|d| d.op.is_memory_effect());
+            let effect = effects.next().unwrap();
+            assert!(effects.next().is_none());
+            if opcode == 0x20 {
+                assert!(p.params.is_empty());
+                assert_eq!(p.results[&loc], effect.value);
+                assert_eq!(effect.ty, Type::I64);
+                assert!(
+                    matches!(effect.op, Op::ProcessorRead { source, selector: None }
+                    if source.mnemonic() == "read_cr8")
+                );
+            } else {
+                assert!(!p.results.contains_key(&loc));
+                assert_eq!(effect.ty, Type::I1);
+                assert!(matches!(effect.op, Op::WriteCr8 { source } if p.params[&loc] == source));
+            }
+        }
+    }
+}
+
+#[test]
+fn cr8_slots_reject_noncanonical_operands() {
+    for opcode in [0x20, 0x22] {
+        for bytes in [
+            &[0x44, 0x0f, opcode][..],
+            &[0x44, 0x0f, opcode, 0x00],
+            &[0x44, 0x0f, opcode, 0xc4],
+            &[0x44, 0x0f, opcode, 0xc8],
+            &[0x40, 0x0f, opcode, 0xc0],
+            &[0x4c, 0x0f, opcode, 0xc0],
+            &[0x66, 0x44, 0x0f, opcode, 0xc0],
+            &[0x44, 0x44, 0x0f, opcode, 0xc0],
+        ] {
+            assert!(volcanica_x64::decode_slot(bytes, 0).is_err());
+        }
+    }
+}
+
+#[test]
+fn mxcsr_sampling_is_an_ordered_dword_write_to_a_checked_slot() {
+    use volcanica_ir::{Op, RangeTag, Type, lowering};
+    use volcanica_x64::{decode_slot, decode_typed, encode::encode};
+
+    let frame = Frame {
+        allocation: 40,
+        saved: vec![],
+        frame_pointer: None,
+        frame_offset: 0,
+        prologue: vec![],
+    };
+    for (bytes, offset) in [
+        (&[0x0f, 0xae, 0x1c, 0x24][..], -40),
+        (&[0x0f, 0xae, 0x5c, 0x24, 48], 8),
+    ] {
+        assert!(decode_typed(bytes, 0).is_err());
+        let i = decode_slot(bytes, 0).unwrap();
+        assert_eq!(encode(&i).unwrap().bytes, bytes);
+        let p = lowering::pattern(0, &i, false).unwrap();
+        let mut effects = p.definitions.iter().filter(|d| d.op.is_memory_effect());
+        let sample = effects.next().unwrap();
+        assert_eq!(sample.ty, Type::I32);
+        assert!(
+            matches!(sample.op, Op::ProcessorRead { source, selector: None }
+            if source.mnemonic() == "stmxcsr")
+        );
+        let write = effects.next().unwrap();
+        assert_eq!(write.ty, Type::I32);
+        assert!(matches!(write.op, Op::Store {
+            source, alignment: 1, range: RangeTag::ProgramVisible, ..
+        } if source == sample.value));
+        assert!(effects.next().is_none());
+        assert!(p.results.is_empty());
+        let loc = cfg::Located {
+            rva: 0,
+            instruction: i,
+        };
+        let event = slots::relocated_access(&frame, &loc, 4).unwrap().unwrap();
+        assert_eq!((event.entry_offset, event.bytes), (offset, 4));
+        assert!(event.write && !event.read);
+    }
+    for disp in [38, 40, 46, 80, 255] {
+        let instruction = decode_slot(&[0x0f, 0xae, 0x5c, 0x24, disp], 0).unwrap();
+        let loc = cfg::Located {
+            rva: 0,
+            instruction,
+        };
+        assert!(slots::relocated_access(&frame, &loc, 4).is_err());
+    }
+    for bad in [
+        &[0x0f, 0xae, 0x14, 0x24][..], // LDMXCSR changes control state
+        &[0x0f, 0xae, 0xd8],           // register form
+        &[0x0f, 0xae, 0x19],           // non-stack memory
+        &[0x0f, 0xae, 0x1c, 0x04],     // indexed stack
+        &[0x67, 0x0f, 0xae, 0x1c, 0x24],
+        &[0x65, 0x0f, 0xae, 0x1c, 0x24],
+        &[0x0f, 0xae, 0x5c, 0x24], // truncated displacement
+    ] {
+        assert!(decode_slot(bad, 0).is_err(), "{bad:x?}");
+    }
+}
+
+#[test]
 fn slot_effects_round_trip_without_seeding_discovery() {
     use volcanica_ir::{Op, RangeTag, Type, lowering};
     use volcanica_x64::{decode_slot, decode_typed, encode::encode};
@@ -285,4 +401,74 @@ fn reject_address_width_order_and_target_changes() {
     let branch = at(0x1000, &[0xe9, 0xfb, 0, 0, 0]);
     assert!(paired_instruction(&branch, &at(0x1000, &[0xeb, 0x2e]), &f));
     assert!(!paired_instruction(&branch, &at(0x1000, &[0xeb, 0x2f]), &f));
+}
+
+#[test]
+fn mxcsr_control_load_is_ordered_after_a_checked_dword_read() {
+    use volcanica_ir::{Op, RangeTag, Type, lowering};
+    use volcanica_x64::{decode_slot, decode_typed, encode::encode};
+    let frame = Frame {
+        allocation: 40,
+        saved: vec![],
+        frame_pointer: None,
+        frame_offset: 0,
+        prologue: vec![],
+    };
+    for (bytes, at) in [
+        (&[0x0f, 0xae, 0x54, 0x24, 8][..], -32),
+        (&[0x0f, 0xae, 0x54, 0x24, 48], 8),
+    ] {
+        assert!(decode_typed(bytes, 0).is_err());
+        let i = decode_slot(bytes, 0).unwrap();
+        assert_eq!(encode(&i).unwrap().bytes, bytes);
+        let p = lowering::pattern(0, &i, false).unwrap();
+        let mut effects = p.definitions.iter().filter(|d| d.op.is_memory_effect());
+        let load = effects.next().unwrap();
+        assert_eq!(load.ty, Type::I32);
+        assert!(matches!(
+            load.op,
+            Op::Load {
+                alignment: 1,
+                range: RangeTag::ProgramVisible,
+                ..
+            }
+        ));
+        let control = effects.next().unwrap();
+        assert_eq!(control.ty, Type::I1);
+        assert!(matches!(control.op, Op::WriteMxcsr {source} if source==load.value));
+        assert!(effects.next().is_none() && p.results.is_empty());
+        let loc = cfg::Located {
+            rva: 0,
+            instruction: i,
+        };
+        let access = slots::relocated_access(&frame, &loc, 4).unwrap().unwrap();
+        assert_eq!((access.entry_offset, access.bytes), (at, 4));
+        assert!(access.read && !access.write);
+    }
+    for disp in [38, 40, 46, 80] {
+        let instruction = decode_slot(&[0x0f, 0xae, 0x54, 0x24, disp], 0).unwrap();
+        assert!(
+            slots::relocated_access(
+                &frame,
+                &cfg::Located {
+                    rva: 0,
+                    instruction
+                },
+                4
+            )
+            .is_err()
+        );
+    }
+    for bad in [
+        &[0x0f, 0xae, 0x54, 0x24, 0][..],
+        &[0x0f, 0xae, 0x54, 0x24, 7],
+        &[0x0f, 0xae, 0x54, 0x24, 255],
+        &[0x0f, 0xae, 0x51, 8],
+        &[0x0f, 0xae, 0x54, 0x04, 8],
+        &[0x67, 0x0f, 0xae, 0x54, 0x24, 8],
+        &[0x65, 0x0f, 0xae, 0x54, 0x24, 8],
+        &[0x0f, 0xae, 0xd1],
+    ] {
+        assert!(decode_slot(bad, 0).is_err(), "{bad:x?}");
+    }
 }

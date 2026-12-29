@@ -5,6 +5,9 @@
 //! Call boundaries require a paired environment (see backend-contract.md).
 use super::*;
 
+#[path = "dispatch_repair.rs"]
+pub(super) mod repair;
+
 #[derive(Debug, Serialize)]
 pub struct MemoryEquivalence {
     pub blocks: usize,
@@ -404,7 +407,7 @@ fn interior_gap(start: u32, end: u32, gap: &cfg::Span) -> bool {
     start < gap.begin_rva && gap.begin_rva < gap.end_rva && gap.end_rva < end
 }
 
-fn recursive_call(i: &Decoded, entry: u32) -> bool {
+pub(super) fn recursive_call(i: &Decoded, entry: u32) -> bool {
     i.flow == Flow::Call
         && i.mnemonic == "call"
         && i.len == 5
@@ -454,19 +457,116 @@ pub(super) fn verify_relocation(
         "relocation owner mismatch"
     );
     let proofs = layout.relocation_tables()?;
+    // The last block in address order may jump back into the same
+    // function. Require its instruction, sole edge and SSA destination to
+    // agree before allowing a short NOP suffix. No indirect or tail jumps.
+    let local_jump = |block: &cfg::Block| {
+        let (Some(last), [edge]) = (block.instructions.last(), block.edges.as_slice()) else {
+            return false;
+        };
+        let i = &last.instruction;
+        i.flow == Flow::Jump
+            && i.mnemonic == "jmp"
+            && i.modifier.is_none()
+            && matches!(
+                i.operands.as_slice(),
+                [Operand::Relative {
+                    encoded_bits: 8 | 32,
+                    ..
+                }]
+            )
+            && edge.kind == cfg::EdgeKind::Jump
+            && edge.resolution == cfg::Resolution::Block
+            && edge.from_rva == last.rva
+            && edge.target_rva == i.direct_target()
+            && edge
+                .target_rva
+                .and_then(|t| u32::try_from(t).ok())
+                .is_some_and(|pc| {
+                    (start..block.end_rva).contains(&pc) && ssa.blocks.contains_key(&pc)
+                })
+            && a.discovery()
+                .is_ok_and(|d| !d.gap_edge_in(block.end_rva, end))
+    };
+    // A single retained INT3 may also follow a direct jump to the entry
+    // of a decoded external function. A separate tail contract must prove
+    // the release and every successor. The byte is never a destination.
+    let direct_tail = |block: &cfg::Block| {
+        let (Some(last), [edge]) = (block.instructions.last(), block.edges.as_slice()) else {
+            return false;
+        };
+        let i = &last.instruction;
+        i.flow == Flow::Jump
+            && i.mnemonic == "jmp"
+            && i.modifier.is_none()
+            && matches!(
+                i.operands.as_slice(),
+                [Operand::Relative {
+                    encoded_bits: 32,
+                    ..
+                }]
+            )
+            && edge.kind == cfg::EdgeKind::Jump
+            && edge.from_rva == last.rva
+            && edge.target_rva == i.direct_target()
+            && edge
+                .target_rva
+                .and_then(|t| u32::try_from(t).ok())
+                .is_some_and(|pc| {
+                    !(start..end).contains(&pc)
+                        && match edge.resolution {
+                            cfg::Resolution::OtherRange => {
+                                a.map().lookup(pc).is_some_and(|r| r.range.begin_rva == pc)
+                            }
+                            cfg::Resolution::InferredEntry => {
+                                a.discovery().is_ok_and(|d| d.candidates.contains_key(&pc))
+                            }
+                            _ => false,
+                        }
+                })
+            && a.discovery()
+                .is_ok_and(|d| !d.gap_edge_in(block.end_rva, end))
+            && a.referenced_span(block.end_rva, end).is_ok_and(|v| !v)
+    };
+    // Exclude address-taken bytes even inside a multi-byte tile. The gap
+    // check below also validates alignment and compares emitted bytes.
+    let terminal_pad = |gap: &cfg::Span| {
+        gap.end_rva == end
+            && (1..=15).contains(&end.saturating_sub(gap.begin_rva))
+            && (gap.begin_rva..end).all(|pc| !index.callers.address_taken(pc))
+            && g.blocks.last().is_some_and(|b| {
+                let ret = b.edges.is_empty()
+                    && b.instructions.last().is_some_and(|l| {
+                        l.instruction.flow == Flow::Return && l.instruction.mnemonic == "ret"
+                    });
+                b.end_rva == gap.begin_rva
+                    && a.code_bytes(gap.begin_rva, end).is_ok_and(|bytes| {
+                        (bytes == [0xcc] && (ret || direct_tail(b)))
+                            || (end.is_multiple_of(16)
+                                && !bytes.contains(&0xcc)
+                                && (ret || local_jump(b)))
+                    })
+            })
+    };
     ensure!(
         ssa.blocks.len() == g.blocks.len()
-            && (!proofs.is_empty() || g.unvisited.iter().all(|gap| interior_gap(start, end, gap))),
+            && (!proofs.is_empty()
+                || g.unvisited
+                    .iter()
+                    .all(|gap| interior_gap(start, end, gap) || terminal_pad(gap))),
         "incomplete relocation graph"
     );
     ssa.verify()?;
-    super::partial::verify_links(index, g, ssa, frame, true)?;
+    // An anchored dynamic frame has no single constant stack delta.
+    // Recheck its closed edges and exits under every allowed alignment.
+    if aligned::call_certificate(index, g, u, ssa, frame)?.is_none() {
+        super::partial::verify_links(index, g, ssa, frame, true)?;
+    }
     let raw = a.code_bytes(start, end)?;
     let mut loads = BTreeMap::new();
     let mut gaps = g.unvisited.iter().peekable();
     if !g.unvisited.is_empty() || !proofs.is_empty() {
-        // Without a dispatch proof, only gaps bounded by decoded code on
-        // both sides qualify. A trailing trap cannot justify opaque replay.
+        // Check every gap against the source, including any final pad.
         a.preserved_dispatch_bytes(g, proofs)?;
         let mut expected = raw.to_vec();
         for (&site, &p) in proofs {
@@ -502,10 +602,13 @@ pub(super) fn verify_relocation(
                             .is_some_and(|t| targets.contains(&t))),
                 "relocation dispatch mismatch"
             );
-            check_dispatch_scratch(g, b, load, &targets)?;
+            let plan = repair::plan(index, layout, b, load, &targets)?;
+            plan.write(start, &mut expected)?;
             for (n, target) in slots.into_iter().enumerate() {
                 let pos = (p.table - start) as usize + 4 * n;
-                let moved = target
+                plan.verify(out, delta, b, load, p.table + 4 * n as u32, target)?;
+                let moved = plan
+                    .target(p.table + 4 * n as u32, target)
                     .checked_add(delta)
                     .context("relocated case overflow")?;
                 expected[pos..pos + 4].copy_from_slice(&moved.to_le_bytes());
@@ -705,11 +808,17 @@ impl RangeCompiler<'_, '_> {
             homes::physical_setup(g, u)
         };
         let u = setup.as_ref().unwrap_or(u);
+        let aligned = aligned::prove(self, g, u, &f)?.filter(|cert| cert.conditional.is_some());
         let (_, _, frame) = self.emit_regions(
             &layout,
             &f.blocks,
             u,
-            (None, None, None, homes::relocated_frame(&layout, u)),
+            (
+                None,
+                None,
+                aligned.as_ref(),
+                homes::relocated_frame(&layout, u),
+            ),
             out.begin_rva,
             None,
         )?;

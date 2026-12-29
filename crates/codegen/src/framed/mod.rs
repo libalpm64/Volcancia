@@ -12,6 +12,9 @@ use volcanica_ir as ir;
 use volcanica_x64::integer_view;
 
 mod aligned;
+mod c_unwind;
+mod dynamic;
+pub use aligned::AlignedContract;
 mod dataflow;
 mod ops;
 mod provenance;
@@ -26,9 +29,13 @@ pub use arguments::{
     IncomingWord, OutputProbe, StackContract, TailEvidence, Transition, WordState,
 };
 mod buffers;
+mod mixed;
+pub use mixed::MixedRead;
 mod fixed;
+mod return_pc;
 mod stable;
-pub use stable::{StableBody, StablePlacement};
+pub use return_pc::PinnedReturn;
+pub use stable::{StableBody, StableDiagnostic, StablePlacement};
 mod frame;
 mod homes;
 pub mod interfaces;
@@ -36,7 +43,7 @@ mod paired_calls;
 mod partial;
 pub use frame::Frame;
 pub use paired_calls::PairedCallRead;
-pub use partial::{ComposedBody, PartialBlock, PartialBody};
+pub use partial::{ComposedBody, PartialBlock, PartialBody, SourceFh3Body};
 mod continuation;
 pub use continuation::RangeContinuation;
 mod equivalence;
@@ -199,7 +206,7 @@ fn compile(
             &f,
             &signatures,
             allow_buffers.then_some(&bodies),
-            false,
+            Lowering::Module,
             Evidence::default(),
         )
         .with_context(|| format!("frame at {at:#x}"))?;
@@ -221,25 +228,92 @@ fn reg_num(op: Operand) -> Option<u8> {
     }
 }
 
+// The dividend survives scheduling only across explicit single-output
+// operations. Partial aliases of either half count as writes.
+fn preserves_dividend(i: &Decoded, signed: bool) -> bool {
+    use Operand::*;
+    if i.flow != Flow::Next || i.modifier.is_some() {
+        return false;
+    }
+    if matches!(i.mnemonic, "test" | "cmp" | "bt" | "nop") {
+        return true;
+    }
+    let Some((&dst, src)) = i.operands.split_first() else {
+        return false;
+    };
+    if !(ops::integer(i.mnemonic)
+        || i.mnemonic.starts_with("set")
+        || i.mnemonic.starts_with("cmov")
+        || (i.mnemonic == "imul" && !src.is_empty())
+        || ops::scalar_sse(i.mnemonic)
+        || slots::caller_vector_move(i.mnemonic)
+        || matches!(i.mnemonic, "cvtdq2ps" | "cvtps2pd"))
+    {
+        return false;
+    }
+    matches!(dst, Memory { .. })
+        || matches!(dst,Register{name,..} if name.starts_with("xmm")||name.starts_with("ymm"))
+        || reg_num(dst).is_some_and(|r| r != 2 && (!signed || r != 0))
+}
 fn dividend_prepared(prior: &[Selected], divide: &Decoded) -> bool {
     use Operand::*;
+    // Byte division consumes AX, not DX:AX. Demand a width-matched
+    // producer immediately before each narrow division. Even a partial
+    // intervening write can invalidate the sign or zero extension.
+    if let [
+        Register {
+            bits: width @ (8 | 16),
+            ..
+        },
+    ] = divide.operands.as_slice()
+    {
+        let Some(last) = prior.last().map(|p| &p.inst) else {
+            return false;
+        };
+        if last.flow != Flow::Next || last.modifier.is_some() {
+            return false;
+        }
+        return match (
+            divide.mnemonic,
+            *width,
+            last.mnemonic,
+            last.operands.as_slice(),
+        ) {
+            ("idiv", 8, "cbw", []) | ("idiv", 16, "cwd", []) => true,
+            (
+                "div",
+                8,
+                "movzx",
+                [
+                    Register {
+                        name: "ax" | "eax" | "rax",
+                        ..
+                    },
+                    Register { bits: 8, .. },
+                ],
+            ) => true,
+            (
+                "div",
+                16,
+                "xor" | "sub",
+                [
+                    a @ Register {
+                        name: "dx" | "edx" | "rdx",
+                        ..
+                    },
+                    b,
+                ],
+            ) => a == b,
+            _ => false,
+        };
+    }
     if divide.mnemonic == "idiv" {
         // Scheduling can separate CDQ/CQO from IDIV. Step over only
         // instructions that cannot write either half of the dividend.
         return prior
             .iter()
             .rev()
-            .find(|p| {
-                let i = &p.inst;
-                !(i.flow == Flow::Next
-                    && i.modifier.is_none()
-                    && (matches!(i.mnemonic, "test" | "cmp" | "nop")
-                        || (matches!(i.mnemonic, "mov" | "movzx" | "movsx" | "movsxd" | "lea")
-                            && i.operands.first().is_some_and(|&dst| {
-                                matches!(dst, Memory { .. })
-                                    || reg_num(dst).is_some_and(|n| n != 0 && n != 2)
-                            }))))
-            })
+            .find(|p| !preserves_dividend(&p.inst, true))
             .is_some_and(|p| {
                 matches!(
                     (p.inst.mnemonic, divide.operands.as_slice()),
@@ -273,20 +347,31 @@ fn dividend_prepared(prior: &[Selected], divide: &Decoded) -> bool {
     false
 }
 
+enum Lowering {
+    Module,
+    Independent,
+    PreferExisting,
+}
+
 fn lower(
     a: &Analyzer<'_>,
     graph: &cfg::Graph,
     f: &Function,
     args: &BTreeMap<u32, u8>,
     callees: Option<&BTreeMap<u32, Body>>,
-    independent: bool,
+    mode: Lowering,
     evidence: Evidence<'_>,
 ) -> Result<(Body, BTreeSet<u32>)> {
+    let independent = !matches!(mode, Lowering::Module);
     let at = f.range.begin_rva;
     let locked = independent
         && graph
             .instructions()
-            .any(|l| slots::locked_update(&l.instruction));
+            .any(|l| slots::locked_update(&l.instruction) || slots::locked_stack(&l.instruction));
+    let bit_strings = independent
+        && graph
+            .instructions()
+            .any(|l| slots::bit_string(&l.instruction));
     let breakpoint = independent
         && graph
             .instructions()
@@ -302,6 +387,8 @@ fn lower(
     let stub = independent && graph.origin == cfg::Origin::ImportThunk;
     let mut inherited = false;
     let mut setup = None;
+    let mut home_calls = false;
+    let mut call_bases = false;
     // compile_bound checks discovery and the empty frame before lowering.
     let leaf = independent && !stub && graph.origin != cfg::Origin::Runtime;
     let frame = if leaf {
@@ -330,15 +417,18 @@ fn lower(
                 "unverified compact home read"
             );
             let frame = homes::linear(graph, unwind, None)?;
-            // No split epilogue or live frame transfer may inherit this
-            // certificate. Those require the fixed-layout verifier.
-            ensure!(
-                graph.blocks.iter().all(|b| matches!(
+            if !graph.blocks.iter().all(|b| {
+                matches!(
                     f.blocks[&b.begin_rva].exit,
                     Exit::Return { .. } | Exit::Jump { .. } | Exit::Branch { .. }
-                )),
-                "extended frame exit"
-            );
+                )
+            }) {
+                if matches!(mode, Lowering::PreferExisting) {
+                    return Err(homes::ExtendedExit.into());
+                }
+                call_bases = homes::returning_calls(&frame, graph, f)?;
+                home_calls = true;
+            }
             setup = Some(unwind);
             frame
         } else {
@@ -348,7 +438,13 @@ fn lower(
                 probe.map(|p| p.bytes),
             )?
         };
-        frame.check_unwind(unwind)?;
+        // linear() already checked the physical record. A working RBP
+        // without SET_FPREG must leave the unwind base at RSP.
+        if home_calls {
+            frame.check_unwind(unwind)?;
+        } else {
+            frame.check_record(unwind, None)?;
+        }
         frame
     };
     if independent
@@ -384,12 +480,25 @@ fn lower(
     let mut events = BTreeMap::new();
     let mut completed_exits = 0;
     let mut instructions = BTreeMap::new();
+    let mut body_ranges = BTreeMap::new();
+    let mut releases = BTreeMap::new();
+    let mut release_vectors = BTreeMap::new();
     let mut live_continuations = BTreeSet::new();
     let shared = if independent && !inherited && probe.is_none() {
         frame.shared_epilogues(graph)
     } else {
         None
     };
+    let frame_release = independent
+        && !inherited
+        && setup.is_none()
+        && probe.is_none()
+        && frame.frame_pointer.is_some()
+        && shared.is_none()
+        && frame.allocation != 0
+        && graph
+            .instructions()
+            .any(|l| allocate::rbp_release(&l.instruction).is_some());
     let vector_homes = allocate::vector_homes(graph);
     for src in &graph.blocks {
         let start = src.begin_rva;
@@ -432,13 +541,24 @@ fn lower(
             .iter()
             .map(|l| &l.instruction)
             .collect::<Vec<_>>();
+        let release = if home_calls && matches!(b.exit, Exit::Return { .. }) {
+            frame.home_release(src)
+        } else {
+            None
+        };
         let mut split_jump = false;
         let end = match &b.exit {
             Exit::Return { .. } => {
                 completed_exits += 1;
-                match &shared {
-                    Some(ends) => ends[&start],
-                    None => frame.epilogue(&code)?,
+                if let Some(proof) = &release {
+                    let (pc, delta) = proof.delta();
+                    releases.insert(pc, delta);
+                    release_vectors.extend(&proof.vectors);
+                    proof.index
+                } else if let Some(ends) = &shared {
+                    ends[&start]
+                } else {
+                    frame.return_prefix(&code, frame_release)?
                 }
             }
             Exit::Branch { .. } | Exit::Jump { .. } => {
@@ -602,18 +722,33 @@ fn lower(
             .instructions
             .get(begin..end)
             .context("split frame boundary")?;
+        if call_bases {
+            body_ranges.insert(start, begin..end);
+        }
         instructions.insert(start, body);
-        for item in body {
-            if setup.is_some() && frame.home_restore(&item.instruction).is_some() {
+        for (position, item) in body.iter().enumerate() {
+            if bit_strings && slots::bit_string(&item.instruction) {
+                accesses.push(slots::home_bits(&frame, &body[..position], item)?);
                 continue;
             }
-            if let Some(mut access) = slots::access(
-                &frame,
-                item,
-                args[&at],
-                callees.is_some() || independent,
-                independent,
-            )? {
+            if setup.is_some()
+                && (frame.home_restore(&item.instruction).is_some()
+                    || release_vectors.contains_key(&item.rva))
+            {
+                continue;
+            }
+            let access = if home_calls {
+                slots::home_call_access(&frame, item, args[&at])
+            } else {
+                slots::access(
+                    &frame,
+                    item,
+                    args[&at],
+                    callees.is_some() || independent,
+                    independent,
+                )
+            };
+            if let Some(mut access) = access? {
                 access.preserves_bytes = independent
                     && slots::identity_barrier(&item.instruction)
                     && slots::flags_unused(graph, start, item.rva);
@@ -627,7 +762,12 @@ fn lower(
             &mut allocation,
             14,
             vector_homes,
-            locked || breakpoint || evidence.paired_reads.is_some() || inherited || setup.is_some(),
+            locked
+                || bit_strings
+                || breakpoint
+                || evidence.paired_reads.is_some()
+                || inherited
+                || setup.is_some(),
         )?;
         selected.extend(exit);
         // Preserve a distinct trace address for an alignment-only block or
@@ -639,9 +779,15 @@ fn lower(
             );
             selected.push(Selected::new(start, instruction("nop", Flow::Next, vec![])));
         }
-        allocate::verify_stack_sequence(src, &selected, probe)?;
+        if let Some(proof) = &release {
+            allocate::verify_fixed_sequence(src, &selected, probe, Some(proof.delta()))?;
+        } else if frame_release {
+            allocate::verify_source_sequence(src, &selected, true)?;
+        } else {
+            allocate::verify_stack_sequence(src, &selected, probe)?;
+        }
         code = selected.iter().map(|s| &s.inst).collect();
-        if shared.is_some() {
+        if shared.is_some() || release.is_some() {
             // The stack verifier compares source RVAs and deltas. Also
             // preserve each pop destination, including the final shared one.
             let expected = src
@@ -655,7 +801,7 @@ fn lower(
                 .map(|s| (s.sources[0], &s.inst.operands));
             ensure!(expected.eq(actual), "changed shared restore");
         } else if matches!(b.exit, Exit::Return { .. }) {
-            frame.epilogue(&code)?;
+            frame.return_prefix(&code, frame_release)?;
         } else if !split_jump
             && matches!(&b.exit,Exit::UnknownTarget{site} if site.dispatch.is_empty() && site.condition.is_none() && site.frontier.kind!=ir::FrontierKind::Gap && matches!(site.frontier.transfer,ir::Transfer::DirectJump|ir::Transfer::IndirectJump))
         {
@@ -693,16 +839,22 @@ fn lower(
     // Inherited fragments have no local return or epilogue. Their only
     // exits are the original trap or the unchanged call continuation.
     if !inherited {
-        frame.verify_restores(f, &blocks, &live_continuations, &BTreeMap::new())?;
+        frame.verify_restores(f, &blocks, &live_continuations, &release_vectors)?;
     }
     if setup.is_some() {
-        ensure!(
-            !homes::verify(&frame, graph, f, &events, &live_continuations)?,
-            "compact frame needs alias proof"
-        );
+        let aliases = homes::verify(&frame, graph, f, &events, &live_continuations)?;
+        if call_bases {
+            homes::verify_call_bases(a, &frame, graph, f, &body_ranges, &mut events, args[&at])?;
+            // No conditional replay or inferred output may discharge a
+            // load from a newly reconstructed alias on this path.
+            slots::check(f, &frame, args, &events)?;
+        } else {
+            ensure!(!aliases, "compact frame needs alias proof");
+        }
     }
     if independent {
-        if frame.frame_pointer.is_none()
+        if !call_bases
+            && frame.frame_pointer.is_none()
             && graph.instructions().any(|l| {
                 l.instruction.flow == Flow::Call
                     && matches!(l.instruction.operands.as_slice(), [base_mem!("rbp", _, 64)])
@@ -773,6 +925,16 @@ fn lower(
     let mut stack_writes = Vec::new();
     let mut read_proof = None;
     let mut pending = BTreeSet::new();
+    if bit_strings {
+        // The wider footprint is a may-write, never a source of new
+        // definitions. Require the entire span initialized on every path
+        // before any update. Do not admit conditional memory replay.
+        ensure!(
+            evidence.paired_reads.is_none(),
+            "conditional bit string input"
+        );
+        slots::check(f, &frame, args, &events)?;
+    }
     if locked {
         // Carry every unresolved read to emitted replay. No guessed call
         // effects or initialization facts may cross an atomic alias.
@@ -884,7 +1046,13 @@ fn lower(
         None => buffers::Requirements::default(),
         Some(done) => buffers::infer(f, &frame, args, done, &events, &instructions, &memory_calls)?,
     };
-    let mut deltas = allocate::stack(f, &blocks, 0, probe)?;
+    let mut deltas = if frame_release {
+        allocate::frame_stack(f, &blocks, &frame)?
+    } else if !releases.is_empty() {
+        allocate::fixed_stack(f, &blocks, 0, probe, &releases)?
+    } else {
+        allocate::stack(f, &blocks, 0, probe)?
+    };
     if inherited {
         for d in deltas.values_mut() {
             ensure!(*d == 0, "inherited RSP changed");
@@ -979,7 +1147,28 @@ fn lower(
             }
         }
         let rebuilt = homes::linear(&emitted, u, None)?;
-        rebuilt.check_unwind(u)?;
+        if home_calls {
+            ensure!(
+                rebuilt.frame_pointer == frame.frame_pointer,
+                "changed working frame base"
+            );
+            for block in &emitted.blocks {
+                if let Some(proof) = rebuilt.home_release(block) {
+                    let (pc, amount) = proof.delta();
+                    let item = fragment
+                        .instructions
+                        .binary_search_by_key(&(pc - at), |i| i.offset)
+                        .map_err(|_| anyhow::anyhow!("missing emitted release"))?;
+                    ensure!(
+                        releases.remove(&fragment.instructions[item].sources[0]) == Some(amount),
+                        "changed emitted frame release"
+                    );
+                }
+            }
+            ensure!(releases.is_empty(), "missing emitted frame release");
+        } else {
+            rebuilt.check_record(u, None)?;
+        }
         rebuilt
     } else {
         let rebuilt = Frame::decode_frame(

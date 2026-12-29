@@ -268,3 +268,125 @@ ret
         }
     }
 }
+
+#[test]
+fn fixed_tail_checks_the_restored_owner_and_each_incoming_slot() {
+    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+.text
+.macro root label,callee,width
+.globl \label
+.seh_proc \label
+\label:
+sub $40,%rsp
+.seh_stackalloc 40
+.seh_endprologue
+.if \width==8
+mov %rcx,32(%rsp)
+.else
+mov %ecx,32(%rsp)
+.endif
+call \callee
+add $40,%rsp
+ret
+.seh_endproc
+.endm
+root direct_root,destination,8
+root owner_root,owner,8
+
+.macro start label
+.seh_proc \label
+\label:
+mov %rbx,8(%rsp)
+push %rdi
+.seh_pushreg %rdi
+sub $32,%rsp
+.seh_stackalloc 32
+.seh_savereg %rbx,48
+.seh_endprologue
+mov 80(%rsp),%rbx
+.endm
+
+start owner
+mov %rbx,80(%rsp)
+mov 48(%rsp),%rbx
+add $32,%rsp
+pop %rdi
+.byte 0xe9
+.long destination - . - 4
+.seh_endproc
+
+start destination
+mov %rbx,%rax
+mov 48(%rsp),%rbx
+add $32,%rsp
+pop %rdi
+ret
+.seh_endproc
+"#;
+    let build = |code: &str| {
+        fs::write(dir.path().join("fixed_tail.s"), code).unwrap();
+        assembly_image(dir.path(), "fixed_tail")
+    };
+    let image = build(source);
+    let a = Analyzer::new(&image).unwrap();
+    let dest = direct_destination(&a, "direct_root");
+    let owner = direct_destination(&a, "owner_root");
+    let index = RangeCompiler::new(&a).unwrap();
+    let check =
+        || {
+            let mut trace = Vec::new();
+            let result = index
+                .compile_traced(dest, |stage, e| trace.push((stage, format!("{e:#}"))))
+                .unwrap_or_else(|e| panic!("{e:#} {trace:?}"));
+            let CompiledRange::Fixed(body) = result else {
+                panic!("expected fixed destination")
+            };
+            assert!(trace.iter().any(|(stage, e)| *stage == "relocation retry"
+                && e.contains("alternate incoming transfer")));
+            index.verify_relocation_slots(dest, &body.fragment).unwrap();
+            let contract = body.input_contract.as_ref().unwrap();
+            assert_eq!(contract.required, vec![40..48]);
+            assert!(contract.blocker.is_none());
+            assert_eq!(contract.tail_callers.len(), 1);
+            let via = &contract.tail_callers[0];
+            assert_eq!(
+                via.site_rva,
+                a.map().lookup(owner).unwrap().range.end_rva - 5
+            );
+            assert_eq!(via.caller.entry_rva, owner);
+            assert!(via.declared_widths.is_none());
+            for c in [contract, &via.caller] {
+                assert_eq!(c.required, vec![40..48]);
+                assert!(c.blocker.is_none());
+                assert_eq!(c.callers.len(), 1);
+                assert!(c.callers[0].blocker.is_none() && c.callers[0].missing.is_empty());
+            }
+            body.fragment.bytes.clone()
+        };
+    let bytes = check();
+    assert!(index.compile(owner).is_ok());
+    assert_eq!(check(), bytes);
+    for (old, new) in [
+        ("destination,8", "destination,4"),
+        ("owner,8", "owner,4"),
+        ("start owner", ".globl owner\nstart owner"),
+        ("root owner_root,owner,8", "root owner_root,destination,8"),
+        (
+            "start owner",
+            ".seh_proc extra\nextra:\n.seh_endprologue\n.byte 0xe9\n.long owner - . - 4\n.seh_endproc\nstart owner",
+        ),
+        ("pop %rdi\n.byte", "pop %rbx\n.byte"),
+        (
+            "start owner",
+            ".seh_proc extra\nextra:\n.seh_endprologue\n.byte 0xe9\n.long destination - . - 4\n.seh_endproc\nstart owner",
+        ),
+    ] {
+        let image = build(&source.replacen(old, new, 1));
+        let a = Analyzer::new(&image).unwrap();
+        let dest = direct_destination(&a, "direct_root");
+        let index = RangeCompiler::new(&a).unwrap();
+        assert!(index.compile(dest).is_err(), "{new}");
+    }
+}

@@ -123,7 +123,15 @@ impl Op {
                 visit(lhs);
                 visit(rhs);
             }
-            Self::RepeatString {
+            Self::ScanLast { scan } => visit(scan),
+            Self::ScanString {
+                dst,
+                source,
+                count,
+                backwards,
+                ..
+            }
+            | Self::RepeatString {
                 dst,
                 source,
                 count,
@@ -147,6 +155,7 @@ impl Op {
                     visit(value);
                 }
             }
+            Self::WriteCr8 { source } | Self::WriteMxcsr { source } => visit(source),
             Self::ProcessorWrite {
                 selector,
                 low,

@@ -39,11 +39,30 @@ observe_\name:
     .seh_stackalloc 40
     .seh_endprologue
     mov [rsp+32], r8
+    .ifdef pilot_home
+    # In the batch pilot, seed all four home slots before each call.
+    mov r10, 0xa5a5a5a5a5a5a5a5
+    mov [rsp], r10
+    mov [rsp+8], r10
+    mov [rsp+16], r10
+    mov [rsp+24], r10
+    .endif
+    .ifdef redirect_\name
+    call copy_\name
+    .else
     call \name
+    .endif
     pushfq
     pop r10
     mov r8, [rsp+32]
     mov [r8], r10
+    .ifdef pilot_home
+    # The batch driver supplies 32 bytes after the flags word.
+    movdqu xmm0, [rsp]
+    movdqu xmm1, [rsp+16]
+    movdqu [r8+8], xmm0
+    movdqu [r8+24], xmm1
+    .endif
     add rsp, 40
     ret
     .seh_endproc

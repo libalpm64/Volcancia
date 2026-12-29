@@ -27,6 +27,13 @@ fn walk(start: u32, mut step: impl FnMut(u32) -> Result<Option<u32>>) -> Result<
 }
 
 impl Analyzer<'_> {
+    pub(super) fn cached_loader_fields(&self) -> Option<&BTreeMap<u32, u32>> {
+        self.forwarding
+            .fields
+            .get_or_init(|| self.loader_fields().ok())
+            .as_ref()
+    }
+
     /// The result is a location, not a certified entry. Callers must
     /// independently check the final handler, import or code boundary.
     pub fn forwarding_end(&self, start: u32) -> Result<u32> {
@@ -47,10 +54,8 @@ impl Analyzer<'_> {
             let end = pc.checked_add(5).context("stub overflow")?;
             let bytes = self.code_bytes(pc, end)?;
             let index = self.discovery()?;
-            let fields = cache
-                .fields
-                .get_or_init(|| self.loader_fields().ok())
-                .as_ref()
+            let fields = self
+                .cached_loader_fields()
                 .context("unverified stub relocations")?;
             let symbols = cache
                 .symbols

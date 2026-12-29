@@ -1,5 +1,6 @@
-// Linked twice. The second link places the compiler's fragment in .verify.
+// Each rebuilt executable places its own fragment in .verify.
 #include <cstdio>
+#include <cstring>
 static volatile int cleanups;
 struct Guard { ~Guard() { cleanups += 1; } };
 __attribute__((noinline)) int raise_or_return(int mode) {
@@ -14,13 +15,21 @@ int protected_frame(int mode) {
     catch (int n) { return n; }
 }
 extern "C" int copied_frame(int);
-int main(int argc, char**) {
-    auto frame = argc == 1 ? protected_frame : copied_frame;
-    for (int i = 0; i < 3; ++i) {
+int main(int argc, char** argv) {
+    const bool copy = argc > 1 && std::strcmp(argv[1], "copy") == 0;
+    auto frame = copy ? copied_frame : protected_frame;
+    std::fprintf(stderr, "%llu\n", reinterpret_cast<unsigned long long>(frame)
+        - reinterpret_cast<unsigned long long>(&protected_frame));
+    // Only -7 and INT_MAX are held out. Revisit both exception paths.
+    const int sequence[] = {-7, 2, 1, 2147483647, 2};
+    for (int k = 0; k < (argc == 3 ? 5 : 3); ++k) {
+        const int i = argc == 3 ? sequence[k] : k;
         cleanups = 0;
+        int escaped = 0;
         int value;
         try { value = frame(i); }
-        catch (long n) { value = static_cast<int>(n); }
+        catch (long n) { escaped = 1; value = static_cast<int>(n); }
+        std::fprintf(stderr, "%d\n", escaped);
         std::printf("%d %d\n", value, int(cleanups));
     }
 }

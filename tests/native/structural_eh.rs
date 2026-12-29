@@ -27,8 +27,23 @@ unsafe extern "C-unwind" {
 }
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
-    let copy = std::env::args().len() > 1;
-    for mode in 0..3 {
+    let copy = std::env::args().nth(1).as_deref() == Some("copy");
+    let selected = if copy {
+        copied_frame as *const ()
+    } else {
+        protected_frame as *const ()
+    };
+    eprintln!(
+        "{}",
+        selected as usize - protected_frame as *const () as usize
+    );
+    // Only -7 and i32::MAX are held out. Revisit both exception paths.
+    let inputs: &[i32] = if std::env::args().len() == 3 {
+        &[-7, 2, 1, i32::MAX, 2]
+    } else {
+        &[0, 1, 2]
+    };
+    for &mode in inputs {
         CLEANUPS.store(0, Ordering::Relaxed);
         let result = catch_unwind(|| {
             if copy {
@@ -38,6 +53,9 @@ fn main() {
                 protected_frame(mode)
             }
         });
+        // Returning 17 locally and propagating a panic with payload 17
+        // are distinguishable even though stdout would be identical.
+        eprintln!("{}", u8::from(result.is_err()));
         let value = result.unwrap_or_else(|e| *e.downcast::<i32>().unwrap());
         println!("{value} {}", CLEANUPS.load(Ordering::Relaxed));
     }

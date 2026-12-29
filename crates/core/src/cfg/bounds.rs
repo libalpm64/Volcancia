@@ -1,4 +1,4 @@
-//! Small backward slice for a single unsigned address index. No ABI assumptions.
+//! Backward slices for unsigned address indices. Only win64_copied_relative assumes an ABI.
 use super::{Block, EdgeKind, Graph, Located, Resolution};
 use crate::x64::{Decoded, Flow, Operand, integer_view};
 use Operand::*;
@@ -1051,10 +1051,46 @@ fn shared_guards(
             if count > 16
                 || edge.resolution != Resolution::Block
                 || edge.from_rva != last.rva
-                || branch.flow != Flow::Conditional
                 || branch.modifier.is_some()
                 || !clear(pred)
             {
+                return None;
+            }
+            // A backedge can split the first, guarded traversal just
+            // after image-base setup and alignment. Follow the sole
+            // incoming edge through that prefix, preserving the selector.
+            if branch.flow == Flow::Next {
+                if edge.kind != EdgeKind::Fallthrough
+                    || pred.end_rva != b.begin_rva
+                    || pred.instructions.len() > 32
+                    || pred.edges.len() != 1
+                {
+                    return None;
+                }
+                let (guard, strict) = predecessor(g, pred, roots)?;
+                if !clear(guard) {
+                    return None;
+                }
+                let j = guard.instructions.last()?;
+                let next = match j.instruction.mnemonic {
+                    "ja" | "jae" => guard.end_rva == pred.begin_rva,
+                    "jb" | "jbe" => {
+                        j.instruction.direct_target() == Some(i64::from(pred.begin_rva))
+                    }
+                    _ => false,
+                };
+                if !next {
+                    return None;
+                }
+                let index = scheduled_selector(idx, &pred.instructions)?;
+                let proof = bounded_index(index, &[], Some((guard, strict)))?;
+                if proof.2 != Some(j.rva) {
+                    return None;
+                }
+                largest = Some(proof.max(largest.unwrap_or(proof)));
+                continue;
+            }
+            if branch.flow != Flow::Conditional {
                 return None;
             }
             let strict = match edge.kind {
@@ -1244,6 +1280,170 @@ pub fn guarded_relative(
         current = pred;
     }
     None
+}
+
+/// Recover a signed-offset switch whose unsigned guard compares a second
+/// copy of the selector. Only the Win64 relocation path may rely on direct
+/// calls preserving nonvolatile registers. Keep ordinary CFG proofs ABI-free.
+pub fn win64_copied_relative(
+    g: &Graph,
+    b: &Block,
+    roots: &BTreeSet<u32>,
+    clear: impl Fn(u32, u32) -> bool,
+) -> Option<Proof> {
+    let (table, index, setup) = table_use(b)?;
+    let (guard, strict) = predecessor(g, b, roots)?;
+    let [.., cmp, branch] = guard.instructions.as_slice() else {
+        return None;
+    };
+    let (reg, bits) = view(*cmp.instruction.operands.first()?)?;
+    let pair = [index, reg];
+    if !setup.is_empty()
+        || bits != 32
+        || reg == index
+        || cmp.instruction.mnemonic != "cmp"
+        || !pair.iter().all(|r| matches!(r, 3 | 5..=7 | 12..=15))
+        || !clear(b.begin_rva, b.end_rva)
+    {
+        return None;
+    }
+    let slots = limit(&cmp.instruction, Index { reg, bits })?.checked_add(u64::from(!strict))?;
+    if !(1..=16384).contains(&slots) {
+        return None;
+    }
+
+    // The two MOVs must read the same unmodified dword. Both writes
+    // zero-extend, so the comparison also bounds the full address index.
+    let unreferenced = |lo, hi| roots.range(lo..hi).next().is_none() && clear(lo, hi);
+    let mut pending = vec![guard];
+    // Each visited block has the same obligation at exit. A back edge
+    // can preserve equality, but cannot establish it without a producer.
+    let mut seen = BTreeSet::new();
+    let mut proved = false;
+    let mut budget = 512usize;
+    'paths: while let Some(block) = pending.pop() {
+        if !seen.insert(block.begin_rva) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return None;
+        }
+        let mut copy = None;
+        for loc in block.instructions.iter().rev() {
+            budget = budget.checked_sub(1)?;
+            let i = &loc.instruction;
+            if i.modifier.is_some() {
+                return None;
+            }
+            match i.flow {
+                Flow::Conditional | Flow::Jump
+                    if i.mnemonic.starts_with('j') && i.direct_target().is_some() =>
+                {
+                    continue;
+                }
+                Flow::Call
+                    if copy.is_none()
+                        && i.direct_target().is_some_and(|t| {
+                            !(i64::from(g.range.begin_rva)..i64::from(g.range.end_rva)).contains(&t)
+                        }) =>
+                {
+                    continue;
+                }
+                Flow::Next => (),
+                _ => return None,
+            }
+            if vector_only(i) || matches!(i.mnemonic, "nop" | "test" | "cmp") {
+                continue;
+            }
+            if !matches!(
+                i.mnemonic,
+                "mov"
+                    | "lea"
+                    | "movzx"
+                    | "movsx"
+                    | "movsxd"
+                    | "add"
+                    | "sub"
+                    | "xor"
+                    | "shl"
+                    | "shr"
+                    | "and"
+                    | "or"
+                    | "dec"
+                    | "inc"
+            ) && !(i.mnemonic == "imul" && i.operands.len() >= 2)
+            {
+                return None;
+            }
+            let Register { name, bits } = *i.operands.first()? else {
+                if matches!(i.operands.first(), Some(Memory { .. })) {
+                    continue;
+                }
+                return None;
+            };
+            let (dst, _) = integer_view(name, bits)?;
+            if !pair.contains(&dst) {
+                if copy.is_some_and(|(_, src)| src == dst) {
+                    return None;
+                }
+                continue;
+            }
+            let [_, src] = i.operands.as_slice() else {
+                return None;
+            };
+            let (src, 32) = view(*src)? else { return None };
+            if i.mnemonic != "mov" || bits != 32 || pair.contains(&src) {
+                return None;
+            }
+            if let Some((other, source)) = copy {
+                if other == dst || source != src || !unreferenced(loc.rva + 1, block.end_rva) {
+                    return None;
+                }
+                proved = true;
+                continue 'paths;
+            }
+            copy = Some((dst, src));
+        }
+        if copy.is_some()
+            || block.begin_rva == g.range.begin_rva
+            || !unreferenced(block.begin_rva, block.end_rva)
+        {
+            return None;
+        }
+        let n = pending.len();
+        for pred in &g.blocks {
+            for e in &pred.edges {
+                if e.target_rva != Some(i64::from(block.begin_rva)) {
+                    continue;
+                }
+                let last = pred.instructions.last()?;
+                if e.resolution != Resolution::Block
+                    || e.from_rva != last.rva
+                    || !matches!(
+                        (last.instruction.flow, e.kind),
+                        (Flow::Next, EdgeKind::Fallthrough)
+                            | (Flow::Conditional, EdgeKind::Taken | EdgeKind::Fallthrough)
+                            | (Flow::Jump, EdgeKind::Jump)
+                            | (Flow::Call, EdgeKind::Continuation)
+                    )
+                {
+                    return None;
+                }
+                pending.push(pred);
+            }
+        }
+        if pending.len() == n {
+            return None;
+        }
+    }
+    proved.then_some(Proof {
+        table,
+        slots: slots as usize,
+        producer: cmp.rva,
+        branch: Some(branch.rva),
+        image_load: None,
+        remap: None,
+    })
 }
 
 /// Distinguish a missing index bound from a missing relative-address
@@ -1484,13 +1684,14 @@ pub fn image_dispatch(g: &Graph, b: &Block, roots: &BTreeSet<u32>) -> Option<Pro
 }
 
 /// The dword load consumes the first image base. The ADD needs its own
-/// independently verified base after the index register is overwritten.
+/// independently verified base. The second LEA may reuse the index register.
 pub fn reloaded_image(g: &Graph, b: &Block, roots: &BTreeSet<u32>) -> Option<Proof> {
-    let [ext, first, load, second, add, jump] = b.instructions.as_slice() else {
+    let [setup @ .., first, load, second, add, jump] = b.instructions.as_slice() else {
         return None;
     };
-    if [ext, first, load, second, add, jump].map(|l| l.instruction.mnemonic)
-        != ["cdqe", "lea", "mov", "lea", "add", "jmp"]
+    if setup.len() > 1
+        || [first, load, second, add, jump].map(|l| l.instruction.mnemonic)
+            != ["lea", "mov", "lea", "add", "jmp"]
         || b.instructions
             .iter()
             .any(|l| l.instruction.modifier.is_some())
@@ -1501,7 +1702,7 @@ pub fn reloaded_image(g: &Graph, b: &Block, roots: &BTreeSet<u32>) -> Option<Pro
         dst,
         Memory {
             base: Some(base),
-            index: Some("rax"),
+            index: Some(index),
             scale: 4,
             displacement,
             bits: 32,
@@ -1525,7 +1726,8 @@ pub fn reloaded_image(g: &Graph, b: &Block, roots: &BTreeSet<u32>) -> Option<Pro
     else {
         return None;
     };
-    if *base == "rax"
+    if base == index
+        || *index == "rsp"
         || base != name
         || sum != target
         || other == name
@@ -1538,7 +1740,30 @@ pub fn reloaded_image(g: &Graph, b: &Block, roots: &BTreeSet<u32>) -> Option<Pro
     check_image_lea(second, other)?;
     let table = u32::try_from(*displacement).ok()?;
     let guard = predecessor(g, b, roots)?;
-    let (slots, producer, branch) = bounded_index(Index { reg: 0, bits: 32 }, &[], Some(guard))?;
+    let (reg, 0) = integer_view(index, 64)? else {
+        return None;
+    };
+    // Track the pre-load index independently. An unsigned dword
+    // comparison needs a zero-extension witness for a 64-bit use.
+    let (slots, producer, branch) = match setup {
+        [ext] if ext.instruction.mnemonic == "cdqe" && reg == 0 => {
+            bounded_index(Index { reg, bits: 32 }, &[], Some(guard))?
+        }
+        _ => {
+            if let [copy] = setup {
+                let [dst, src] = copy.instruction.operands.as_slice() else {
+                    return None;
+                };
+                if copy.instruction.mnemonic != "mov"
+                    || view(*dst)? != (reg, 32)
+                    || view(*src)?.1 != 32
+                {
+                    return None;
+                }
+            }
+            bounded_index(Index { reg, bits: 64 }, setup, Some(guard))?
+        }
+    };
     branch?;
     (g.range.begin_rva..g.range.end_rva)
         .contains(&table)
@@ -1727,7 +1952,26 @@ fn image_consumer(b: &Block) -> Option<(&[Located], &Located, &Located, &Located
             if d.mnemonic != "add" {
                 return None;
             }
-            base = Some(view(*d.operands.get(1)?)?.0);
+            let (rhs, width) = view(*d.operands.get(1)?)?;
+            // The add may accumulate the loaded RVA into the image base.
+            // In that order require an adjacent load. After the add the
+            // temporary can be reused, but the jump register must survive.
+            if width == 64
+                && let [prefix @ .., load] = &body[..n]
+                && load.instruction.flow == Flow::Next
+                && load.instruction.mnemonic == "mov"
+                && let [
+                    dst,
+                    Memory {
+                        base: Some(addr), ..
+                    },
+                ] = load.instruction.operands.as_slice()
+                && view(*dst) == Some((rhs, 32))
+                && integer_view(addr, 64) == Some((out, 0))
+            {
+                return Some((prefix, load, loc, jump));
+            }
+            base = Some(rhs);
             add = Some(loc);
             continue;
         }
@@ -1784,6 +2028,102 @@ pub fn guarded_image_from_cases(
     clear: impl Fn(&Block) -> bool,
     sources: &std::collections::BTreeMap<u32, u32>,
 ) -> Option<Proof> {
+    image_with_base(g, b, roots, clear, sources, |_| false, None)
+        .or_else(|| reloaded_image(g, b, roots))
+}
+
+/// A joined frame may have an independently established image-base fact
+/// at the block entry. It supplies no information about the selector.
+pub fn joined_image(
+    g: &Graph,
+    b: &Block,
+    roots: &BTreeSet<u32>,
+    clear: impl Fn(&Block) -> bool,
+    image_at_entry: impl Fn(usize) -> bool,
+) -> Option<Proof> {
+    image_with_base(
+        g,
+        b,
+        roots,
+        clear,
+        &Default::default(),
+        image_at_entry,
+        None,
+    )
+}
+
+type IncomingFacts = std::collections::BTreeMap<u32, super::image_facts::State>;
+
+/// Runtime sites can also compare against a small literal loaded in an
+/// earlier block. Both the base and limit use the same must analysis.
+pub fn runtime_image(
+    g: &Graph,
+    b: &Block,
+    roots: &BTreeSet<u32>,
+    clear: impl Fn(&Block) -> bool,
+    facts: &IncomingFacts,
+) -> Option<Proof> {
+    let entry = facts.get(&b.begin_rva)?;
+    image_with_base(
+        g,
+        b,
+        roots,
+        clear,
+        &Default::default(),
+        |r| entry[r] == Some(super::image_facts::Value::Base(0)),
+        Some(facts),
+    )
+}
+
+fn register_limit(
+    idx: Index,
+    guard: (&Block, bool),
+    facts: &IncomingFacts,
+) -> Option<(usize, u32, Option<u32>)> {
+    use super::image_facts::{Value, entry_step};
+    let (block, strict) = guard;
+    let [prior @ .., cmp, branch] = block.instructions.as_slice() else {
+        return None;
+    };
+    let ins = &cmp.instruction;
+    if ins.mnemonic != "cmp" || ins.modifier.is_some() || ins.flow != Flow::Next {
+        return None;
+    }
+    let [lhs, rhs] = ins.operands.as_slice() else {
+        return None;
+    };
+    let (r, width) = view(*lhs)?;
+    let (other, w) = view(*rhs)?;
+    if r != idx.reg
+        || r == other
+        || width != w
+        || !matches!(width, 32 | 64)
+        || width < idx.bits && !small_dword_index(prior, r)
+    {
+        return None;
+    }
+    let mut state = *facts.get(&block.begin_rva)?;
+    for loc in prior {
+        entry_step(&mut state, loc);
+    }
+    let Value::Limit(cap) = state[other]? else {
+        return None;
+    };
+    let slots = usize::from(cap) + usize::from(!strict);
+    (1..=16384)
+        .contains(&slots)
+        .then_some((slots, cmp.rva, Some(branch.rva)))
+}
+
+fn image_with_base(
+    g: &Graph,
+    b: &Block,
+    roots: &BTreeSet<u32>,
+    clear: impl Fn(&Block) -> bool,
+    sources: &std::collections::BTreeMap<u32, u32>,
+    image_at_entry: impl Fn(usize) -> bool,
+    facts: Option<&IncomingFacts>,
+) -> Option<Proof> {
     let (prefix, load, add, jump) = image_consumer(b)?;
     let (prefix, remap) = match prefix {
         [rest @ .., map]
@@ -1812,51 +2152,6 @@ pub fn guarded_image_from_cases(
     }
     let guard = predecessor(g, b, roots);
     let [
-        _,
-        Memory {
-            base: Some(addr), ..
-        },
-    ] = load.instruction.operands.as_slice()
-    else {
-        return None;
-    };
-    let (lea, hoisted) = match image_base(prefix, addr)? {
-        Some(loc) => (loc, false),
-        None => (
-            inherited_base(g, guard?.0, roots, addr, &clear, sources)?,
-            true,
-        ),
-    };
-    // Preserve the adjacent reload proof only for the exact original
-    // shape. Scheduled operations must pass the full register slice.
-    let (setup, extend) = match prefix {
-        [prior @ .., base, ext] if base.rva == lea.rva && ext.instruction.mnemonic == "cdqe" => {
-            (prior, true)
-        }
-        [prior @ .., base] if base.rva == lea.rva => (prior, false),
-        _ => (prefix, false),
-    };
-    let [l, m, a, j] = [lea, load, add, jump].map(|v| &v.instruction);
-    if [l, m, a, j].iter().any(|d| d.modifier.is_some())
-        || [l.mnemonic, m.mnemonic, a.mnemonic, j.mnemonic] != ["lea", "mov", "add", "jmp"]
-    {
-        return None;
-    }
-    let [
-        base,
-        Memory {
-            base: Some("rip"),
-            index: None,
-            address_bits: 64,
-            segment: None,
-            displacement,
-            ..
-        },
-    ] = l.operands.as_slice()
-    else {
-        return None;
-    };
-    let [
         dst,
         Memory {
             base: Some(addr),
@@ -1867,11 +2162,46 @@ pub fn guarded_image_from_cases(
             displacement: offset,
             bits: 32,
         },
-    ] = m.operands.as_slice()
+    ] = load.instruction.operands.as_slice()
     else {
         return None;
     };
-    let (br, 64) = view(*base)? else { return None };
+    let base = Register {
+        name: addr,
+        bits: 64,
+    };
+    let (br, 64) = view(base)? else { return None };
+    // image_base proves the entire prefix preserves the entry fact.
+    let local = image_base(prefix, addr)?;
+    let propagated = local.is_none() && image_at_entry(br) && clear(b);
+    let lea = if propagated {
+        None
+    } else {
+        let loc = match local {
+            Some(loc) => loc,
+            None => inherited_base(g, guard?.0, roots, addr, &clear, sources)?,
+        };
+        if loc.instruction.mnemonic != "lea" || loc.instruction.modifier.is_some() {
+            return None;
+        }
+        check_image_lea(loc, addr)?;
+        Some(loc.rva)
+    };
+    // Preserve the adjacent reload proof only for the exact original
+    // shape. Scheduled operations must pass the full register slice.
+    let (setup, extend) = match prefix {
+        [prior @ .., base, ext] if Some(base.rva) == lea && ext.instruction.mnemonic == "cdqe" => {
+            (prior, true)
+        }
+        [prior @ .., base] if Some(base.rva) == lea => (prior, false),
+        _ => (prefix, false),
+    };
+    let [m, a, j] = [load, add, jump].map(|v| &v.instruction);
+    if [m, a, j].iter().any(|d| d.modifier.is_some())
+        || [m.mnemonic, a.mnemonic, j.mnemonic] != ["mov", "add", "jmp"]
+    {
+        return None;
+    }
     let (dr, 32) = view(*dst)? else { return None };
     let idx = view(Register {
         name: index,
@@ -1882,20 +2212,14 @@ pub fn guarded_image_from_cases(
         return None;
     };
     let table = u32::try_from(*offset).ok()?;
-    if lea
-        .rva
-        .checked_add(l.len.into())?
-        .checked_add_signed(*displacement)?
-        != 0
-        || *base
-            != (Register {
-                name: addr,
-                bits: 64,
-            })
-        || br == idx
+    let [lhs, rhs] = a.operands.as_slice() else {
+        return None;
+    };
+    let sum = (view(*lhs)?, view(*rhs)?);
+    if br == idx
         || br == dr
-        || view(*target)? != (dr, 64)
-        || a.operands != [*target, *base]
+        || lhs != target
+        || !(sum == ((dr, 64), (br, 64)) || sum == ((br, 64), (dr, 64)))
         || !(g.range.begin_rva..g.range.end_rva).contains(&table)
     {
         return None;
@@ -1942,6 +2266,23 @@ pub fn guarded_image_from_cases(
         bits: if extend { 32 } else { 64 },
     };
     let (slots, producer, branch) = bounded_index(index, setup, guard)
+        .or_else(|| {
+            if !setup.is_empty() {
+                return None;
+            }
+            register_limit(index, guard?, facts?)
+        })
+        .or_else(|| {
+            // MSVC can schedule the image base before a masked selector.
+            // CDQE preserves the low, nonnegative values of the proved mask.
+            let (last, prior) = setup.split_last()?;
+            let d = &last.instruction;
+            if selector != 0 || d.mnemonic != "cdqe" || d.modifier.is_some() || d.flow != Flow::Next
+            {
+                return None;
+            }
+            bounded_index(Index { reg: 0, bits: 32 }, prior, None)
+        })
         .or_else(|| finite_selector(selector, setup))
         .or_else(|| {
             let idx = scheduled_selector(index, setup)?;
@@ -1950,10 +2291,15 @@ pub fn guarded_image_from_cases(
                 .or_else(|| shared_guards(g, b, idx, roots, &clear))
         })
         .or_else(|| {
-            // Adjacent unsigned guard and reload of exactly the same dword.
+            // Match the exact stack slot, including its width. The only
+            // permitted gap is the independently verified image LEA.
             // No intervening instruction may write memory or change RSP.
             let (pred, strict) = guard?;
-            let [reload] = setup else { return None };
+            let reload = match setup {
+                [reload] => reload,
+                [first, reload] if Some(first.rva) == lea && br != 4 => reload,
+                _ => return None,
+            };
             let [.., cmp, branch] = pred.instructions.as_slice() else {
                 return None;
             };
@@ -1965,7 +2311,7 @@ pub fn guarded_image_from_cases(
                     index: None,
                     address_bits: 64,
                     segment: None,
-                    bits: 32,
+                    bits,
                     ..
                 },
             ] = d.operands.as_slice()
@@ -1985,7 +2331,10 @@ pub fn guarded_image_from_cases(
             };
             let (r, width) = view(*reg)?;
             if r != selector
-                || !matches!((d.mnemonic, width), ("mov", 32) | ("movsxd", 64))
+                || !matches!(
+                    (d.mnemonic, width, *bits),
+                    ("mov", 32, 32) | ("mov", 64, 64) | ("movsxd", 64, 32)
+                )
                 || d.modifier.is_some()
                 || cmp.instruction.mnemonic != "cmp"
                 || cmp.instruction.modifier.is_some()
@@ -2000,9 +2349,13 @@ pub fn guarded_image_from_cases(
                 .then_some((n as usize, cmp.rva, Some(branch.rva)))
         })?;
     // The external-reference check must cover the entire guard block.
-    if branch.is_none() && (hoisted || lea.rva < producer) {
-        return None;
-    }
+    let producer = if branch.is_none() && !propagated {
+        // Exclude outside entries after either required definition.
+        local?;
+        producer.min(lea?)
+    } else {
+        producer
+    };
     let (slots, remap) = if let Some(map) = remap {
         let Memory { displacement, .. } = map.instruction.operands[1] else {
             return None;

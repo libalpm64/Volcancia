@@ -3900,6 +3900,9 @@ mod control_flow {
                 (&[0x31, 0x11], 4),
                 (&[0xff, 0x01], 8),
                 (&[0xff, 0x09], 6),
+                (&[0x0f, 0xba, 0x29, 3], 15),
+                (&[0x0f, 0xba, 0x31, 2], 3),
+                (&[0x0f, 0xba, 0x39, 1], 5),
             ] {
                 let f = lift(&[&[0xf0][..], op, &[0xc3]].concat());
                 let (opt, _) = f.optimize().unwrap();
@@ -3910,6 +3913,8 @@ mod control_flow {
                 );
                 if op[0] == 0xff {
                     assert_eq!(run.outputs[&Cf].value, 1);
+                } else if op.starts_with(&[0x0f, 0xba]) {
+                    assert_eq!(run.outputs[&Cf].concrete(Type::I1), Some((7 >> op[3]) & 1));
                 }
                 let mut bad = opt.clone();
                 let mut tags = 0;
@@ -3938,6 +3943,18 @@ mod control_flow {
                 ),
                 (7, 0, 1, 7)
             );
+        }
+
+        #[test]
+        fn locked_bit_strings_need_a_single_word_footprint() {
+            for bytes in [
+                &[0xf0, 0x0f, 0xab, 0x11, 0xc3][..],
+                &[0xf0, 0x0f, 0xba, 0x31, 32, 0xc3],
+                &[0xf0, 0x0f, 0xba, 0x39, 255, 0xc3],
+            ] {
+                let error = ir::lift(&walk(bytes)).unwrap_err();
+                assert!(error.downcast_ref::<ir::LockedOperation>().is_some());
+            }
         }
 
         #[test]

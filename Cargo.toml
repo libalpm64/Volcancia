@@ -61,5 +61,9 @@ name = "ssa_scale"
 path = "examples/benchmarks/ssa_scale.rs"
 
 [[example]]
+name = "ssa_analysis"
+path = "examples/benchmarks/ssa_analysis.rs"
+
+[[example]]
 name = "structural_scale"
 path = "examples/benchmarks/structural_scale.rs"

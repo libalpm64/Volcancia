@@ -41,3 +41,17 @@ fn reject_truncated_slots_bad_order_and_unknown_ops() {
         assert!(decode_codes(bytes, 4, 0).is_err());
     }
 }
+
+#[test]
+fn repeated_frame_bias_is_caller_only_and_must_match() {
+    let raw = [10, 0x23, 5, 0x92, 1, 0x50];
+    assert!(decode_codes(&raw, 10, 5).is_err());
+    let (ops, depth) = decode_slots(&raw, 10, 5, Some(2)).unwrap();
+    assert_eq!(depth, 88);
+    assert_eq!(ops[0].op, Operation::SetFrame);
+    assert!(decode_slots(&raw, 10, 5, Some(4)).is_err());
+    assert!(decode_slots(&raw, 10, 3, Some(2)).is_err());
+    assert!(decode_slots(&raw[2..], 10, 5, Some(2)).is_err());
+    assert!(decode_slots(&[10, 0x23, 8, 0x23], 10, 5, Some(2)).is_err());
+    assert!(decode_slots(&[10, 3], 10, 5, Some(2)).is_err());
+}

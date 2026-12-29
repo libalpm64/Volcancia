@@ -68,6 +68,7 @@ pub(crate) struct Pe<'a> {
     headers_size: u32,
     rx: std::collections::BTreeSet<u32>,
     readonly: std::collections::BTreeSet<u32>,
+    writable: std::collections::BTreeSet<u32>,
     directories: &'a [u8],
     pub headers: Headers,
 }
@@ -116,6 +117,7 @@ impl<'a> Pe<'a> {
         let mut sections = Vec::with_capacity(count);
         let mut rx = std::collections::BTreeSet::new();
         let mut readonly = std::collections::BTreeSet::new();
+        let mut writable = std::collections::BTreeSet::new();
         for record in table.as_chunks::<40>().0 {
             let name_len = record[..8].iter().position(|&b| b == 0).unwrap_or(8);
             let section = Section {
@@ -142,6 +144,9 @@ impl<'a> Pe<'a> {
             }
             if dword(&record[36..]) & 0xe0000000 == 0x60000000 {
                 rx.insert(section.rva);
+            }
+            if dword(&record[36..]) & 0x8000_0000 != 0 {
+                writable.insert(section.rva);
             }
             sections.push(section);
         }
@@ -176,6 +181,7 @@ impl<'a> Pe<'a> {
             directories,
             rx,
             readonly,
+            writable,
             headers,
         })
     }
@@ -340,6 +346,12 @@ impl<'a> Pe<'a> {
             .then(|| self.code(lo, hi).ok())?
     }
 
+    pub(crate) fn section_writable(&self, rva: u32) -> bool {
+        self.headers
+            .section(rva)
+            .is_some_and(|s| self.writable.contains(&s.rva))
+    }
+
     pub(crate) fn readonly_data(&self, rva: u32, size: usize) -> Option<&'a [u8]> {
         self.readonly
             .contains(&self.headers.section(rva)?.rva)
@@ -349,15 +361,28 @@ impl<'a> Pe<'a> {
     /// PE32+ GuardCFDispatchFunctionPointer names a slot, not its contents.
     /// Never follow the pointer or infer a runtime destination from it.
     pub(crate) fn guard_dispatch_slot(&self) -> Option<u32> {
+        self.guard_slot(120)
+    }
+
+    pub(crate) fn guard_check_slot(&self) -> Option<u32> {
+        self.guard_slot(112)
+    }
+
+    pub(crate) fn xfg_dispatch_slot(&self) -> Option<u32> {
+        self.guard_slot(288)
+    }
+
+    fn guard_slot(&self, offset: usize) -> Option<u32> {
         let (rva, size) = self.directory(10).ok()??;
-        if size < 148 {
+        let required = u32::try_from(offset.checked_add(8)?).ok()?.max(148);
+        if size < required {
             return None;
         }
-        let config = self.readonly_data(rva, 148)?;
-        if !(148..=size).contains(&dword(config)) || dword(&config[144..]) & 0x100 == 0 {
+        let config = self.readonly_data(rva, required as usize)?;
+        if !(required..=size).contains(&dword(config)) || dword(&config[144..]) & 0x100 == 0 {
             return None;
         }
-        let va = u64::from_le_bytes(config[120..128].try_into().ok()?);
+        let va = u64::from_le_bytes(config.get(offset..offset + 8)?.try_into().ok()?);
         let slot = u32::try_from(va.checked_sub(self.headers.preferred_base)?).ok()?;
         if slot == 0 || !slot.is_multiple_of(8) {
             return None;
@@ -367,7 +392,7 @@ impl<'a> Pe<'a> {
     }
 
     /// PE32+ GuardCFFunctionTable RVAs for declared indirect-call targets.
-    pub(crate) fn guard_cf_functions(&self) -> Option<BTreeSet<u32>> {
+    pub(crate) fn guard_cf_functions(&self) -> Option<(BTreeSet<u32>, BTreeSet<u32>)> {
         let (rva, size) = self.directory(10).ok()??;
         if size < 148 {
             return None;
@@ -386,10 +411,25 @@ impl<'a> Pe<'a> {
         let stride = 4 + ((guard_flags >> 28) & 0xf) as usize;
         let bytes = self.readonly_data(table_rva, count.checked_mul(stride)?)?;
         let mut out = BTreeSet::new();
+        // Keep the ordinary address-taken index even for unordered tables.
+        // Only an unambiguous, unsuppressed XFG record can identify a
+        // function with an eight-byte type identifier before its entry.
+        let mut xfg = BTreeSet::new();
+        let mut ordered = true;
+        let mut previous = None;
         for chunk in bytes.chunks_exact(stride) {
-            out.insert(dword(chunk));
+            let target = dword(chunk);
+            ordered &= previous.is_none_or(|p| p < target);
+            previous = Some(target);
+            out.insert(target);
+            if guard_flags & 0x0080_0000 != 0 && chunk[4..] == [0x08] {
+                xfg.insert(target);
+            }
         }
-        Some(out)
+        if !ordered {
+            xfg.clear();
+        }
+        Some((out, xfg))
     }
 
     pub fn code(&self, begin: u32, end: u32) -> Result<&'a [u8]> {

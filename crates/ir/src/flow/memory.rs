@@ -263,6 +263,8 @@ impl Builder {
                     Op::LFence
                     | Op::SystemBarrier { .. }
                     | Op::ProcessorRead { .. }
+                    | Op::WriteCr8 { .. }
+                    | Op::WriteMxcsr { .. }
                     | Op::ProcessorWrite { .. }
                     | Op::PortIo { .. } => tail.clear(Stop::Fence, d.rva),
                     atomic_access!() => {

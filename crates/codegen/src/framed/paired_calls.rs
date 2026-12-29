@@ -28,7 +28,11 @@ fn empty_path(path: &[Option<(u32, u32)>; 4]) -> bool {
 pub(super) struct Trace {
     pub linked: bool,
     pub opaque_relocated: bool,
-    pub possible_reads: std::cell::RefCell<BTreeSet<u32>>,
+    // Only the final direct-call retry can demand whole incoming words.
+    // Collect a union across paths and publish it only after a successful walk.
+    pub incoming: Option<std::cell::Cell<u128>>,
+    // Access RVA to extra bytes covered by a non-singleton local base.
+    pub choice_spans: std::cell::RefCell<BTreeMap<u32, u16>>,
     pub records: std::cell::RefCell<BTreeSet<PairedCallRead>>,
 }
 
@@ -40,8 +44,9 @@ pub(super) fn closed_relocated(
     g: &cfg::Graph,
     indirect_tails: &BTreeSet<u32>,
     allow_cookie: bool,
+    fixed_trace: bool,
 ) -> bool {
-    closure_with_tails(g, false, indirect_tails, allow_cookie, true).is_ok()
+    closure_with_tails(g, fixed_trace, indirect_tails, allow_cookie, true).is_ok()
 }
 
 // Keep control-flow evidence distinct from instruction-effect exclusions.
@@ -51,6 +56,46 @@ pub(super) fn closure(g: &cfg::Graph, fixed_trace: bool) -> Result<()> {
 
 pub(super) fn closure_relocated(g: &cfg::Graph, allow_cookie: bool) -> Result<()> {
     closure_with_tails(g, true, &BTreeSet::new(), allow_cookie, true)
+}
+
+// Only the outer fixed walk checks the implicit atomic barrier and
+// unwind-backed nonvolatile saves. The result must not replace either
+// address component. Treat subregisters as the same physical register.
+pub(super) fn extended_exchange(i: &Decoded) -> bool {
+    if i.mnemonic != "xchg" || i.modifier.is_some() {
+        return false;
+    }
+    let [
+        Memory {
+            base: Some(base),
+            index,
+            bits: width @ (32 | 64),
+            address_bits: 64,
+            segment: None,
+            ..
+        },
+        src @ Register { bits, .. },
+    ] = i.operands.as_slice()
+    else {
+        return false;
+    };
+    let Some(result) = reg_num(*src) else {
+        return false;
+    };
+    // The non-indexed RAX form has its own pre-existing certificate.
+    if *width == 64 && result == 0 && index.is_none() {
+        return false;
+    }
+    // An image-relative exchange writes the same image slot after
+    // relocation. Require a volatile value register. The independent
+    // relocation pass checks the exact RIP target and instruction bytes.
+    if *base == "rip" {
+        return index.is_none() && width == bits && matches!(result,0..=2|8..=11);
+    }
+    let separate = |name| {
+        integer_view(name, 64).is_some_and(|(r, _)| !matches!(r, 4 | 5) && r != usize::from(result))
+    };
+    width == bits && !matches!(result, 4 | 5) && separate(*base) && index.is_none_or(separate)
 }
 
 fn closure_with_tails(
@@ -68,16 +113,18 @@ fn closure_with_tails(
             && !(e.kind == cfg::EdgeKind::Jump && indirect_tails.contains(&e.from_rva))),
         "residual indirect transfer"
     );
+    let mut trap_free = None;
     for l in g.instructions() {
         let i = &l.instruction;
         // Only fixed::verify can discharge alias barriers for the outer
         // frame. The separate callee walker still rejects these events.
         if fixed_trace
             && i.modifier == Some("lock")
-            && matches!(
-                i.mnemonic,
-                "inc" | "dec" | "xadd" | "cmpxchg" | "add" | "sub" | "or" | "and" | "xor"
-            )
+            && (i.locked_bit_update()
+                || matches!(
+                    i.mnemonic,
+                    "inc" | "dec" | "xadd" | "cmpxchg" | "add" | "sub" | "or" | "and" | "xor"
+                ))
             && matches!(
                 i.operands.first(),
                 Some(Memory {
@@ -90,7 +137,49 @@ fn closure_with_tails(
         {
             continue;
         }
-        if relocated && i.repeat_width().is_some() {
+        // EVEX here identifies the encoding. Masking adds a separate
+        // operand and zeroing has its own modifier. The slot verifier
+        // still checks all destinations, addresses and widths.
+        if relocated
+            && matches!(i.modifier, Some("evex" | "evex.store"))
+            && matches!(
+                (i.mnemonic, i.operands.as_slice()),
+                (
+                    "vmovups" | "vmovaps" | "vmovntps" | "vmovntdq" | "vbroadcastss",
+                    [_, _]
+                ) | (
+                    "vmaxps" | "vmaxph" | "vxorps" | "vfmadd132ps" | "vfmadd213ps" | "vfmadd231ps",
+                    [_, _, _]
+                )
+            )
+        {
+            continue;
+        }
+        // A memory XCHG is implicitly locked. Only the outer fixed
+        // relocation checks both register results and the atomic trace.
+        if relocated
+            && i.mnemonic == "xchg"
+            && i.modifier.is_none()
+            && matches!(i.operands.as_slice(),[
+                Memory{base:Some(base),index:None,bits:64,segment:None,address_bits:64,..},
+                Register{name:"rax",bits:64}
+            ] if !matches!(*base,"rsp"|"rbp"|"rax"))
+        {
+            continue;
+        }
+        // Keep terminal fault paths on the existing accumulator-only
+        // proof. The ordinary path retains the exact XCHG instruction.
+        if relocated
+            && fixed_trace
+            && extended_exchange(i)
+            && *trap_free
+                .get_or_insert_with(|| !g.instructions().any(|l| l.instruction.flow == Flow::Trap))
+        {
+            continue;
+        }
+        if relocated
+            && (i.is_bnd_transfer() || i.repeat_width().is_some() || i.scan_width().is_some())
+        {
             continue;
         }
         if let Some(prefix) = i.modifier
@@ -115,7 +204,7 @@ pub(super) struct FrameProof {
     indirect: BTreeMap<u32, Operand>,
 }
 impl FrameProof {
-    fn record(&mut self, b: &cfg::Block, loc: &cfg::Located, delta: i64) -> Option<()> {
+    pub(super) fn record(&mut self, b: &cfg::Block, loc: &cfg::Located, delta: i64) -> Option<()> {
         let i = &loc.instruction;
         if !allocate::valid_call_frame(delta) || loc.rva.checked_add(u32::from(i.len))? != b.end_rva
         {
@@ -330,6 +419,7 @@ pub(super) fn verify(
     fragment: &structural::Fragment,
     reads: &[PairedCallRead],
     frame: &Frame,
+    verified_relocation: bool,
 ) -> Result<()> {
     let mut checked = BTreeSet::new();
     for read in reads {
@@ -378,7 +468,7 @@ pub(super) fn verify(
                 "missing opaque comparison"
             );
             if checked.insert((read.call_rva, read.entry_offset)) {
-                replay(g, f, fragment, frame, read)?;
+                replay(a, g, f, fragment, frame, read)?;
             }
         }
     }
@@ -426,10 +516,30 @@ pub(super) fn verify(
             let direct = original.direct_target();
             if let Some(target) = direct {
                 let target = u32::try_from(target).context("opaque direct target")?;
+                // Relocation already verified a fresh call frame, the SSA
+                // continuation and each mapped instruction. Only an exact
+                // self-call moves with this fragment. The source ledger
+                // still names the original entry and grants no writes.
+                let mapped = if verified_relocation
+                    && equivalence::recursive_call(original, g.range.begin_rva)
+                {
+                    ensure!(
+                        equivalence::recursive_call(&emitted, fragment.begin_rva)
+                            && frame.valid_call_frame()
+                            && next < g.range.end_rva
+                            && f.blocks.contains_key(&next),
+                        "invalid recursive call barrier"
+                    );
+                    fragment.begin_rva
+                } else {
+                    ensure!(
+                        !(g.range.begin_rva..g.range.end_rva).contains(&target),
+                        "changed opaque direct call"
+                    );
+                    target
+                };
                 ensure!(
-                    read.callee_rva == target
-                        && emitted.direct_target() == Some(i64::from(target))
-                        && !(g.range.begin_rva..g.range.end_rva).contains(&target),
+                    read.callee_rva == target && emitted.direct_target() == Some(i64::from(mapped)),
                     "changed opaque direct call"
                 );
             } else {
@@ -525,10 +635,76 @@ pub(super) fn reload(i: &Decoded) -> bool {
         )
 }
 
+// An opaque reload needs a complete preceding store on every path.
+// The frame verifier has already checked the base and save layout.
+// A vector seed must contain the entire qword, including at the high lane.
+fn seed_width(i: &Decoded, frame: &Frame, at: i32) -> Option<u16> {
+    if i.modifier.is_some() || i.flow != Flow::Next {
+        return None;
+    }
+    let [base_mem!(base, disp, bits), src] = i.operands.as_slice() else {
+        return None;
+    };
+    let start = frame.entry_base(base)?.checked_add(*disp)?;
+    let width = match (i.mnemonic, bits, src) {
+        ("mov", 64, Register { bits: 64, .. } | Operand::Immediate { .. }) => 8,
+        ("movups" | "movaps" | "movdqa" | "movdqu", 128, Register { name, bits: 128 })
+            if name.starts_with("xmm") =>
+        {
+            16
+        }
+        _ => return None,
+    };
+    let end = start.checked_add(width)?;
+    (start <= at && at.checked_add(8)? <= end && frame.owns_local(start, end)).then_some(*bits)
+}
+
+// Recognize the first definite qword clear through the first argument.
+// Stop at any other effect beyond the small Win64 save/allocate prefix.
+// AND still reads the old bytes and can fault. Only a returning call
+// witnesses a write, and its output value is never propagated.
+fn clears_first_argument<'a>(prefix: impl Iterator<Item = &'a Decoded>) -> bool {
+    for i in prefix.take(12) {
+        if i.flow != Flow::Next || i.modifier.is_some() {
+            return false;
+        }
+        match (i.mnemonic, i.operands.as_slice()) {
+            (
+                "and",
+                [
+                    base_mem!("rcx", 0, 64),
+                    Operand::Immediate {
+                        raw: 0,
+                        encoded_bits: 8 | 32,
+                        ..
+                    },
+                ],
+            ) => return true,
+            ("mov", [base_mem!("rsp", _, 64), Register { bits: 64, .. }])
+            | ("push", [Register { bits: 64, .. }]) => (),
+            ("sub", _) if allocate::stack_adjustment(i).is_some_and(|d| d < 0) => (),
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn first_argument_slot(i: &Decoded, frame: &Frame, slot: i32) -> bool {
+    i.mnemonic == "lea"
+        && i.modifier.is_none()
+        && i.flow == Flow::Next
+        && matches!(i.operands.as_slice(),[Register{name:"rcx",bits:64},base_mem!(base,disp,0)]
+       if frame.entry_base(base).and_then(|start| start.checked_add(*disp))==Some(slot))
+        && slot
+            .checked_add(8)
+            .is_some_and(|end| frame.owns_local(slot, end))
+}
+
 // Find the last explicit full-slot seed on every route into the consumer.
 // The seed bounds this proof to previously written locals. It is never a
 // forwarding source. Every opaque operation may replace the entire value.
 fn replay(
+    a: &Analyzer<'_>,
     g: &cfg::Graph,
     f: &Function,
     fragment: &structural::Fragment,
@@ -582,15 +758,22 @@ fn replay(
             .ok()
             .context("missing opaque block")?];
         let body = f.blocks.get(&pc).context("missing opaque SSA")?;
-        for loc in b.instructions.iter().rev() {
+        let begin = if pc == g.range.begin_rva {
+            frame.body_start(b)
+        } else {
+            0
+        };
+        for (pos, loc) in b.instructions.iter().enumerate().rev() {
             let i = &loc.instruction;
             if loc.rva == read.call_rva {
                 continue;
             }
-            let seed = i.mnemonic == "mov"
-                && matches!(i.operands.as_slice(),
-                 [base_mem!("rsp",d,64), Register{bits:64,..}] if *d==slot);
-            if !seed && i.flow != Flow::Call {
+            let seed = if pos >= begin {
+                seed_width(i, frame, read.entry_offset)
+            } else {
+                None
+            };
+            if seed.is_none() && i.flow != Flow::Call {
                 continue;
             }
             let off = loc
@@ -624,11 +807,13 @@ fn replay(
                     && operands,
                 "changed opaque instruction"
             );
-            if seed {
+            if let Some(bits) = seed {
+                let mut effects = body.ordered_effects().filter(|(at, _, _)| *at == loc.rva);
+                let mut next = |expected| matches!(effects.next(),Some((_,Some(ir::Type::I64),ir::MemoryEffect::Write{range,..})) if range==expected);
                 ensure!(
-                    body.ordered_effects().any(|(at, ty, e)| at == loc.rva
-                        && ty == Some(ir::Type::I64)
-                        && matches!(e, ir::MemoryEffect::Write { .. })),
+                    (bits == 64 || next(ir::RangeTag::VectorStart))
+                        && next(ir::RangeTag::ProgramVisible)
+                        && effects.next().is_none(),
                     "missing opaque store"
                 );
                 seeded = true;
@@ -658,6 +843,37 @@ fn replay(
                 "unpaired opaque barrier"
             );
             opaque = true;
+            if let Some(target) = target
+                && pos > begin
+                && let arg = &b.instructions[pos - 1]
+                && arg.rva.checked_add(u32::from(arg.instruction.len)) == Some(loc.rva)
+                && first_argument_slot(&arg.instruction, frame, read.entry_offset)
+                && let Ok(helper) = a.at(target)
+                && helper.range.begin_rva == target
+                && let Some(entry) = helper.blocks.first()
+                && entry.begin_rva == target
+                && clears_first_argument(entry.instructions.iter().map(|l| &l.instruction))
+                && callee(a, &helper).is_some()
+            {
+                let off = arg
+                    .rva
+                    .checked_sub(g.range.begin_rva)
+                    .context("missing seed argument")?;
+                let pc = fragment
+                    .begin_rva
+                    .checked_add(off)
+                    .context("seed argument placement")?;
+                let bytes = fragment
+                    .bytes
+                    .get(off as usize..)
+                    .context("missing emitted seed argument")?;
+                ensure!(
+                    volcanica_x64::decode_slot(bytes, pc)? == arg.instruction,
+                    "changed seed argument"
+                );
+                seeded = true;
+                continue 'block;
+            }
         }
         ensure!(pc != g.range.begin_rva, "unseeded opaque path");
         work.extend(parents.get(&pc).context("unseeded opaque root")?);
@@ -665,3 +881,7 @@ fn replay(
     ensure!(seeded && opaque, "missing opaque history");
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/codegen/framed_paired_seed.rs"]
+mod seed_tests;

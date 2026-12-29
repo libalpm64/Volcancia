@@ -2,11 +2,62 @@
 //! Building this index cannot invoke landing checks or depend on compilation order.
 use super::*;
 
+// MSVC C filters call short stack-neutral adapters which permute the
+// argument registers before jumping to the original RDX. This checks only
+// the direct call boundary. The register jump is deliberately opaque.
+fn filter_adapter(mut next: impl FnMut(u32) -> Option<Decoded>, mut pc: u32) -> Option<u32> {
+    let mut target = 2;
+    for _ in 0..5 {
+        let i = next(pc)?;
+        if i.modifier.is_some() || i.len == 0 {
+            return None;
+        }
+        pc = pc.checked_add(i.len.into())?;
+        match (i.flow, i.mnemonic, i.operands.as_slice()) {
+            (Flow::Jump, "jmp", [Operand::Register { name, bits: 64 }])
+                if integer_view(name, 64)?.0 == target =>
+            {
+                return Some(pc);
+            }
+            (
+                Flow::Next,
+                "mov",
+                [
+                    Operand::Register {
+                        name: dst,
+                        bits: width,
+                    },
+                    Operand::Register { name: src, bits },
+                ],
+            ) if width == bits && matches!(*width, 32 | 64) => {
+                let dest = integer_view(dst, *width)?.0;
+                let source = integer_view(src, *bits)?.0;
+                if !matches!(dest, 0..=2 | 8..=11) || !matches!(source, 0..=2 | 8..=11) {
+                    return None;
+                }
+                if source == target && *width == 64 {
+                    target = dest;
+                } else if dest == target {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum GapLayout {
     Packed,
     Single,
     WithTail,
+}
+
+#[derive(Clone, Copy)]
+enum GapTail {
+    SingleLeaf { owner: u32 },
+    RuntimeEntry,
 }
 
 #[derive(Default)]
@@ -48,6 +99,49 @@ pub(super) fn sole_fallthrough(blocks: &[volcanica_core::cfg::Block], at: u32) -
             .is_some_and(|i| i.rva == edge.from_rva && i.instruction.flow == Flow::Next)
 }
 
+// An unwind row can start with a scheduled save between index
+// extension and the table load. Join only the backward slice, keeping
+// both physical blocks and the row boundary in every layout proof.
+pub(super) fn row_dispatch(
+    g: &Graph,
+    b: &volcanica_core::cfg::Block,
+    roots: &BTreeSet<u32>,
+    cases: &BTreeSet<u32>,
+) -> Option<volcanica_core::cfg::Block> {
+    if !roots.contains(&b.begin_rva)
+        || cases.contains(&b.begin_rva)
+        || b.instructions.len() > 32
+        || !sole_fallthrough(&g.blocks, b.begin_rva)
+    {
+        return None;
+    }
+    let idx = g
+        .blocks
+        .binary_search_by_key(&b.begin_rva, |p| p.begin_rva)
+        .ok()?;
+    let prior = &g.blocks[idx.checked_sub(1)?];
+    if prior.end_rva != b.begin_rva
+        || roots.contains(&prior.begin_rva)
+        || cases.contains(&prior.begin_rva)
+        || prior.edges.len() != 1
+        || !matches!(prior.instructions.as_slice(), [ext] if ext.instruction.modifier.is_none()
+            && matches!(ext.instruction.mnemonic, "cdqe" | "movsxd"))
+    {
+        return None;
+    }
+    Some(volcanica_core::cfg::Block {
+        begin_rva: prior.begin_rva,
+        end_rva: b.end_rva,
+        instructions: prior
+            .instructions
+            .iter()
+            .chain(&b.instructions)
+            .cloned()
+            .collect(),
+        edges: b.edges.clone(),
+    })
+}
+
 pub(super) fn covers_table<'a>(
     row: RuntimeFunction,
     proofs: impl Iterator<Item = &'a bounds::Proof>,
@@ -76,6 +170,15 @@ pub(super) fn covers_table<'a>(
         pc = end;
     }
     pc == row.end_rva && pc > row.begin_rva
+}
+
+// Only a RIP-relative qword load into RAX followed by JMP RAX.
+fn register_import_slot(pc: u32, code: &[u8]) -> Option<u32> {
+    let [0x48, 0x8b, 0x05, a, b, c, d, 0xff, 0xe0] = code else {
+        return None;
+    };
+    pc.checked_add(7)?
+        .checked_add_signed(i32::from_le_bytes([*a, *b, *c, *d]))
 }
 
 fn direct_relay(i: &Decoded, dest: u32, gap: std::ops::Range<u32>) -> bool {
@@ -294,21 +397,714 @@ impl Image<'_, '_> {
     // forward branch arm, requiring each target to be an instruction
     // start. A backwards tail must reach a separately checked endpoint.
     pub(super) fn packed_leaf(&self, begin: u32, allow_tail: bool) -> Option<u32> {
-        self.leaf_end(begin, allow_tail, false, None)
+        self.leaf_end(begin, allow_tail, false, None, None)
+    }
+
+    // The caller's personality does not change the bytes between two
+    // independent runtime anchors. Preserve the existing proof preference,
+    // then try the complementary tiling only on a relocated direct call.
+    // Neither proof claims a callee contract or supplies unwind coverage.
+    pub(super) fn relocated_call_landing(
+        &self,
+        owner: u32,
+        target: u32,
+        handler: bool,
+    ) -> Option<LandingEvidence> {
+        let prove = |isolated| {
+            if isolated {
+                self.isolated_call(owner, target)
+            } else {
+                self.packed_call(owner, target)
+            }
+        };
+        prove(handler)
+            .or_else(|| self.padded_call(owner, target))
+            .or_else(|| prove(!handler))
+    }
+
+    // A sequence of aligned ENDBR64 relay slots can precede a CPU
+    // dispatcher. Establish the boundary from a recorded predecessor.
+    // This evidence supplies neither a target ABI nor an unwind record.
+    pub(super) fn dispatcher_call(&self, owner: u32, target: u32) -> Option<LandingEvidence> {
+        let a = self.analyzer;
+        if !target.is_multiple_of(16)
+            || owner == target
+            || !a.matches_code(target, &[0xf3, 0x0f, 0x1e, 0xfa])
+        {
+            return None;
+        }
+        let d = a.discovery().ok()?;
+        let other = d.other_landing(owner, target)?;
+        let index = self.transfers.get_or_init(|| self.transfer_index());
+        let free = |lo: u32, hi: u32| {
+            lo == hi
+                || lo < hi
+                    && !d.gap_edge_in(lo, hi)
+                    && index.0.range(lo..hi).next().is_none()
+                    && matches!(a.referenced_span(lo, hi), Ok(false))
+                    && self.symbols.range(lo..hi).next().is_none()
+                    && !self
+                        .fields
+                        .range(lo.saturating_sub(7)..hi)
+                        .any(|(&r, &w)| r + w > lo)
+                    && (lo..hi).all(|p| {
+                        d.lookup(p).is_none()
+                            && a.map().lookup(p).is_none()
+                            && !a.is_indirect_entry(p)
+                    })
+        };
+        let end = target.checked_add(4)?;
+        let first = self.external_instruction(target, target).ok()?;
+        if first.mnemonic != "endbr64"
+            || first.len != 4
+            || d.lookup(target).is_some()
+            || !free(target + 1, end)
+        {
+            return None;
+        }
+        // Scan at most 512 bytes backward, stopping at the nearest known end.
+        let (mut at, anchor) = (1..=32).find_map(|n| {
+            let pc = target.checked_sub(16 * n)?;
+            if pc < 16 {
+                return None;
+            }
+            Some((pc, self.aligned_end(owner, pc)?))
+        })?;
+        a.rx_code_bytes(anchor, end)?;
+        if a.map()
+            .lookup(anchor - 1)
+            .is_some_and(|r| r.range.begin_rva == owner)
+            || !free(anchor, at)
+            || !self.nop_span(anchor, at)
+        {
+            return None;
+        }
+        let mut slots = BTreeSet::new();
+        while at < target {
+            if self
+                .fields
+                .range(at.saturating_sub(7)..=at)
+                .any(|(&r, &w)| r + w > at)
+                || !a.matches_code(at, &[0xf3, 0x0f, 0x1e, 0xfa])
+                || d.lookup(at).is_some()
+                || a.map().lookup(at).is_some()
+            {
+                return None;
+            }
+            if a.matches_code(at + 4, &[0xe9]) {
+                let jump = self.external_instruction(at, at + 4).ok()?;
+                let dest = u32::try_from(jump.direct_target()?).ok()?;
+                if !direct_relay(&jump, dest, anchor..end)
+                    || !self.nop_span(at + 9, at + 16)
+                    || !free(at + 1, at + 16)
+                {
+                    return None;
+                }
+                // The relay stays in place. Check that its destination is executable
+                // and does not enter the middle of a known function.
+                a.rx_code_bytes(dest, dest.checked_add(1)?)?;
+                if a.map()
+                    .lookup(dest)
+                    .is_some_and(|r| r.range.begin_rva != dest)
+                    || d.lookup(dest).is_some_and(|r| r.range.begin_rva != dest)
+                {
+                    return None;
+                }
+                slots.insert(at);
+                at += 16;
+            } else {
+                if slots.len() < 2 || d.other_landing(owner, at).is_none() {
+                    return None;
+                }
+                let next = self.dispatcher_end(at, target, &slots)?;
+                let aligned = next.checked_next_multiple_of(16)?;
+                if aligned - next > 15
+                    || aligned >= target
+                    || !free(at + 1, aligned)
+                    || !self.nop_span(next, aligned)
+                {
+                    return None;
+                }
+                slots.clear();
+                at = aligned;
+            }
+        }
+        if at != target || slots.len() < 2 {
+            return None;
+        }
+        Some(LandingEvidence {
+            target,
+            length: first.len,
+            padding_start: target - 7,
+            corroborating_edge: Some(other),
+            forwarding_end: None,
+        })
+    }
+
+    // Each conditional skips one complete stack release and tail jump.
+    // The last arm initializes the feature word and retries at a decoded
+    // instruction in the first test. Never follow an indirect transfer.
+    fn dispatcher_end(&self, entry: u32, limit: u32, slots: &BTreeSet<u32>) -> Option<u32> {
+        let a = self.analyzer;
+        if !a.matches_code(entry + 4, &[0x48, 0x83, 0xec, 8]) {
+            return None;
+        }
+        let mut first = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        let mut pc = entry + 8;
+        while pc < limit {
+            let i = self.external_instruction(entry, pc).ok()?;
+            if i.modifier.is_some() || i.len == 0 {
+                return None;
+            }
+            let end = pc.checked_add(i.len.into())?;
+            match i.flow {
+                Flow::Next
+                    if preserves_frame(&i)
+                        && matches!(i.mnemonic, "mov" | "and" | "test" | "cmp") =>
+                {
+                    if used.is_empty() {
+                        first.insert(pc);
+                    }
+                    pc = end;
+                }
+                Flow::Conditional if a.matches_code(end, &[0x48, 0x83, 0xc4, 8]) => {
+                    let jump = self.external_instruction(entry, end + 4).ok()?;
+                    let dest = u32::try_from(jump.direct_target()?).ok()?;
+                    pc = (end + 4).checked_add(jump.len.into())?;
+                    if pc > limit
+                        || i.direct_target() != Some(i64::from(pc))
+                        || !slots.contains(&dest)
+                        || !used.insert(dest)
+                        || !direct_relay(&jump, dest, entry..limit)
+                    {
+                        return None;
+                    }
+                }
+                Flow::Call if &used == slots => {
+                    let init = u32::try_from(i.direct_target()?).ok()?;
+                    if !self.known_endpoint(init) || (entry..limit).contains(&init) {
+                        return None;
+                    }
+                    let back = self.external_instruction(entry, end).ok()?;
+                    if back.mnemonic != "jmp"
+                        || back.flow != Flow::Jump
+                        || back.modifier.is_some()
+                        || !first.contains(&u32::try_from(back.direct_target()?).ok()?)
+                    {
+                        return None;
+                    }
+                    return end.checked_add(back.len.into()).filter(|&pc| pc <= limit);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    // A complete, frame-neutral leaf can close the proof before the next
+    // runtime row. Do not infer an ABI, publish an entry, or use this
+    // evidence for a jump. The direct call keeps its original target.
+    pub(super) fn closed_leaf_call(&self, owner: u32, target: u32) -> Option<LandingEvidence> {
+        self.closed_leaf_landing(owner, target, None)
+    }
+
+    pub(super) fn closed_leaf_landing(
+        &self,
+        owner: u32,
+        target: u32,
+        c_filter: Option<&Graph>,
+    ) -> Option<LandingEvidence> {
+        if target == owner {
+            return None;
+        }
+        let a = self.analyzer;
+        let d = a.discovery().ok()?;
+        if d.lookup(target).is_some() || a.map().lookup(target).is_some() {
+            return None;
+        }
+        let first = self.boundary_instruction(target, target, true).ok()?;
+        if matches!(first.mnemonic, "nop" | "int3") {
+            return None;
+        }
+        let transfers = self.transfers.get_or_init(|| self.transfer_index());
+        let clear = |lo: u32, hi: u32| {
+            lo == hi
+                || (lo < hi
+                    && !d.gap_edge_in(lo, hi)
+                    && transfers.0.range(lo..hi).next().is_none()
+                    && matches!(a.referenced_span(lo, hi), Ok(false))
+                    && self.symbols.range(lo..hi).next().is_none()
+                    && !self
+                        .fields
+                        .range(lo.saturating_sub(7)..hi)
+                        .any(|(&p, &w)| p + w > lo)
+                    && (lo..hi).all(|p| {
+                        d.lookup(p).is_none()
+                            && a.map().lookup(p).is_none()
+                            && !a.is_indirect_entry(p)
+                    }))
+        };
+        let rows = &a.map().functions;
+        let n = rows.partition_point(|f| f.range.begin_rva < target);
+        let left = rows.get(n.checked_sub(1)?)?;
+        let anchor = left.range.end_rva;
+        if anchor > target || left.unwind.is_none() || self.findings.contains(&left.range.begin_rva)
+        {
+            return None;
+        }
+        let limit = rows.get(n).map_or(u32::MAX, |r| r.range.begin_rva);
+        let gap = Some((anchor, limit));
+        let leaf = |pc: u32| {
+            self.leaf_end(pc, false, false, None, gap).or_else(|| {
+                if c_filter.is_none()
+                    || !pc.is_multiple_of(4)
+                    || rows.get(n)?.unwind.is_none()
+                    || self.findings.contains(&limit)
+                {
+                    return None;
+                }
+                let end = filter_adapter(|at| self.boundary_instruction(pc, at, true).ok(), pc)?;
+                let stop = end.checked_add(1)?;
+                if stop > limit
+                    || !clear(end, stop)
+                    || !a.rx_code_bytes(pc, stop)?.ends_with(&[0xcc])
+                {
+                    return None;
+                }
+                Some(end)
+            })
+        };
+        // A one-instruction dispatch stub can occupy the entire gap
+        // between two runtime rows. Its target is still opaque. Only the
+        // incoming direct call's original destination is being certified.
+        let isolated_dispatch = first.flow == Flow::Jump
+            && first.mnemonic == "jmp"
+            && first.modifier.is_none()
+            && matches!(
+                first.operands.as_slice(),
+                [Operand::Memory {
+                    base: Some("rcx" | "rdx" | "r8" | "r9"),
+                    index: None,
+                    address_bits: 64,
+                    segment: None,
+                    bits: 64,
+                    ..
+                }]
+            );
+        let end = if isolated_dispatch {
+            let stop = target.checked_add(u32::from(first.len))?;
+            if left.range.begin_rva == owner
+                || rows.get(n)?.unwind.is_none()
+                || self.findings.contains(&limit)
+                || target - anchor > 15
+                || limit.checked_sub(stop)? > 15
+                || !clear(anchor, target)
+                || !clear(stop, limit)
+            {
+                return None;
+            }
+            let all = a.rx_code_bytes(anchor, limit)?;
+            if !all[..(target - anchor) as usize]
+                .iter()
+                .chain(&all[(stop - anchor) as usize..])
+                .all(|&b| b == 0xcc)
+            {
+                return None;
+            }
+            stop
+        } else {
+            leaf(target)?
+        };
+        if end > limit || !clear(target + 1, end) {
+            return None;
+        }
+        a.rx_code_bytes(target, end)?;
+        let edge = d
+            .other_landing(owner, target)
+            .or_else(|| transfers.other(owner, target));
+        // The runtime can pack a status reader immediately after a second
+        // leaf without aligning it. Require an independent transfer and
+        // decode the preceding leaf from the exact runtime boundary.
+        if !target.is_multiple_of(4)
+            && (first.mnemonic != "stmxcsr"
+                || edge.is_none()
+                || anchor >= target
+                || !anchor.is_multiple_of(4)
+                || left.range.begin_rva == owner
+                || self.leaf_end(anchor, false, false, None, gap) != Some(target))
+        {
+            return None;
+        }
+        // A sub-aligned entry immediately adjacent to a runtime row
+        // still needs independent corroboration. Without a second
+        // owner, require a complete interval between two valid rows.
+        if target == anchor && !target.is_multiple_of(16) && edge.is_none() {
+            let right = rows.get(n)?;
+            if left.range.begin_rva == owner
+                || right.unwind.is_none()
+                || self.findings.contains(&limit)
+                || limit.checked_sub(end)? > 31
+                || !clear(end, limit)
+                || !a.rx_code_bytes(target, limit)?[(end - target) as usize..]
+                    .iter()
+                    .all(|&b| b == 0xcc)
+            {
+                return None;
+            }
+        }
+        let prefix = || {
+            if target - anchor > 4096 {
+                return None;
+            }
+            a.rx_code_bytes(anchor, end)?;
+            // An adjacent caller cannot corroborate itself. Require an
+            // independently decoded return at its exact recorded end.
+            if left.range.begin_rva == owner {
+                // Only the checked C graph includes every landing pad.
+                // A plain survey may leave handler-only paths undecoded.
+                let normal;
+                let g = if let Some(graph) = c_filter {
+                    if graph.range.begin_rva != owner || graph.range.end_rva != anchor {
+                        return None;
+                    }
+                    graph
+                } else {
+                    normal = a.survey_graph(owner).ok()?;
+                    &normal
+                };
+                if !g.issues.is_empty()
+                    || !g.unvisited.is_empty()
+                    || !g.blocks.iter().any(|b| {
+                        b.end_rva == anchor
+                            && b.instructions.last().is_some_and(|l| {
+                                l.instruction.flow == Flow::Return
+                                    && l.instruction.mnemonic == "ret"
+                                    && l.instruction.operands.is_empty()
+                            })
+                    })
+                {
+                    return None;
+                }
+            }
+            let mut pc = anchor;
+            for _ in 0..64 {
+                let padding = pc;
+                while pc < target && pc - padding < 31 {
+                    if a.matches_code(pc, &[0xcc]) {
+                        pc += 1;
+                        continue;
+                    }
+                    let i = decode_typed(a.code_bytes(pc, target).ok()?, pc).ok()?;
+                    if i.mnemonic != "nop"
+                        || i.flow != Flow::Next
+                        || i.modifier.is_some()
+                        || i.len == 0
+                    {
+                        break;
+                    }
+                    pc = pc.checked_add(i.len.into())?;
+                }
+                if pc - padding > 31 || !clear(padding, pc) {
+                    return None;
+                }
+                if pc == target {
+                    return Some(padding);
+                }
+                if !pc.is_multiple_of(4) || pc >= target {
+                    return None;
+                }
+                // A discovered predecessor is not padding. Verify its
+                // independent entry and complete extent, then resume the
+                // walk at its recorded end. No other entry may overlap it.
+                if let Some(c) = d.lookup(pc) {
+                    let next = c.range.end_rva;
+                    // At the exact runtime boundary we can independently
+                    // decode the predecessor from scratch. Require the
+                    // discovery walk and the leaf walk to agree on its end.
+                    let prior = a.survey_graph(pc).ok()?;
+                    if c.range.begin_rva != pc
+                        || next <= pc
+                        || next > target
+                        || pc == owner
+                        || !(self.preceding_end(owner, next)
+                            || (pc == anchor
+                                && prior.issues.is_empty()
+                                && prior.range.end_rva == next
+                                && leaf(pc) == Some(next)))
+                        || transfers.conflicts(pc, pc, next)
+                        || self.symbols.range(pc + 1..next).next().is_some()
+                        || (pc + 1..next).any(|v| a.is_indirect_entry(v))
+                        || d.gap_edge_in(pc + 1, next)
+                        || (next > pc + 1 && a.referenced_span(pc + 1, next).ok()?)
+                        || !prior.unvisited.is_empty()
+                    {
+                        return None;
+                    }
+                    pc = next;
+                    continue;
+                }
+                let next = leaf(pc)?;
+                if next > target || !clear(pc + 1, next) {
+                    return None;
+                }
+                pc = next;
+            }
+            None
+        };
+        // XFG places a type identifier immediately before a guarded
+        // entry. Keep those bytes opaque. Require a second caller and
+        // close both sides of the leaf against verified runtime rows.
+        let guarded = || {
+            let header = target.checked_sub(8)?;
+            if !target.is_multiple_of(16)
+                || edge.is_none()
+                || header.checked_sub(anchor)? > 15
+                || limit.checked_sub(end)? > 15
+                || left.range.begin_rva == owner
+                || rows.get(n)?.unwind.is_none()
+                || self.findings.contains(&limit)
+                || !a.has_xfg_prefix(target)
+                || !clear(anchor, target)
+                || !clear(end, limit)
+            {
+                return None;
+            }
+            let bytes = a.rx_code_bytes(anchor, limit)?;
+            if !bytes[..(header - anchor) as usize]
+                .iter()
+                .chain(&bytes[(end - anchor) as usize..])
+                .all(|&b| b == 0xcc)
+            {
+                return None;
+            }
+            Some(target)
+        };
+        // An independently discovered predecessor can also supply
+        // the left boundary, even when there are several intervening
+        // functions after the last runtime row. Do not use the caller to
+        // prove either endpoint.
+        let adjacent = || {
+            edge?;
+            let prev = d.lookup(target.checked_sub(1)?)?.range;
+            (prev.begin_rva >= anchor
+                && prev.end_rva == target
+                && prev.begin_rva != owner
+                && self.preceding_end(owner, target)
+                && a.rx_code_bytes(prev.begin_rva, end).is_some())
+            .then_some(target)
+        };
+        let padding_start = prefix().or_else(guarded).or_else(adjacent).or_else(|| {
+            // No x64 instruction is longer than 15 bytes. Check every
+            // possible overlapping start, including prefixes, before
+            // relying on the last trap as a synchronization point.
+            let start = target.checked_sub(15)?;
+            if !target.is_multiple_of(16) || start < anchor || !clear(start, target) {
+                return None;
+            }
+            let window = a.rx_code_bytes(start, target)?;
+            let run = window.iter().rev().take_while(|&&v| v == 0xcc).count();
+            if run == 0 || !window[..window.len() - run].ends_with(&[0xc3]) && run != window.len() {
+                return None;
+            }
+            for i in 0..window.len() - run {
+                let ins = volcanica_x64::decode_slot(&window[i..], start + i as u32).ok()?;
+                if ins.len == 0 || i + usize::from(ins.len) >= window.len() {
+                    return None;
+                }
+            }
+            Some(target - run as u32)
+        })?;
+        Some(LandingEvidence {
+            target,
+            length: first.len,
+            padding_start,
+            corroborating_edge: edge,
+            forwarding_end: None,
+        })
     }
 
     // Require a complete tiling between two recorded ranges. A call can
     // name a leaf start, never its padding or an interior instruction.
     pub(super) fn packed_call(&self, owner: u32, target: u32) -> Option<LandingEvidence> {
         self.packed_interval(owner, target, None, GapLayout::Packed)
+            .or_else(|| self.section_leaf(owner, target))
             .or_else(|| {
                 let dest = self.analyzer.forwarding_end(target).ok()?;
                 if dest == target || dest == owner {
                     return None;
                 }
-                self.packed_interval(owner, dest, None, GapLayout::Packed)?;
+                // The relay still needs a packed interval of its own. The
+                // independent destination may also fill a second gap alone,
+                // with no tail transfers or further forwarding. direct_relay
+                // below rejects a destination inside the source interval.
+                self.packed_interval(owner, dest, None, GapLayout::Packed)
+                    .or_else(|| self.packed_interval(owner, dest, None, GapLayout::Single))?;
                 self.packed_interval(owner, target, Some(dest), GapLayout::Packed)
             })
+    }
+
+    // A section start is an independent left boundary only when a
+    // different owner also targets it. Decode every forward branch arm
+    // up to RET and require exact trap padding up to the next alignment.
+    fn section_leaf(&self, owner: u32, target: u32) -> Option<LandingEvidence> {
+        let a = self.analyzer;
+        let section = a.map().headers.section(target)?;
+        if !section.executable || section.rva != target || !target.is_multiple_of(16) {
+            return None;
+        }
+        let disc = a.discovery().ok()?;
+        let edge = disc.other_landing(owner, target)?;
+        let end = self.packed_leaf(target, false)?;
+        let limit = end.checked_next_multiple_of(16)?;
+        let index = self.transfers.get_or_init(|| self.transfer_index());
+        if limit == end
+            || disc.gap_edge_in(target + 1, limit)
+            || index.conflicts(target, target, limit)
+            || a.referenced_span(target + 1, limit).ok()?
+            || self.symbols.range(target + 1..limit).next().is_some()
+            || self
+                .fields
+                .range(end.saturating_sub(7)..limit)
+                .any(|(&p, &w)| p + w > end)
+            || (end..limit).any(|p| {
+                a.map().lookup(p).is_some()
+                    || disc.lookup(p).is_some()
+                    || !a.matches_code(p, &[0xcc])
+            })
+        {
+            return None;
+        }
+        Some(LandingEvidence {
+            target,
+            length: self.external_instruction(target, target).ok()?.len,
+            padding_start: target,
+            corroborating_edge: Some(edge),
+            forwarding_end: None,
+        })
+    }
+
+    // A register tail through an IAT entry may be preceded by a sign
+    // extension of the second argument. Leave the call pointing to the
+    // adapter. The enclosing interval also rules out alternate entries
+    // and relocations, including within the decoded NOP padding.
+    fn packed_import(&self, begin: u32) -> Option<u32> {
+        let a = self.analyzer;
+        let mut pc = begin;
+        if a.matches_code(pc, &[0x48, 0x63, 0xd2]) {
+            let i = self.external_instruction(begin, pc).ok()?;
+            if i.len != 3 || i.flow != Flow::Next {
+                return None;
+            }
+            pc = pc.checked_add(i.len.into())?;
+        }
+        let load = self.external_instruction(begin, pc).ok()?;
+        let next = pc.checked_add(load.len.into())?;
+        let jump = self.external_instruction(begin, next).ok()?;
+        let end = next.checked_add(jump.len.into())?;
+        let slot = register_import_slot(pc, a.code_bytes(pc, end).ok()?)?;
+        let aligned = end.checked_next_multiple_of(16)?;
+        let disc = a.discovery().ok()?;
+        (load.flow == Flow::Next
+            && load.len == 7
+            && jump.flow == Flow::Jump
+            && a.imports().contains_key(&slot)
+            && self.nop_span(end, aligned)
+            && self.symbols.range(end..aligned).next().is_none()
+            && (end..aligned).all(|p| disc.lookup(p).is_none())
+            && !self
+                .fields
+                .range(end.saturating_sub(7)..aligned)
+                .any(|(&p, &w)| p + w > end))
+        .then_some(aligned)
+    }
+
+    // Short argument adapters are frameless. Only certify a boundary,
+    // never resolve an indirect callee or infer a summary for its target.
+    // The surrounding packed_interval checks the entire gap, including
+    // interior entries, padding and both runtime anchors.
+    fn argument_adapter(&self, start: u32) -> Option<u32> {
+        use Operand::*;
+        let mut pc = start;
+        let mut defined = BTreeSet::new();
+        for _ in 0..8 {
+            let i = self.external_instruction(start, pc).ok()?;
+            if i.modifier.is_some() || i.len == 0 {
+                return None;
+            }
+            let end = pc.checked_add(i.len.into())?;
+            match (i.flow, i.mnemonic, i.operands.as_slice()) {
+                (
+                    Flow::Next,
+                    "mov",
+                    [
+                        Register { name, bits: 32 },
+                        Immediate {
+                            encoded_bits: 32, ..
+                        },
+                    ],
+                ) if matches!(*name, "edx" | "r8d" | "r9d") => {
+                    defined.insert(*name);
+                }
+                (
+                    Flow::Next,
+                    "xor",
+                    [
+                        Register { name, bits: 32 },
+                        Register {
+                            name: src,
+                            bits: 32,
+                        },
+                    ],
+                ) if name == src && matches!(*name, "edx" | "r8d" | "r9d") => {
+                    defined.insert(*name);
+                }
+                (
+                    Flow::Next,
+                    "lea",
+                    [
+                        Register { name, bits: 32 },
+                        Memory {
+                            base: Some(base),
+                            index: None,
+                            segment: None,
+                            address_bits: 64,
+                            bits: 0,
+                            ..
+                        },
+                    ],
+                ) if matches!(*name, "edx" | "r8d" | "r9d")
+                    && defined.contains(match *base {
+                        "rdx" => "edx",
+                        "r8" => "r8d",
+                        "r9" => "r9d",
+                        _ => return None,
+                    }) =>
+                {
+                    defined.insert(*name);
+                }
+                (
+                    Flow::Jump,
+                    "jmp",
+                    [
+                        Memory {
+                            base: Some("rcx"),
+                            index: None,
+                            segment: None,
+                            address_bits: 64,
+                            bits: 64,
+                            displacement,
+                            ..
+                        },
+                    ],
+                ) if defined.len() == 3 && *displacement >= 0 && *displacement % 8 == 0 => {
+                    return Some(end);
+                }
+                _ => return None,
+            }
+            pc = end;
+        }
+        None
     }
 
     // A sole direct caller cannot corroborate its own landing. Instead
@@ -385,8 +1181,15 @@ impl Image<'_, '_> {
                     pc,
                     false,
                     layout == GapLayout::Packed,
-                    (layout == GapLayout::WithTail).then_some((owner, limit)),
-                )?
+                    (layout == GapLayout::WithTail)
+                        .then_some((GapTail::SingleLeaf { owner }, limit)),
+                    None,
+                )
+                .or_else(|| {
+                    (layout == GapLayout::Packed)
+                        .then(|| self.argument_adapter(pc).or_else(|| self.packed_import(pc)))
+                        .flatten()
+                })?
             };
             if end <= pc
                 || end > limit
@@ -418,21 +1221,111 @@ impl Image<'_, '_> {
         })
     }
 
+    // Start at the recorded boundary, or at the start of the target's
+    // own padding after verifying a complete packed interval. The target
+    // must itself be a closed leaf in either case. No tail recursion.
+    fn external_leaf_tail(&self, source: u32, target: u32) -> Option<()> {
+        let a = self.analyzer;
+        let d = a.discovery().ok()?;
+        let rows = &a.map().functions;
+        let n = rows.partition_point(|r| r.range.begin_rva < target);
+        let prev = rows.get(n.checked_sub(1)?)?;
+        let pad = if target.checked_sub(prev.range.end_rva)? > 15 {
+            self.packed_interval(source, target, None, GapLayout::Packed)?
+                .padding_start
+        } else {
+            prev.range.end_rva
+        };
+        if !target.is_multiple_of(4)
+            || target.checked_sub(pad)? > 15
+            || prev.unwind.is_none()
+            || self.findings.contains(&prev.range.begin_rva)
+        {
+            return None;
+        }
+        // A dispatcher may end individual arms at later runtime entries.
+        // Keep the whole dispatcher in this gap. The extra hop cannot
+        // recursively certify another unrecorded leaf.
+        let end = self.packed_leaf(target, false).or_else(|| {
+            let limit = rows.get(n)?.range.begin_rva;
+            let end = self.leaf_end(
+                target,
+                false,
+                false,
+                Some((GapTail::RuntimeEntry, limit)),
+                None,
+            )?;
+            (end <= limit).then_some(end)
+        })?;
+        let transfers = self.transfers.get_or_init(|| self.transfer_index());
+        if !a.rx_code_bytes(pad, end)?[..(target - pad) as usize]
+            .iter()
+            .all(|&b| b == 0xcc)
+            || (pad < target && a.referenced_span(pad, target).ok()?)
+            || (target + 1 < end && a.referenced_span(target + 1, end).ok()?)
+            || d.gap_edge_in(pad, target)
+            || d.gap_edge_in(target + 1, end)
+            || self.symbols.range(pad..end).next().is_some()
+            || self
+                .fields
+                .range(pad.saturating_sub(7)..end)
+                .any(|(&r, &w)| r + w > pad)
+            || (pad..end)
+                .any(|pc| d.lookup(pc).is_some() || (pc != target && a.is_indirect_entry(pc)))
+            || transfers.conflicts(pad, target, end)
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    // A bottom-tested loop may place its body after a jump or RET, with the
+    // first edge to it coming from the later test. That test must already
+    // have a witnessed predecessor. Recheck every instruction and the
+    // backward edge in the ordinary leaf walk before accepting the range.
+    fn loop_body_before_test(&self, begin: u32, body: u32, test: u32) -> Option<()> {
+        if test <= body {
+            return None;
+        }
+        let mut pc = test;
+        for _ in 0..8 {
+            let i = self.boundary_instruction(begin, pc, true).ok()?;
+            if i.len == 0 || i.modifier.is_some() {
+                return None;
+            }
+            if i.flow == Flow::Conditional {
+                return (i.direct_target() == Some(i64::from(body))).then_some(());
+            }
+            if i.flow != Flow::Next {
+                return None;
+            }
+            pc = pc.checked_add(i.len.into())?;
+        }
+        None
+    }
+
     fn leaf_end(
         &self,
         begin: u32,
         allow_tail: bool,
         relocated: bool,
-        forward: Option<(u32, u32)>,
+        forward: Option<(GapTail, u32)>,
+        closed_gap: Option<(u32, u32)>,
     ) -> Option<u32> {
         let a = self.analyzer;
         let disc = a.discovery().ok()?;
         let transfers = self.transfers.get_or_init(|| self.transfer_index());
         let mut pc = begin;
         let mut pending = BTreeSet::new();
+        let mut starts = Vec::new();
         for _ in 0..96 {
+            if closed_gap.is_some() {
+                starts.push(pc);
+            }
             pending.remove(&pc);
-            let i = self.external_instruction(begin, pc).ok()?;
+            let i = self
+                .boundary_instruction(begin, pc, closed_gap.is_some())
+                .ok()?;
             let end = pc.checked_add(i.len.into())?;
             if i.len == 0
                 || pending.first().is_some_and(|&v| v < end)
@@ -489,7 +1382,38 @@ impl Image<'_, '_> {
                                 ..
                             })
                         );
+                    // Establish instruction boundaries only. MXCSR loads,
+                    // stores and read-modify-writes stay in the four home
+                    // slots. CR8 reads may only overwrite a volatile GPR.
+                    let status = closed_gap.is_some()
+                        && match (i.mnemonic, i.operands.as_slice()) {
+                            (
+                                "and" | "or" | "xor",
+                                [
+                                    Operand::Memory { bits: 32, .. },
+                                    Operand::Register { bits: 32, .. },
+                                ],
+                            ) => home,
+                            ("stmxcsr" | "ldmxcsr", [Operand::Memory { bits: 32, .. }]) => home,
+                            // PCMPISTRI writes only flags and ECX. No frame
+                            // operand or dataflow summary is admitted here.
+                            ("pcmpistri", _) => !home,
+                            (
+                                "read_cr8",
+                                [
+                                    Operand::Register {
+                                        name: "rax" | "rcx" | "rdx" | "r8" | "r9" | "r10" | "r11",
+                                        bits: 64,
+                                    },
+                                ],
+                            ) => true,
+                            _ => false,
+                        };
+                    if matches!(i.mnemonic, "ldmxcsr" | "stmxcsr" | "read_cr8") && !status {
+                        return None;
+                    }
                     if !(store
+                        || status
                         || scalar
                         || preserves_frame(&i)
                         || volcanica_core::cfg::region_step(&i))
@@ -498,7 +1422,7 @@ impl Image<'_, '_> {
                     }
                 }
                 Flow::Jump
-                    if relocated
+                    if (relocated || closed_gap.is_some())
                         && pending.is_empty()
                         && i.mnemonic == "jmp"
                         && i.direct_target().is_none() =>
@@ -528,15 +1452,66 @@ impl Image<'_, '_> {
                     {
                         return Some(end);
                     }
-                    if let Some((owner, limit)) = forward
+                    if let Some((start, limit)) = closed_gap
+                        && i.flow == Flow::Jump
+                        && i.mnemonic == "jmp"
+                        && !(start..limit).contains(&dst)
+                    {
+                        // This arm may end in a tail call while other arms
+                        // continue. Never let this edge prove its own target.
+                        if !self.known_endpoint(dst)
+                            && self.external_leaf_tail(begin, dst).is_none()
+                        {
+                            // A stack-neutral adapter may tail-jump through a
+                            // separate linker relay. Require exactly one
+                            // checked hop to an independent endpoint outside
+                            // this gap, never feed the relay back into leaf_end.
+                            let relay = a.forwarding_end(dst).ok()?;
+                            let next = dst.checked_add(5)?;
+                            if relay == dst
+                                || !direct_relay(
+                                    &self.external_instruction(dst, dst).ok()?,
+                                    relay,
+                                    start..limit,
+                                )
+                                || !self.known_endpoint(relay)
+                                || transfers.conflicts(dst, dst, next)
+                                || a.rx_code_bytes(dst, next).is_none()
+                            {
+                                return None;
+                            }
+                        }
+                    } else if let Some((tail, limit)) = forward
                         && dst >= limit
                     {
-                        if !isolated_tail(&i, limit, end, &pending) {
-                            return None;
+                        match tail {
+                            GapTail::SingleLeaf { owner } => {
+                                if !isolated_tail(&i, limit, end, &pending) {
+                                    return None;
+                                }
+                                self.packed_interval(owner, dst, None, GapLayout::Single)?;
+                            }
+                            GapTail::RuntimeEntry => {
+                                let dest = a.map().lookup(dst)?;
+                                if dest.range.begin_rva != dst
+                                    || dest.unwind.is_none()
+                                    || self.findings.contains(&dst)
+                                {
+                                    return None;
+                                }
+                            }
                         }
-                        self.packed_interval(owner, dst, None, GapLayout::Single)?;
                     } else if dst >= end && dst - begin < 512 {
                         pending.insert(dst);
+                    } else if (i.flow == Flow::Conditional
+                        || i.flow == Flow::Jump
+                            && dst < pc
+                            && (pending.is_empty() || pending.contains(&end)))
+                        && starts.binary_search(&dst).is_ok()
+                    {
+                        // A back edge must hit a decoded instruction. If
+                        // any arms remain after an unconditional jump, a
+                        // forward branch must reach the next byte.
                     } else if i.flow != Flow::Jump
                         || !allow_tail
                         || (begin..end).contains(&dst)
@@ -549,18 +1524,31 @@ impl Image<'_, '_> {
                         return Some(end);
                     }
                     if i.flow == Flow::Jump && !pending.contains(&end) {
-                        return None;
+                        closed_gap?;
+                        if pending.first().copied() != Some(dst) {
+                            return None;
+                        }
+                        self.loop_body_before_test(begin, end, dst)?;
                     }
+                }
+                // A fast-fail interrupt ends this arm. This only
+                // establishes the original direct-call boundary.
+                Flow::Trap
+                    if closed_gap.is_some() && pending.is_empty() && terminal::fast_fail(&i) =>
+                {
+                    return Some(end);
                 }
                 Flow::Return
                     if i.mnemonic == "ret"
-                        && (i.operands.is_empty() || (relocated && zero_pop_return(&i))) =>
+                        && (i.operands.is_empty()
+                            || ((relocated || closed_gap.is_some()) && zero_pop_return(&i))) =>
                 {
                     if pending.is_empty() {
                         return Some(end);
                     }
                     if !pending.contains(&end) {
-                        return None;
+                        closed_gap?;
+                        self.loop_body_before_test(begin, end, *pending.first()?)?;
                     }
                 }
                 _ => return None,
@@ -611,8 +1599,115 @@ impl Image<'_, '_> {
         pc == end
     }
 
-    // A 15-byte window covers every possible instruction overlapping the
-    // call target. Check all possible starts, including the middle of a NOP.
+    // A 15-byte trap run establishes a boundary before a sequence of
+    // whole NOPs. Decode forward only from this anchor. The caller checks
+    // the entire span for alternate entries, references and relocations.
+    fn trap_aligned_nops(&self, pc: u32) -> Option<u32> {
+        for size in 1..=15 {
+            let anchor = pc.checked_sub(size)?;
+            let start = anchor.checked_sub(15)?;
+            if self.analyzer.matches_code(start, &[0xcc; 15]) && self.nop_span(anchor, pc) {
+                return Some(start);
+            }
+        }
+        None
+    }
+
+    // The separately verified GS tail jump proves this exact comparison
+    // entry, including its RET 0 and failure path. Never infer a signature.
+    pub(super) fn native_cookie_landing(
+        &self,
+        owner: u32,
+        pc: u32,
+        table: Option<&ExceptionTable>,
+    ) -> Option<LandingEvidence> {
+        let a = self.analyzer;
+        if !a.matches_code(pc, &[0x48, 0x3b, 0x0d]) {
+            return None;
+        }
+        let end = pc.checked_add(32)?;
+        let d = a.discovery().ok()?;
+        let c = table.and_then(ExceptionTable::c_cookie);
+        a.native_cookie_entry(owner, pc, c).ok()?;
+        if d.gap_edge_in(pc + 1, end)
+            || (pc..end).any(|p| d.lookup(p).is_some())
+            || a.referenced_span(pc + 1, end).ok()?
+            || self.symbols.range(pc + 1..end).next().is_some()
+            || self
+                .transfers
+                .get_or_init(|| self.transfer_index())
+                .conflicts(pc, pc, end)
+        {
+            return None;
+        }
+        Some(LandingEvidence {
+            target: pc,
+            padding_start: pc,
+            length: self.external_instruction(pc, pc).ok()?.len,
+            corroborating_edge: d.other_landing(owner, pc),
+            forwarding_end: None,
+        })
+    }
+
+    // Some handwritten Win64 adapters save both nonvolatile argument
+    // registers in home space before the recorded range repurposes them.
+    // Require another owner and the exact fallthrough boundary. This
+    // certifies only the original call target, never a callee summary.
+    fn argument_save_prefix(&self, owner: u32, pc: u32, window: &[u8]) -> Option<u32> {
+        let a = self.analyzer;
+        let d = a.discovery().ok()?;
+        d.other_landing(owner, pc)?;
+        let padding = window.iter().rev().take_while(|&&b| b == 0x90).count();
+        if padding == 0 {
+            return None;
+        }
+        let mut at = pc;
+        for expected in [
+            &[0x48, 0x89, 0x7c, 0x24, 8][..], // mov [rsp+8], rdi
+            &[0x48, 0x89, 0x74, 0x24, 16],    // mov [rsp+16], rsi
+            &[0x48, 0x89, 0xe0],              // mov rax, rsp
+        ] {
+            let i = self.external_instruction(pc, at).ok()?;
+            let end = at.checked_add(i.len.into())?;
+            if i.flow != Flow::Next || a.code_bytes(at, end).ok()? != expected {
+                return None;
+            }
+            at = end;
+        }
+        let row = a.map().lookup(at)?;
+        let unwind = row.unwind.as_ref()?;
+        let remap = [0x48, 0x89, 0xcf, 0x48, 0x89, 0xd6]; // rdi=rcx, rsi=rdx
+        let limit = at.checked_add(remap.len() as u32)?;
+        if row.range.begin_rva != at
+            || at == owner
+            || limit > row.range.end_rva
+            || self.findings.contains(&at)
+            || unwind.chain.is_some()
+            || unwind.prologue_size != 0
+            || !unwind.codes.is_empty()
+            || !a.matches_code(at, &remap)
+            || d.gap_edge_in(pc + 1, limit)
+            || a.referenced_span(pc + 1, at).ok()?
+            || a.referenced_span(at + 1, limit).ok()?
+            || (pc..at).any(|p| d.lookup(p).is_some())
+            || self.symbols.range(at + 1..limit).next().is_some()
+            || self
+                .transfers
+                .get_or_init(|| self.transfer_index())
+                .conflicts(pc, pc, limit)
+            || self
+                .fields
+                .range(at.saturating_sub(7)..limit)
+                .any(|(&p, &n)| p + n > at)
+        {
+            return None;
+        }
+        pc.checked_sub(padding as u32)
+    }
+
+    // Check every overlapping instruction start, or prove a preceding
+    // synchronization point followed by a completely tiled NOP sequence.
+    // A split save prefix instead requires two owners and a runtime anchor.
     pub(super) fn padded_call(&self, owner: u32, pc: u32) -> Option<LandingEvidence> {
         if !pc.is_multiple_of(16) {
             return None;
@@ -620,9 +1715,12 @@ impl Image<'_, '_> {
         let first = pc.checked_sub(15)?;
         let a = self.analyzer;
         let window = a.code_bytes(first, pc).ok()?;
-        if !synchronized_padding(window, first) {
-            return None;
-        }
+        let first = if synchronized_padding(window, first) {
+            first
+        } else {
+            self.trap_aligned_nops(pc)
+                .or_else(|| self.argument_save_prefix(owner, pc, window))?
+        };
         let inst = self.external_instruction(pc, pc).ok()?;
         let end = pc.checked_add(inst.len.into())?;
         let d = a.discovery().ok()?;
@@ -772,7 +1870,10 @@ impl Image<'_, '_> {
                 pending.remove(&pc);
                 pc = next;
                 match i.flow {
-                    Flow::Next if preserves_frame(&i) || volcanica_core::cfg::region_step(&i) => {}
+                    Flow::Next
+                        if preserves_frame(&i)
+                            || volcanica_core::cfg::region_step(&i)
+                            || home_store(&i) => {}
                     Flow::Conditional => {
                         let dst = u32::try_from(i.direct_target()?).ok()?;
                         if dst < pc || dst >= end {
@@ -793,7 +1894,25 @@ impl Image<'_, '_> {
                             break;
                         }
                         if !pending.contains(&pc) {
-                            return None;
+                            // Some compilers leave a second unconditional
+                            // jump between the taken arm and its alternate.
+                            // Decode it on the next iteration, checking its
+                            // entire extent and the common destination.
+                            if i.mnemonic != "jmp" || i.direct_target().is_none() {
+                                return None;
+                            }
+                            let duplicate = self.external_instruction(begin, pc).ok()?;
+                            let other = pc.checked_add(duplicate.len.into())?;
+                            let join = u32::try_from(i.direct_target()?).ok()?;
+                            if duplicate.flow != Flow::Jump
+                                || duplicate.mnemonic != "jmp"
+                                || duplicate.direct_target() != i.direct_target()
+                                || !pending.contains(&other)
+                                || !(other..end).contains(&join)
+                            {
+                                return None;
+                            }
+                            pending.insert(join);
                         }
                     }
                     _ => return None,
@@ -857,9 +1976,20 @@ impl Image<'_, '_> {
     }
 }
 
+// A preceding leaf may spill register arguments to any byte of its
+// Win64 home area. Neither the return address nor stack arguments belong
+// to that area. This check is only for finding a predecessor's end.
+fn home_store(i: &Decoded) -> bool {
+    matches!((i.mnemonic,i.operands.as_slice()),
+        ("mov", [Operand::Memory { base:Some("rsp"),index:None,address_bits:64,segment:None,displacement,bits,.. }, Operand::Register{..}])
+          if matches!(bits,8|16|32|64) && *displacement >= 8 && *displacement <= 40-i32::from(*bits/8))
+}
+
+// The window spans the maximum x86 instruction length. A NOP
+// can start it as well as a trap if every suffix decodes as padding.
 fn synchronized_padding(bytes: &[u8], start: u32) -> bool {
     bytes.len() == 15
-        && bytes[0] == 0xcc
+        && matches!(bytes[0], 0xcc | 0x90)
         && bytes[14] == 0x90
         && (0..15).all(|offset| {
             volcanica_x64::decode_slot(&bytes[offset..], start + offset as u32).is_ok_and(|i| {

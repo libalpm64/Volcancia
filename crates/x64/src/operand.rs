@@ -57,6 +57,71 @@ pub struct Decoded {
 }
 
 impl Decoded {
+    /// A locked bit update confined to the decoded memory word. A register
+    /// index can select a different word and needs a separate alias proof.
+    pub fn locked_bit_update(&self) -> bool {
+        self.flow == Flow::Next
+            && self.modifier == Some("lock")
+            && matches!(self.mnemonic, "bts" | "btr" | "btc")
+            && matches!(
+                self.operands.as_slice(),
+                [Operand::Memory {
+                    bits: width @ (16 | 32 | 64), address_bits: 64,
+                    base: Some(_), index: None, segment: None, ..
+                }, Operand::Immediate { raw, encoded_bits: 8, sign_extended: false }]
+                    if *raw < u64::from(*width)
+            )
+    }
+
+    /// Only the exact short Jcc and near RET forms are valid in fixed slots.
+    pub fn is_bnd_transfer(&self) -> bool {
+        self.modifier == Some("bnd")
+            && match (self.flow, self.len, self.operands.as_slice()) {
+                (Flow::Return, 2, []) => self.mnemonic == "ret",
+                (
+                    Flow::Conditional,
+                    3,
+                    [
+                        Operand::Relative {
+                            encoded_bits: 8, ..
+                        },
+                    ],
+                ) => super::JCC.contains(&self.mnemonic),
+                _ => false,
+            }
+    }
+
+    /// The three-byte near return has the same stack effect as RET only
+    /// when its unsigned argument cleanup is exactly zero.
+    pub fn is_ret_imm_zero(&self) -> bool {
+        self.flow == Flow::Return
+            && self.mnemonic == "ret"
+            && self.len == 3
+            && self.modifier.is_none()
+            && matches!(
+                self.operands.as_slice(),
+                [Operand::Immediate {
+                    raw: 0,
+                    encoded_bits: 16,
+                    sign_extended: false
+                }]
+            )
+    }
+
+    /// Width in bytes for a canonical 64-bit-address REPNE SCAS slot.
+    pub fn scan_width(&self) -> Option<u16> {
+        if self.modifier != Some("repne") || !self.operands.is_empty() || self.flow != Flow::Next {
+            return None;
+        }
+        match (self.mnemonic, self.len) {
+            ("scasb", 2) => Some(1),
+            ("scasw", 3) => Some(2),
+            ("scasd", 2) => Some(4),
+            ("scasq", 3) => Some(8),
+            _ => None,
+        }
+    }
+
     /// Element width in bytes for canonical 64-bit-address REP strings.
     pub fn repeat_width(&self) -> Option<u16> {
         if self.modifier != Some("rep") || !self.operands.is_empty() || self.flow != Flow::Next {
@@ -75,7 +140,19 @@ impl Decoded {
         self.reads_processor_pair()
             || matches!(
                 self.mnemonic,
-                "in" | "out" | "hlt" | "sfence" | "mfence" | "cli" | "sti" | "wrmsr"
+                "in" | "out"
+                    | "hlt"
+                    | "sfence"
+                    | "mfence"
+                    | "cli"
+                    | "sti"
+                    | "wrmsr"
+                    | "vstmxcsr"
+                    | "vldmxcsr"
+                    | "stmxcsr"
+                    | "ldmxcsr"
+                    | "read_cr8"
+                    | "write_cr8"
             )
     }
 
@@ -85,7 +162,10 @@ impl Decoded {
     }
 
     pub fn is_streaming_store(&self) -> bool {
-        matches!(self.mnemonic, "movnti" | "movntps" | "movntpd" | "movntdq")
+        matches!(
+            self.mnemonic,
+            "movnti" | "movntps" | "movntpd" | "movntdq" | "vmovntps" | "vmovntdq"
+        )
     }
 
     pub fn is_prefetch(&self) -> bool {

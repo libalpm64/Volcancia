@@ -390,6 +390,21 @@ pub(super) fn render_definition(
         Op::ScalarFloat { kind, lhs, rhs } => {
             plain(format!("{kind:?}({}, {})", text(lhs), text(rhs)))
         }
+        Op::ScanLast { scan } => plain(format!("scan_last({})", text(scan))),
+        Op::ScanString {
+            dst,
+            source,
+            count,
+            backwards,
+            element,
+        } => plain(format!(
+            "repne scas.{}({}, {}, {}, {})",
+            element.bits(),
+            text(dst),
+            text(source),
+            text(count),
+            text(backwards)
+        )),
         Op::RepeatString {
             dst,
             source,
@@ -411,6 +426,8 @@ pub(super) fn render_definition(
             source.mnemonic(),
             selector.map(text).unwrap_or_default()
         )),
+        Op::WriteCr8 { source } => plain(format!("write_cr8({})", text(source))),
+        Op::WriteMxcsr { source } => plain(format!("write_mxcsr({})", text(source))),
         Op::ProcessorWrite {
             selector,
             low,

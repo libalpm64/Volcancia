@@ -12,6 +12,124 @@ impl Builder {
         self.binary(Type::I1, Binary::Ult, x, y)
     }
 
+    pub(in crate::ir::lift) fn min_position(&mut self, dst: Operand, src: Operand) -> Result<()> {
+        let reg = xmm(dst).context("expected XMM destination")?;
+        let rhs = self.packed_source(src, 16)?;
+        let ty = Type::I16;
+        let mut min = self.emit(
+            ty,
+            Op::Extract {
+                source: rhs[0],
+                offset: 0,
+            },
+        );
+        let mut index = self.constant(ty, 0);
+        // Strict unsigned comparison keeps the first index on ties.
+        for i in 1..8u8 {
+            let word = self.emit(
+                ty,
+                Op::Extract {
+                    source: rhs[usize::from(i / 4)],
+                    offset: 16 * (i % 4),
+                },
+            );
+            let condition = self.lane_lt(ty, word, min, false);
+            let position = self.constant(ty, u64::from(i));
+            min = self.emit(
+                ty,
+                Op::Select {
+                    condition,
+                    yes: word,
+                    no: min,
+                },
+            );
+            index = self.emit(
+                ty,
+                Op::Select {
+                    condition,
+                    yes: position,
+                    no: index,
+                },
+            );
+        }
+        let zero = self.constant(I64, 0);
+        let base = self.emit(
+            I64,
+            Op::Insert {
+                base: zero,
+                part: min,
+                offset: 0,
+            },
+        );
+        let low = self.emit(
+            I64,
+            Op::Insert {
+                base,
+                part: index,
+                offset: 16,
+            },
+        );
+        self.set_lane(reg, 0, low);
+        self.set_lane(reg, 1, zero);
+        Ok(())
+    }
+
+    pub(in crate::ir::lift) fn packed_test(&mut self, dst: Operand, src: Operand) -> Result<()> {
+        use crate::ir::Location::{Af, Cf, Of, Pf, Sf, Zf};
+        let reg = xmm(dst).context("expected XMM operand")?;
+        let rhs = self.packed_source(src, 16)?;
+        let zero = self.constant(I64, 0);
+        for flag in [Zf, Cf] {
+            let [lo, hi] = [0, 1].map(|lane| {
+                let source = self.read(Vector { reg, lane });
+                let lhs = if flag == Cf {
+                    self.emit(I64, Op::Not { source })
+                } else {
+                    source
+                };
+                self.binary(I64, Binary::And, lhs, rhs[usize::from(lane)])
+            });
+            let bits = self.binary(I64, Binary::Or, lo, hi);
+            let clear = self.binary(Type::I1, Binary::Eq, bits, zero);
+            self.state.insert(flag, clear);
+        }
+        let clear = self.constant(Type::I1, 0);
+        for flag in [Af, Of, Pf, Sf] {
+            self.state.insert(flag, clear);
+        }
+        Ok(())
+    }
+
+    pub(in crate::ir::lift) fn align_bytes(
+        &mut self,
+        dst: Operand,
+        src: Operand,
+        count: u64,
+    ) -> Result<()> {
+        let reg = xmm(dst).context("expected XMM destination")?;
+        // PALIGNR shifts the concatenation dst:src. Always read the full
+        // source first, even when the byte count selects only zeroes.
+        let [lo, hi] = self.packed_source(src, 16)?;
+        let [a, b] = [0, 1].map(|lane| self.read(Vector { reg, lane }));
+        let zero = self.constant(I64, 0);
+        let words = [lo, hi, a, b];
+        let amount = count % 8 * 8;
+        for lane in [0, 1] {
+            let i = (count / 8) as usize + usize::from(lane);
+            let mut value = words.get(i).copied().unwrap_or(zero);
+            if amount != 0 {
+                let next = words.get(i + 1).copied().unwrap_or(zero);
+                let n = self.constant(I64, amount);
+                let back = self.constant(I64, 64 - amount);
+                let low = self.binary(I64, Binary::LShr, value, n);
+                let high = self.binary(I64, Binary::Shl, next, back);
+                value = self.binary(I64, Binary::Or, low, high);
+            }
+            self.set_lane(reg, lane, value);
+        }
+        Ok(())
+    }
+
     fn narrow_lane(&mut self, value: Value, ty: Type, signed: bool) -> Value {
         let width = ty.bits() - u8::from(signed);
         let lo = self.constant(

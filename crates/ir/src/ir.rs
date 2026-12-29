@@ -59,7 +59,7 @@ pub use eval::{Bits, Differential, Execution};
 pub use gadget::{FlagGadget, flag_gadgets};
 pub use lift::{
     ExceptionSsa, LockedOperation, RegionSsa, lift_exception_regions, lift_independent,
-    lift_processor_leaf, lift_regions, lift_slot_effects,
+    lift_processor_leaf, lift_processor_region, lift_regions, lift_slot_effects, lift_slot_regions,
 };
 pub use lift::{
     FlagEffect, FlagFlow, FlagOrigin, FlagWrite, LiftOptions, MemoryRoutine, Phase, PointValue,
@@ -181,11 +181,18 @@ impl Location {
     ];
 
     fn all() -> impl Iterator<Item = Self> {
+        Self::boundary(false)
+    }
+
+    fn boundary(upper: bool) -> impl Iterator<Item = Self> {
+        let lanes = if upper { 8 } else { 4 };
         Self::GPRS
             .into_iter()
             .chain(Self::FLAGS)
             .chain([Self::ImageBase, Self::FsBase, Self::GsBase])
-            .chain((0..16).flat_map(|reg| (0..4).map(move |lane| Self::Vector { reg, lane })))
+            .chain(
+                (0..16).flat_map(move |reg| (0..lanes).map(move |lane| Self::Vector { reg, lane })),
+            )
     }
 
     pub fn ty(self) -> Type {
@@ -286,10 +293,12 @@ pub enum Binary {
 #[serde(rename_all = "snake_case")]
 pub enum RangeTag {
     ProgramVisible,
-    /// Scalar non-temporal store, or the upper half of a streaming XMM store.
+    /// Scalar non-temporal store, or a continuation of a streaming vector store.
     Streaming,
-    /// Check the complete aligned destination before writing either lane.
+    /// Check the complete aligned destination before writing the first lane.
     StreamingVectorStart,
+    StreamingVector256Start,
+    StreamingVector512Start,
     /// Low 64 bits of a 16-byte access. Check the full span before use.
     VectorStart,
     Vector256Start,
@@ -311,6 +320,9 @@ pub enum Atomic {
     Xor,
     Inc,
     Dec,
+    Bts,
+    Btr,
+    Btc,
 }
 
 impl Atomic {
@@ -326,6 +338,9 @@ impl Atomic {
             "xor" => Self::Xor,
             "inc" => Self::Inc,
             "dec" => Self::Dec,
+            "bts" => Self::Bts,
+            "btr" => Self::Btr,
+            "btc" => Self::Btc,
             _ => return None,
         })
     }
@@ -357,6 +372,8 @@ pub enum ProcessorSource {
     Timestamp,
     Counter,
     ModelRegister,
+    Mxcsr,
+    Cr8,
 }
 
 impl ProcessorSource {
@@ -365,6 +382,8 @@ impl ProcessorSource {
             Self::Timestamp => "rdtsc",
             Self::Counter => "rdpmc",
             Self::ModelRegister => "rdmsr",
+            Self::Mxcsr => "stmxcsr",
+            Self::Cr8 => "read_cr8",
         }
     }
 }
@@ -427,6 +446,20 @@ pub enum Op {
         lhs: Value,
         rhs: Value,
     },
+    /// Ordered REPNE SCAS read. Produces the number of elements
+    /// consumed through the first match, or the full count on exhaustion.
+    ScanString {
+        dst: Value,
+        source: Value,
+        count: Value,
+        backwards: Value,
+        element: Type,
+    },
+    /// Final element of the immediately preceding scan, zero for an
+    /// empty scan. This projection never reads memory a second time.
+    ScanLast {
+        scan: Value,
+    },
     /// Ordered REP MOVS/STOS. Source is RSI for a copy or RAX for a fill.
     RepeatString {
         dst: Value,
@@ -470,10 +503,19 @@ pub enum Op {
         /// Index into Location::GPRS.
         output: u8,
     },
-    /// A single opaque read supplies both halves of EDX:EAX.
+    /// One ordered external sample. MXCSR produces a dword for a store,
+    /// CR8 supplies one GPR, and other sources supply both halves of EDX:EAX.
     ProcessorRead {
         source: ProcessorSource,
         selector: Option<Value>,
+    },
+    /// Ordered external write. Keep all 64 bits, including faulting values.
+    WriteCr8 {
+        source: Value,
+    },
+    /// Ordered MXCSR update. Retain reserved bits so hardware can fault.
+    WriteMxcsr {
+        source: Value,
     },
     ProcessorWrite {
         selector: Value,
@@ -624,9 +666,12 @@ impl Op {
                 lane,
                 ..
             } => MemoryEffect::MaskedBytes { store, lane },
+            Self::ScanString { element, .. } => MemoryEffect::Scan { element },
             Self::RepeatString { copy, element, .. } => MemoryEffect::Repeat { copy, element },
             Self::Prefetch { hint, .. } => MemoryEffect::Prefetch(hint),
-            Self::ProcessorWrite { .. } => MemoryEffect::ProcessorWrite,
+            Self::ProcessorWrite { .. } | Self::WriteCr8 { .. } | Self::WriteMxcsr { .. } => {
+                MemoryEffect::ProcessorWrite
+            }
             Self::PortIo { output, .. } => MemoryEffect::PortIo {
                 write: output.is_some(),
             },
@@ -656,6 +701,9 @@ pub enum MemoryEffect {
     Write {
         alignment: u8,
         range: RangeTag,
+    },
+    Scan {
+        element: Type,
     },
     Repeat {
         copy: bool,
@@ -1096,6 +1144,18 @@ impl Display for Op {
                 write!(f, "{kind:?}.{} {inputs:?}", if high { "hi" } else { "lo" })
             }
             Self::ScalarFloat { kind, lhs, rhs } => write!(f, "{kind:?} {lhs}, {rhs}"),
+            Self::ScanString {
+                dst,
+                source,
+                count,
+                backwards,
+                element,
+            } => write!(
+                f,
+                "repne scas.{} {dst}, {source}, count={count}, df={backwards}",
+                element.bits()
+            ),
+            Self::ScanLast { scan } => write!(f, "scan_last {scan}"),
             Self::RepeatString {
                 dst,
                 source,
@@ -1126,6 +1186,8 @@ impl Display for Op {
                 }
                 Ok(())
             }
+            Self::WriteCr8 { source } => write!(f, "write_cr8 {source}"),
+            Self::WriteMxcsr { source } => write!(f, "write_mxcsr {source}"),
             Self::ProcessorWrite {
                 selector,
                 low,
