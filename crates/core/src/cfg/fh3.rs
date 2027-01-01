@@ -393,9 +393,7 @@ impl Analyzer<'_> {
                         && e.resolution == Resolution::Block
                         && e.from_rva == jump.rva
                         && e.target_rva == Some(i64::from(t))
-                        && g.blocks
-                            .binary_search_by_key(&t, |block| block.begin_rva)
-                            .is_ok()
+                        && g.block_index(t).is_some()
                 })
             {
                 return None;

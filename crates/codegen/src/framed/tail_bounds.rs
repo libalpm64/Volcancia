@@ -114,6 +114,11 @@ fn upper(
     budget: &mut usize,
 ) -> Option<u64> {
     let extended = image.is_some();
+    let proof = if extended {
+        ops::Proof::TailExtended
+    } else {
+        ops::Proof::Tail
+    };
     if depth > 8 {
         return None;
     }
@@ -127,29 +132,7 @@ fn upper(
         if matches!(i.flow, Flow::Jump | Flow::Conditional) || i.mnemonic == "nop" {
             continue;
         }
-        if !extended && matches!(i.mnemonic, "rol" | "ror" | "not" | "movsxd" | "movsx") {
-            return None;
-        }
-        if !matches!(
-            i.mnemonic,
-            "mov"
-                | "xor"
-                | "inc"
-                | "shl"
-                | "lea"
-                | "and"
-                | "add"
-                | "sub"
-                | "movzx"
-                | "movsxd"
-                | "movsx"
-                | "shr"
-                | "rol"
-                | "ror"
-                | "not"
-                | "cmp"
-                | "test"
-        ) {
+        if !proof.allows(i.mnemonic) {
             return None;
         }
         let dst = i.operands.first()?;
@@ -291,50 +274,19 @@ pub(in crate::framed) fn extent(
     image: Option<&RangeCompiler<'_, '_>>,
 ) -> Option<u32> {
     let i = &b.instructions[n].instruction;
-    if !(matches!(
-        i.mnemonic,
-        "mov"
-            | "movzx"
-            | "movsx"
-            | "movsxd"
-            | "cmp"
-            | "test"
-            | "and"
-            | "or"
-            | "xor"
-            | "add"
-            | "sub"
-    ) || slots::caller_vector_move(i.mnemonic))
-        || i.modifier.is_some()
-    {
+    if !slots::indexed_operation(i.mnemonic) {
         return None;
     }
-    let Some(Memory {
-        base: Some(base @ ("rsp" | "rbp")),
-        index: Some(index),
-        segment: None,
-        address_bits: 64,
-        displacement,
-        scale,
+    let slots::IndexedAddress {
+        index,
+        rsp_offset,
         bits,
-    }) = slots::memory_operand(i)
-    else {
-        return None;
-    };
-    let rsp_offset = match base {
-        "rsp" => displacement,
-        "rbp" => frame
-            .frame_pointer?
-            .checked_add(frame.size())?
-            .checked_add(displacement)?,
-        _ => return None,
-    };
+        scale,
+    } = slots::indexed_address(frame, i)?;
     let Some((reg, 0)) = integer_view(index, 64) else {
         return None;
     };
-    if rsp_offset < 0
-        || !matches!(bits, 8 | 16 | 32 | 64 | 128)
-        || !matches!(scale, 1 | 2 | 4 | 8)
+    if rsp_offset < 0 || !matches!(bits, 8 | 16 | 32 | 64 | 128) || !matches!(scale, 1 | 2 | 4 | 8)
     {
         return None;
     }

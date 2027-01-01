@@ -1,41 +1,55 @@
 //! Bit-preserving legacy SSE transfers. No host vector state is accessed.
 use anyhow::{Context, Result, ensure};
 
+#[path = "binary_rules.rs"]
+mod rules;
+use rules::{Element, Rule, binary_rule};
+
 #[path = "vector_math.rs"]
 mod math;
 #[path = "wide.rs"]
 mod wide;
 use super::{Builder, Place, Register, register};
-use crate::ir::{Binary, Location::Vector, Op, RangeTag, Type, Value};
+use crate::ir::{Binary, Location::Vector, Op, RangeTag, ScalarFloat, SimdLane, Type, Value};
 use crate::x64::Operand;
 use Type::{I32, I64};
 
 fn xmm(op: Operand) -> Option<u8> {
-    if let Operand::Register { name, bits: 128 } = op {
-        name.strip_prefix("xmm")?
-            .parse()
-            .ok()
-            .filter(|&reg| reg < 16)
-    } else {
-        None
+    let (reg, lanes) = wide::vector(op)?;
+    (lanes == 2 && reg < 16).then_some(reg)
+}
+
+fn low_xmm(reg: u8, ty: Type) -> Register {
+    Register {
+        loc: Vector { reg, lane: 0 },
+        ty,
+        offset: 0,
     }
 }
 
+fn unary_float(kind: ScalarFloat) -> bool {
+    use ScalarFloat::*;
+    matches!(
+        kind,
+        Convert
+            | FromSigned
+            | ToSignedNearest
+            | ToSignedTruncate
+            | Round(_)
+            | Sqrt
+            | ReciprocalEstimate
+            | ReciprocalSqrtEstimate
+    )
+}
 impl Builder {
-    pub(super) fn quad_shift(&mut self, name: &str, dst: Operand, count: u64) -> Result<()> {
-        let reg = xmm(dst).context("expected XMM shift destination")?;
-        let kind = if name == "psrlq" {
-            Binary::LShr
+    // Legacy and VEX scalar inputs use the low part of XMM or a typed memory
+    // operand. The caller decides which upper lanes to merge or clear.
+    fn scalar_input(&mut self, src: Operand, ty: Type) -> Result<Value> {
+        if let Some(reg) = xmm(src) {
+            Ok(self.get(low_xmm(reg, ty)))
         } else {
-            Binary::Shl
-        };
-        let amount = self.constant(I64, count);
-        for lane in [0, 1] {
-            let input = self.read(Vector { reg, lane });
-            let result = self.binary(I64, kind, input, amount);
-            self.set_lane(reg, lane, result);
+            self.source(src, ty)
         }
-        Ok(())
     }
 
     /// PSLLDQ and PSRLDQ shift the whole 128-bit XMM register by bytes.
@@ -70,9 +84,7 @@ impl Builder {
             }
             _ => (zero, zero),
         };
-        let (lo, hi) = if left { (hi, lo) } else { (lo, hi) };
-        self.set_lane(reg, 0, lo);
-        self.set_lane(reg, 1, hi);
+        self.set_pair(reg, if left { [hi, lo] } else { [lo, hi] });
         Ok(())
     }
 
@@ -80,6 +92,25 @@ impl Builder {
         let loc = Vector { reg, lane };
         self.outputs.insert(loc);
         self.state.insert(loc, value);
+    }
+
+    fn set_pair(&mut self, reg: u8, [lo, hi]: [Value; 2]) {
+        self.set_lane(reg, 0, lo);
+        self.set_lane(reg, 1, hi);
+    }
+
+    fn simd(&mut self, kind: SimdLane, high: bool, inputs: [Value; 4]) -> Value {
+        self.emit(I64, Op::SimdLane { kind, high, inputs })
+    }
+
+    fn scalar_result(&mut self, reg: u8, ty: Type, value: Value) {
+        let result = if ty == I32 {
+            let base = self.read(Vector { reg, lane: 0 });
+            self.insert(I64, base, value, 0)
+        } else {
+            value
+        };
+        self.set_lane(reg, 0, result);
     }
 
     pub(super) fn zero_upper(&mut self) -> Result<()> {
@@ -125,53 +156,107 @@ impl Builder {
         Ok([lo, hi])
     }
 
+    // Full-width elements already are qwords. Avoid redundant SSA slices
+    // and inserts in both the legacy and wide instruction paths.
+    fn element(&mut self, ty: Type, source: Value, index: u8) -> Value {
+        if ty == I64 {
+            source
+        } else {
+            self.extract(ty, source, index * ty.bits())
+        }
+    }
+
     /// Assemble one 64-bit half using typed SSA slices, low element first.
     fn assemble(&mut self, ty: Type, mut element: impl FnMut(&mut Self, u8) -> Value) -> Value {
+        if ty == I64 {
+            return element(self, 0);
+        }
         let mut base = self.constant(I64, 0);
         for i in 0..64 / ty.bits() {
             let part = element(self, i);
-            base = self.emit(
-                I64,
-                Op::Insert {
-                    base,
-                    part,
-                    offset: i * ty.bits(),
-                },
-            );
+            base = self.insert(I64, base, part, i * ty.bits());
         }
         base
     }
 
+    fn binary_word(
+        &mut self,
+        ty: Type,
+        lhs: Value,
+        rhs: Value,
+        mut emit: impl FnMut(&mut Self, Value, Value) -> Value,
+    ) -> Value {
+        self.assemble(ty, |b, i| {
+            let [x, y] = [lhs, rhs].map(|v| b.element(ty, v, i));
+            emit(b, x, y)
+        })
+    }
+
+    fn shift_word(&mut self, ty: Type, kind: Binary, lhs: Value, count: Value) -> Value {
+        self.assemble(ty, |b, i| {
+            let x = b.element(ty, lhs, i);
+            b.binary(ty, kind, x, count)
+        })
+    }
+
+    fn packed_word(&mut self, rule: Rule, l: Value, r: Value) -> Result<Value> {
+        Ok(match rule {
+            Rule::Expression(ty, emit) => self.binary_word(ty, l, r, emit),
+            Rule::Shift(ty, op) => self.shift_word(ty, op, l, r),
+            Rule::Elements(ty, op) => self.element_word(ty, op, l, r),
+            Rule::SumGaps => {
+                let mut sum = self.constant(I64, 0);
+                for i in 0..8 {
+                    let [x, y] = [l, r].map(|source| self.extract(Type::I8, source, i * 8));
+                    let condition = self.binary(Type::I1, Binary::Ult, x, y);
+                    let yes = self.binary(Type::I8, Binary::Sub, y, x);
+                    let no = self.binary(Type::I8, Binary::Sub, x, y);
+                    let source = self.select(Type::I8, condition, yes, no);
+                    let term = self.extend(I64, source, false);
+                    sum = self.binary(I64, Binary::Add, sum, term);
+                }
+                sum
+            }
+            Rule::Dot(ty) => self.dot_word(ty, l, r),
+            Rule::MulDwords(signed) => {
+                let [a, b] = if signed {
+                    [l, r].map(|v| {
+                        let x = self.extract(I32, v, 0);
+                        self.extend(I64, x, true)
+                    })
+                } else {
+                    let mask = self.constant(I64, u64::from(u32::MAX));
+                    [l, r].map(|v| self.binary(I64, Binary::And, v, mask))
+                };
+                self.binary(I64, Binary::Mul, a, b)
+            }
+            _ => anyhow::bail!("expected packed arithmetic"),
+        })
+    }
+
     pub(super) fn packed_integer(&mut self, name: &str, dst: Operand, src: Operand) -> Result<()> {
-        let reg = xmm(dst).context("expected packed integer destination")?;
-        let (ty, kind) = match name {
-            "paddb" => (Type::I8, Binary::Add),
-            "paddw" => (Type::I16, Binary::Add),
-            "psubb" => (Type::I8, Binary::Sub),
-            "psubw" => (Type::I16, Binary::Sub),
-            "psubd" => (I32, Binary::Sub),
-            "psubq" => (I64, Binary::Sub),
-            "por" | "orps" | "orpd" => (I64, Binary::Or),
-            "pmuludq" => (I64, Binary::Mul),
-            "andps" | "andnps" | "andnpd" | "andpd" | "pand" | "pandn" => (I64, Binary::And),
-            "psllw" => (Type::I16, Binary::Shl),
-            "psrlw" => (Type::I16, Binary::LShr),
-            "psraw" => (Type::I16, Binary::AShr),
-            "pslld" => (I32, Binary::Shl),
-            "psrld" => (I32, Binary::LShr),
-            "psrad" => (I32, Binary::AShr),
-            "psllq" => (I64, Binary::Shl),
-            "psrlq" => (I64, Binary::LShr),
-            _ => unreachable!(),
-        };
-        let immediate = matches!(kind, Binary::Shl | Binary::LShr | Binary::AShr);
-        let rhs = if immediate {
-            let count = if let Operand::Immediate {
+        let rule = binary_rule(name).context("missing packed integer rule")?;
+        let immediate = match src {
+            Operand::Immediate {
                 raw,
                 encoded_bits: 8,
                 ..
-            } = src
-            {
+            } => Some(raw),
+            _ => None,
+        };
+        let reg = xmm(dst).with_context(|| match rule {
+            Rule::Shift(I64, _) if immediate.is_some() => "expected XMM shift destination",
+            Rule::Elements(_, Element::Equal | Element::Greater) => {
+                "expected packed comparison destination"
+            }
+            Rule::Shift(..) => "expected packed integer destination",
+            _ if crate::simd_rules::lifting(name) == crate::simd_rules::Lift::Integer => {
+                "expected packed integer destination"
+            }
+            _ => "expected XMM destination",
+        })?;
+        let rhs = if let Rule::Shift(ty, _) = rule {
+            let count = if let Some(raw) = immediate {
                 self.constant(ty, raw)
             } else {
                 // All lanes use the full low qword, including counts >255.
@@ -181,15 +266,8 @@ impl Builder {
                 } else {
                     let limit = self.constant(I64, u64::from(ty.bits()));
                     let condition = self.binary(Type::I1, Binary::Ult, low, limit);
-                    let source = self.emit(
-                        I64,
-                        Op::Select {
-                            condition,
-                            yes: low,
-                            no: limit,
-                        },
-                    );
-                    self.emit(ty, Op::Extract { source, offset: 0 })
+                    let source = self.select(I64, condition, low, limit);
+                    self.extract(ty, source, 0)
                 }
             };
             [count; 2]
@@ -199,43 +277,19 @@ impl Builder {
         for lane in [0, 1] {
             let lhs = self.read(Vector { reg, lane });
             let right = rhs[usize::from(lane)];
-            let result = if matches!(name, "pandn" | "andnps" | "andnpd") {
-                let ones = self.constant(I64, u64::MAX);
-                let inverted = self.binary(I64, Binary::Xor, lhs, ones);
-                self.binary(I64, Binary::And, inverted, right)
-            } else if name == "pmuludq" {
-                let mask = self.constant(I64, u64::from(u32::MAX));
-                let [a, b] = [lhs, right].map(|x| self.binary(I64, Binary::And, x, mask));
-                self.binary(I64, Binary::Mul, a, b)
-            } else if ty == I64 {
-                self.binary(ty, kind, lhs, right)
-            } else {
-                self.assemble(ty, |b, i| {
-                    let offset = i * ty.bits();
-                    let a = b.emit(
-                        ty,
-                        Op::Extract {
-                            source: lhs,
-                            offset,
-                        },
-                    );
-                    let c = if immediate {
-                        right
-                    } else {
-                        b.emit(
-                            ty,
-                            Op::Extract {
-                                source: right,
-                                offset,
-                            },
-                        )
-                    };
-                    b.binary(ty, kind, a, c)
-                })
-            };
+            let result = self.packed_word(rule, lhs, right)?;
             self.set_lane(reg, lane, result);
         }
         Ok(())
+    }
+
+    // Each output qword consumes one nibble of the shuffle control.
+    // Select dwords within the current 128-bit pair, never across pairs.
+    fn shuffle_word(&mut self, pair: [Value; 2], control: u8) -> Value {
+        self.assemble(I32, |b, i| {
+            let pick = (control >> (2 * i)) & 3;
+            b.extract(I32, pair[usize::from(pick / 2)], (pick % 2) * 32)
+        })
     }
 
     pub(super) fn shuffle_packed(
@@ -245,75 +299,44 @@ impl Builder {
         src: Operand,
         control: u64,
     ) -> Result<()> {
-        let reg = xmm(dst).context("expected shuffle destination")?;
+        let rule = binary_rule(name);
+        if matches!(rule, Some(Rule::ShuffleBytes)) {
+            return self.shuffle_bytes(dst, src);
+        }
+        let unary = matches!(rule, Some(Rule::ShuffleDwords(false)));
+        let reg = xmm(dst).context(if unary {
+            "expected PSHUFD destination"
+        } else {
+            "expected shuffle destination"
+        })?;
         let rhs = self.packed_source(src, 16)?;
-        let lhs = [0, 1].map(|lane| self.read(Vector { reg, lane }));
-        let (lo, hi) = match name {
-            "shufps" => {
-                let [lo, hi] = [0u8, 1].map(|lane| {
-                    self.assemble(I32, |b, i| {
-                        let pick = ((control >> (4 * lane + 2 * i)) & 3) as u8;
-                        let source = if lane == 0 { lhs } else { rhs };
-                        b.emit(
-                            I32,
-                            Op::Extract {
-                                source: source[usize::from(pick / 2)],
-                                offset: (pick % 2) * 32,
-                            },
-                        )
-                    })
-                });
-                (lo, hi)
-            }
-            "movhlps" => (rhs[1], lhs[1]),
-            "movlhps" => (lhs[0], rhs[0]),
-            "shufpd" => (
+        let lhs = if unary {
+            rhs
+        } else {
+            [0, 1].map(|lane| self.read(Vector { reg, lane }))
+        };
+        let (lo, hi) = match rule {
+            Some(Rule::ShuffleDwords(_)) => (
+                self.shuffle_word(lhs, control as u8),
+                self.shuffle_word(rhs, (control >> 4) as u8),
+            ),
+            Some(Rule::MoveHigh) => (rhs[1], lhs[1]),
+            Some(Rule::Unpack(I64, false)) => (lhs[0], rhs[0]),
+            Some(Rule::ShuffleDoubles) => (
                 lhs[(control & 1) as usize],
                 rhs[((control >> 1) & 1) as usize],
             ),
-            "pshufhw" | "pshuflw" => {
+            Some(Rule::ShuffleWords(side)) => {
                 let mut parts = rhs;
-                let side = usize::from(name == "pshufhw");
                 parts[side] = self.assemble(Type::I16, |b, i| {
                     let index = ((control >> (2 * i)) & 3) as u8;
-                    b.emit(
-                        Type::I16,
-                        Op::Extract {
-                            source: rhs[side],
-                            offset: 16 * index,
-                        },
-                    )
+                    b.extract(Type::I16, rhs[side], 16 * index)
                 });
                 (parts[0], parts[1])
             }
-            _ => unreachable!(),
+            _ => anyhow::bail!("missing shuffle rule"),
         };
-        self.set_lane(reg, 0, lo);
-        self.set_lane(reg, 1, hi);
-        Ok(())
-    }
-
-    pub(super) fn shuffle_dwords(
-        &mut self,
-        dst: Operand,
-        src: Operand,
-        control: u64,
-    ) -> Result<()> {
-        let reg = xmm(dst).context("expected PSHUFD destination")?;
-        let source = self.packed_source(src, 16)?;
-        for lane in [0, 1] {
-            let value = self.assemble(I32, |b, i| {
-                let select = ((control >> (4 * lane + 2 * i)) & 3) as u8;
-                b.emit(
-                    I32,
-                    Op::Extract {
-                        source: source[usize::from(select / 2)],
-                        offset: 32 * (select % 2),
-                    },
-                )
-            });
-            self.set_lane(reg, lane, value);
-        }
+        self.set_pair(reg, [lo, hi]);
         Ok(())
     }
 
@@ -323,22 +346,15 @@ impl Builder {
         right: Operand,
         control: u8,
     ) -> Result<()> {
-        use crate::ir::{Location::*, SimdLane};
+        use crate::ir::Location::*;
         let reg = xmm(left).context("expected implicit string source")?;
         let [a, b] = [0, 1].map(|lane| self.read(Vector { reg, lane }));
         let [c, d] = self.packed_source(right, 1)?;
-        let source = self.emit(
-            I64,
-            Op::SimdLane {
-                kind: SimdLane::ImplicitStringIndex(control),
-                high: false,
-                inputs: [a, b, c, d],
-            },
-        );
+        let source = self.simd(SimdLane::ImplicitStringIndex(control), false, [a, b, c, d]);
         for (flag, bit) in super::STATUS_BYTE.into_iter().chain([(Of, 11)]) {
             self.flag_bit(flag, source, 32 + bit);
         }
-        let index = self.emit(I32, Op::Extract { source, offset: 0 });
+        let index = self.extract(I32, source, 0);
         self.write(
             Register {
                 loc: Rcx,
@@ -365,55 +381,35 @@ impl Builder {
         for lane in 0..words {
             let source = self.read(Vector { reg, lane });
             for i in 0..64 / bits {
-                let part = self.emit(
-                    Type::I1,
-                    Op::Extract {
-                        source,
-                        offset: bits * (i + 1) - 1,
-                    },
-                );
-                base = self.emit(
-                    I32,
-                    Op::Insert {
-                        base,
-                        part,
-                        offset: (64 / bits) * lane + i,
-                    },
-                );
+                let part = self.extract(Type::I1, source, bits * (i + 1) - 1);
+                base = self.insert(I32, base, part, (64 / bits) * lane + i);
             }
         }
         self.write(dst, base)
     }
 
-    pub(super) fn unpack(
-        &mut self,
-        dst: Operand,
-        src: Operand,
-        ty: Type,
-        high: bool,
-    ) -> Result<()> {
+    fn unpack_word(&mut self, ty: Type, lhs: Value, rhs: Value, lane: u8) -> Value {
+        if ty == I64 {
+            return [lhs, rhs][usize::from(lane)];
+        }
+        self.assemble(ty, |b, i| {
+            let source = if i % 2 == 0 { lhs } else { rhs };
+            b.extract(ty, source, 32 * lane + (i / 2) * ty.bits())
+        })
+    }
+
+    pub(super) fn unpack(&mut self, name: &str, dst: Operand, src: Operand) -> Result<()> {
+        let Some(Rule::Unpack(ty, high)) = binary_rule(name) else {
+            anyhow::bail!("missing unpack rule")
+        };
         let reg = xmm(dst).context("expected unpack destination")?;
         let rhs = self.packed_source(src, 16)?[usize::from(high)];
         let lhs = self.read(Vector {
             reg,
             lane: u8::from(high),
         });
-        if ty == I64 {
-            self.set_lane(reg, 0, lhs);
-            self.set_lane(reg, 1, rhs);
-            return Ok(());
-        }
         for lane in [0, 1] {
-            let result = self.assemble(ty, |b, i| {
-                let source = if i % 2 == 0 { lhs } else { rhs };
-                b.emit(
-                    ty,
-                    Op::Extract {
-                        source,
-                        offset: 32 * lane + (i / 2) * ty.bits(),
-                    },
-                )
-            });
+            let result = self.unpack_word(ty, lhs, rhs, lane);
             self.set_lane(reg, lane, result);
         }
         Ok(())
@@ -426,76 +422,25 @@ impl Builder {
         let part = match src {
             Operand::Register { bits: 32, .. } => {
                 let source = self.source(src, I32)?;
-                self.emit(Type::I16, Op::Extract { source, offset: 0 })
+                self.extract(Type::I16, source, 0)
             }
             Operand::Memory { bits: 16, .. } => self.source(src, Type::I16)?,
             _ => anyhow::bail!("invalid pinsrw source"),
         };
-        let value = self.emit(
-            I64,
-            Op::Insert {
-                base,
-                part,
-                offset: (index as u8 & 3) * 16,
-            },
-        );
+        let value = self.insert(I64, base, part, (index as u8 & 3) * 16);
         self.set_lane(reg, lane, value);
         Ok(())
     }
 
-    // Both legacy and VEX packed comparisons produce an all-ones element
-    // for true. The caller controls operand aliasing and upper-lane policy.
-    pub(super) fn compare_word(
-        &mut self,
-        lhs: Value,
-        rhs: Value,
-        ty: Type,
-        greater: bool,
-    ) -> Value {
-        self.assemble(ty, |b, i| {
-            let offset = i * ty.bits();
-            let [a, c] = [lhs, rhs].map(|source| b.emit(ty, Op::Extract { source, offset }));
-            let predicate = if greater {
-                // Bias signed lane order into unsigned order.
-                let sign = b.constant(ty, 1u64 << (ty.bits() - 1));
-                let [left, right] = [a, c].map(|x| b.binary(ty, Binary::Xor, x, sign));
-                b.binary(Type::I1, Binary::Ult, right, left)
-            } else {
-                b.binary(Type::I1, Binary::Eq, a, c)
-            };
-            b.emit(
-                ty,
-                Op::Extend {
-                    source: predicate,
-                    signed: true,
-                },
-            )
-        })
-    }
-
-    pub(super) fn compare_packed(
-        &mut self,
-        dst: Operand,
-        src: Operand,
-        ty: Type,
-        greater: bool,
-    ) -> Result<()> {
-        let reg = xmm(dst).context("expected packed comparison destination")?;
-        let rhs = self.packed_source(src, 16)?;
-        for lane in [0, 1] {
-            let lhs = self.read(Vector { reg, lane });
-            let result = self.compare_word(lhs, rhs[usize::from(lane)], ty, greater);
-            self.set_lane(reg, lane, result);
-        }
-        Ok(())
-    }
-
     pub(super) fn packed(&mut self, name: &str, dst: Operand, src: Operand) -> Result<()> {
-        let xor = matches!(name, "pxor" | "xorps" | "xorpd");
         let streaming = matches!(name, "movntps" | "movntpd" | "movntdq");
-        let alignment = if streaming
-            || xor
-            || matches!(name, "movdqa" | "movaps" | "movapd" | "paddd" | "paddq")
+        let rule = binary_rule(name);
+        let arithmetic = matches!(name, "pxor" | "xorps" | "xorpd" | "paddq" | "paddd");
+        ensure!(
+            !arithmetic || matches!(rule, Some(Rule::Expression(..) | Rule::AddDwords)),
+            "missing packed arithmetic rule"
+        );
+        let alignment = if streaming || arithmetic || matches!(name, "movdqa" | "movaps" | "movapd")
         {
             16
         } else {
@@ -504,75 +449,31 @@ impl Builder {
         let [lo, hi] = self.packed_source(src, alignment)?;
         if let Some(reg) = xmm(dst) {
             for (lane, mut value) in [(0, lo), (1, hi)] {
-                if name == "paddd" {
+                if matches!(rule, Some(Rule::AddDwords)) {
                     let old = self.read(Vector { reg, lane });
                     let mut part = |offset| {
-                        let a = self.emit(
-                            I32,
-                            Op::Extract {
-                                source: old,
-                                offset,
-                            },
-                        );
-                        let b = self.emit(
-                            I32,
-                            Op::Extract {
-                                source: value,
-                                offset,
-                            },
-                        );
+                        let a = self.extract(I32, old, offset);
+                        let b = self.extract(I32, value, offset);
                         let sum = self.binary(I32, Binary::Add, a, b);
-                        self.emit(
-                            I64,
-                            Op::Extend {
-                                source: sum,
-                                signed: false,
-                            },
-                        )
+                        self.extend(I64, sum, false)
                     };
                     let (bottom, top) = (part(0), part(32));
                     let shift = self.constant(I64, 32);
                     let top = self.binary(I64, Binary::Shl, top, shift);
                     value = self.binary(I64, Binary::Or, bottom, top);
-                } else if xor || name == "paddq" {
+                } else if let Some(Rule::Expression(ty, emit)) = rule {
                     let old = self.read(Vector { reg, lane });
-                    value =
-                        self.binary(I64, if xor { Binary::Xor } else { Binary::Add }, old, value);
+                    value = self.binary_word(ty, old, value, emit);
                 }
                 self.set_lane(reg, lane, value);
             }
         } else {
             ensure!(
-                !xor && !matches!(name, "paddd" | "paddq") && xmm(src).is_some(),
+                !arithmetic && xmm(src).is_some(),
                 "invalid packed destination"
             );
-            let [address, upper] = self.vector_address(dst)?;
-            self.emit(
-                I64,
-                Op::Store {
-                    address,
-                    source: lo,
-                    alignment,
-                    range: if streaming {
-                        RangeTag::StreamingVectorStart
-                    } else {
-                        RangeTag::VectorStart
-                    },
-                },
-            );
-            self.emit(
-                I64,
-                Op::Store {
-                    address: upper,
-                    source: hi,
-                    alignment: 1,
-                    range: if streaming {
-                        RangeTag::Streaming
-                    } else {
-                        RangeTag::ProgramVisible
-                    },
-                },
-            );
+            let addresses = self.vector_address(dst)?;
+            self.vector_store(&[lo, hi], alignment, streaming, |_, k| addresses[k]);
         }
         Ok(())
     }
@@ -580,13 +481,8 @@ impl Builder {
     pub(super) fn duplicate_low(&mut self, dst: Operand, src: Operand) -> Result<()> {
         let dst = xmm(dst).context("expected XMM destination")?;
         // One read, including the aliasing case MOVDDUP xmm0,xmm0.
-        let value = if let Some(reg) = xmm(src) {
-            self.read(Vector { reg, lane: 0 })
-        } else {
-            self.source(src, I64)?
-        };
-        self.set_lane(dst, 0, value);
-        self.set_lane(dst, 1, value);
+        let value = self.scalar_input(src, I64)?;
+        self.set_pair(dst, [value, value]);
         Ok(())
     }
 
@@ -610,27 +506,54 @@ impl Builder {
             reg,
             lane: ((index >> 2) & 1) as u8,
         });
-        let word = self.emit(
-            Type::I16,
-            Op::Extract {
-                source,
-                offset: ((index & 3) * 16) as u8,
-            },
-        );
+        let word = self.extract(Type::I16, source, ((index & 3) * 16) as u8);
         if let Operand::Memory { bits: 16, .. } = dst {
             let place = self.place(dst)?;
             return self.write_place(place, word);
         }
         let dst = register(dst)?;
         ensure!(dst.ty == I32, "expected PEXTRW dword destination");
-        let value = self.emit(
-            I32,
-            Op::Extend {
-                source: word,
-                signed: false,
-            },
-        );
+        let value = self.extend(I32, word, false);
         self.write(dst, value)
+    }
+
+    fn blend_singles(&mut self, left: Value, right: Value, mask: Value) -> Value {
+        self.assemble(I32, |b, i| {
+            let condition = b.extract(Type::I1, mask, i * 32 + 31);
+            let [yes, no] = [right, left].map(|source| b.extract(I32, source, i * 32));
+            b.select(I32, condition, yes, no)
+        })
+    }
+
+    // Packed double conversions and dword extension consume one qword
+    // of input per output XMM, regardless of the enclosing vector width.
+    fn widen_dwords(&mut self, name: &str, source: Value) -> Result<[Value; 2]> {
+        let rule = binary_rule(name);
+        let mut part = |offset| -> Result<Value> {
+            let x = self.extract(I32, source, offset);
+            Ok(match (name, rule) {
+                ("cvtdq2pd" | "vcvtdq2pd", _) => self.float(I64, ScalarFloat::FromSigned, x, x),
+                ("cvtps2pd" | "vcvtps2pd", _) => self.float(I64, ScalarFloat::Convert, x, x),
+                (_, Some(Rule::Widen(I32, I64, signed))) => self.extend(I64, x, signed),
+                _ => anyhow::bail!("missing conversion rule"),
+            })
+        };
+        Ok([part(0)?, part(32)?])
+    }
+
+    fn narrow_doubles(&mut self, name: &str, words: [Value; 2]) -> [Value; 2] {
+        use crate::ir::ScalarFloat::*;
+        let kind = match name {
+            "cvtpd2dq" | "vcvtpd2dq" => ToSignedNearest,
+            "cvttpd2dq" | "vcvttpd2dq" => ToSignedTruncate,
+            "cvtpd2ps" => Convert,
+            _ => unreachable!("unclassified double conversion"),
+        };
+        let low = self.assemble(I32, |b, i| {
+            let x = words[usize::from(i)];
+            b.float(I32, kind, x, x)
+        });
+        [low, self.constant(I64, 0)]
     }
 
     // Legacy SSE leaves the upper YMM lanes untouched. Snapshot both
@@ -653,13 +576,7 @@ impl Builder {
                     reg,
                     lane: ((predicate >> 7) & 1) as u8,
                 });
-                self.emit(
-                    I32,
-                    Op::Extract {
-                        source,
-                        offset: ((predicate >> 6) & 1) as u8 * 32,
-                    },
-                )
+                self.extract(I32, source, ((predicate >> 6) & 1) as u8 * 32)
             } else {
                 self.source(src, I32)?
             };
@@ -671,13 +588,7 @@ impl Builder {
                     } else if u64::from(index) == (predicate >> 4) & 3 {
                         part
                     } else {
-                        b.emit(
-                            I32,
-                            Op::Extract {
-                                source: lhs[usize::from(lane)],
-                                offset: i * 32,
-                            },
-                        )
+                        b.extract(I32, lhs[usize::from(lane)], i * 32)
                     }
                 });
                 self.set_lane(reg, lane, v);
@@ -691,106 +602,33 @@ impl Builder {
             I32
         };
         if scalar {
-            let left = if ty == I64 {
-                lhs[0]
-            } else {
-                self.emit(
-                    I32,
-                    Op::Extract {
-                        source: lhs[0],
-                        offset: 0,
-                    },
-                )
-            };
-            let right = if let Some(r) = xmm(src) {
-                self.get(Register {
-                    loc: Vector { reg: r, lane: 0 },
-                    ty,
-                    offset: 0,
-                })
-            } else {
-                self.source(src, ty)?
-            };
-            let part = self.emit(
-                ty,
-                Op::ScalarFloat {
-                    kind: Mask((predicate & 7) as u8),
-                    lhs: left,
-                    rhs: right,
-                },
-            );
+            let left = self.element(ty, lhs[0], 0);
+            let right = self.scalar_input(src, ty)?;
+            let part = self.float(ty, Mask((predicate & 7) as u8), left, right);
             let result = if ty == I64 {
                 part
             } else {
-                self.emit(
-                    I64,
-                    Op::Insert {
-                        base: lhs[0],
-                        part,
-                        offset: 0,
-                    },
-                )
+                self.insert(I64, lhs[0], part, 0)
             };
             self.set_lane(reg, 0, result);
             return Ok(());
         }
         if matches!(name, "cvtps2pd" | "cvtdq2pd") {
             // m64, even though the result occupies both XMM halves.
-            let source = if let Some(r) = xmm(src) {
-                self.read(Vector { reg: r, lane: 0 })
-            } else {
-                self.source(src, I64)?
-            };
-            for lane in [0, 1] {
-                let x = self.emit(
-                    I32,
-                    Op::Extract {
-                        source,
-                        offset: lane * 32,
-                    },
-                );
-                let y = self.emit(
-                    I64,
-                    Op::ScalarFloat {
-                        kind: if name == "cvtdq2pd" {
-                            FromSigned
-                        } else {
-                            Convert
-                        },
-                        lhs: x,
-                        rhs: x,
-                    },
-                );
-                self.set_lane(reg, lane, y);
-            }
+            let source = self.scalar_input(src, I64)?;
+            let pair = self.widen_dwords(name, source)?;
+            self.set_pair(reg, pair);
             return Ok(());
         }
         let rhs = self.packed_source(src, 16)?;
         if matches!(name, "cvttpd2dq" | "cvtpd2dq" | "cvtpd2ps") {
-            let kind = if name == "cvtpd2dq" {
-                ToSignedNearest
-            } else if name == "cvttpd2dq" {
-                ToSignedTruncate
-            } else {
-                Convert
-            };
-            let lo = self.assemble(I32, |b, i| {
-                let x = rhs[usize::from(i)];
-                b.emit(
-                    I32,
-                    Op::ScalarFloat {
-                        kind,
-                        lhs: x,
-                        rhs: x,
-                    },
-                )
-            });
-            let zero = self.constant(I64, 0);
-            self.set_lane(reg, 0, lo);
-            self.set_lane(reg, 1, zero);
+            let pair = self.narrow_doubles(name, rhs);
+            self.set_pair(reg, pair);
             return Ok(());
         }
+        let rule = binary_rule(name);
         for lane in [0, 1] {
+            let parts = if lane == 0 { lhs } else { rhs };
             let l = lhs[usize::from(lane)];
             let r = rhs[usize::from(lane)];
             let value = match name {
@@ -798,28 +636,13 @@ impl Builder {
                     // XMM0 is implicit. Each output depends only on the
                     // matching half, even when the destination is XMM0.
                     let mask = self.read(Vector { reg: 0, lane });
-                    self.assemble(I32, |b, i| {
-                        let condition = b.emit(
-                            Type::I1,
-                            Op::Extract {
-                                source: mask,
-                                offset: i * 32 + 31,
-                            },
-                        );
-                        let [yes, no] = [r, l].map(|source| {
-                            b.emit(
-                                I32,
-                                Op::Extract {
-                                    source,
-                                    offset: i * 32,
-                                },
-                            )
-                        });
-                        b.emit(I32, Op::Select { condition, yes, no })
-                    })
+                    self.blend_singles(l, r, mask)
                 }
                 "blendps" | "blendpd" | "pblendw" => {
-                    let width = if name == "pblendw" { 16 } else { ty.bits() };
+                    let Some(Rule::Blend(element)) = rule else {
+                        anyhow::bail!("missing blend rule")
+                    };
+                    let width = element.bits();
                     let mut mask = 0u64;
                     for i in 0..64 / width {
                         if predicate & (1 << (lane * (64 / width) + i)) != 0 {
@@ -833,218 +656,64 @@ impl Builder {
                     self.binary(I64, Binary::Or, x, y)
                 }
                 "movshdup" | "movsldup" => self.assemble(I32, |b, _| {
-                    b.emit(
-                        I32,
-                        Op::Extract {
-                            source: r,
-                            offset: if name == "movshdup" { 32 } else { 0 },
-                        },
-                    )
+                    b.extract(I32, r, if name == "movshdup" { 32 } else { 0 })
                 }),
-                "pmaddwd" => self.assemble(I32, |b, i| {
-                    // Two signed products, summed modulo 2^32.
-                    let [lo, hi] = [0, 16].map(|part| {
-                        let [x, y] = [l, r].map(|source| {
-                            let source = b.emit(
-                                Type::I16,
-                                Op::Extract {
-                                    source,
-                                    offset: i * 32 + part,
-                                },
-                            );
-                            b.emit(
-                                I32,
-                                Op::Extend {
-                                    source,
-                                    signed: true,
-                                },
-                            )
-                        });
-                        b.binary(I32, Binary::Mul, x, y)
-                    });
-                    b.binary(I32, Binary::Add, lo, hi)
-                }),
-                "pmullw" => self.assemble(Type::I16, |b, i| {
-                    let [x, y] = [l, r].map(|source| {
-                        b.emit(
-                            Type::I16,
-                            Op::Extract {
-                                source,
-                                offset: i * 16,
-                            },
-                        )
-                    });
-                    b.binary(Type::I16, Binary::Mul, x, y)
-                }),
-                "psubusw" => self.assemble(Type::I16, |b, i| {
-                    let [x, y] = [l, r].map(|source| {
-                        b.emit(
-                            Type::I16,
-                            Op::Extract {
-                                source,
-                                offset: i * 16,
-                            },
-                        )
-                    });
-                    let condition = b.binary(Type::I1, Binary::Ult, x, y);
-                    let yes = b.constant(Type::I16, 0);
-                    let no = b.binary(Type::I16, Binary::Sub, x, y);
-                    b.emit(Type::I16, Op::Select { condition, yes, no })
-                }),
-                "pminub" | "pmaxub" => self.assemble(Type::I8, |b, i| {
-                    let [x, y] = [l, r].map(|source| {
-                        b.emit(
-                            Type::I8,
-                            Op::Extract {
-                                source,
-                                offset: i * 8,
-                            },
-                        )
-                    });
-                    let condition = b.binary(Type::I1, Binary::Ult, x, y);
-                    b.emit(
-                        Type::I8,
-                        Op::Select {
-                            condition,
-                            yes: if name == "pmaxub" { y } else { x },
-                            no: if name == "pmaxub" { x } else { y },
-                        },
-                    )
-                }),
-                "packssdw" | "packsswb" | "packusdw" => {
-                    let (wide, narrow, count, bits, sign, limit) = if name != "packsswb" {
-                        (I32, Type::I16, 2, 32, 0x80000000, 0x8000)
-                    } else {
-                        (Type::I16, Type::I8, 4, 16, 0x8000, 0x80)
+                "pmaddwd" | "pmullw" | "psubusw" | "pminub" | "pmaxub" => {
+                    self.packed_word(rule.context("missing lane rule")?, l, r)?
+                }
+                "packssdw" | "packsswb" | "packusdw" | "packuswb" => {
+                    let Some(Rule::Pack(wide, narrow, signed)) = rule else {
+                        anyhow::bail!("missing pack rule");
                     };
+                    let bits = wide.bits();
+                    let count = 64 / bits;
                     self.assemble(narrow, |b, i| {
-                        let parts = if lane == 0 { lhs } else { rhs };
-                        let x = b.emit(
-                            wide,
-                            Op::Extract {
-                                source: parts[usize::from(i / count)],
-                                offset: (i % count) * bits,
-                            },
-                        );
-                        // Bias signed order into unsigned order before clamping.
-                        let low = if name == "packusdw" {
-                            sign
-                        } else {
-                            sign - limit
-                        };
+                        let x = b.extract(wide, parts[usize::from(i / count)], (i % count) * bits);
+                        // Keep PACKUSWB's sign-bit test and unsigned upper clamp.
+                        if !signed && narrow == Type::I8 {
+                            let neg = b.extract(Type::I1, x, 15);
+                            let max = b.constant(wide, 255);
+                            let high = b.binary(Type::I1, Binary::Ult, max, x);
+                            let zero = b.constant(wide, 0);
+                            let clamp = b.select(wide, high, max, x);
+                            let value = b.select(wide, neg, zero, clamp);
+                            return b.extract(narrow, value, 0);
+                        }
+                        let sign = 1u64 << (bits - 1);
+                        let limit = 1u64 << (narrow.bits() - 1);
+                        let low = if signed { sign - limit } else { sign };
                         let min = b.constant(wide, low);
                         let max = b.constant(wide, low + 2 * limit - 1);
                         let sign = b.constant(wide, sign);
                         let biased = b.binary(wide, Binary::Xor, x, sign);
-
                         let below = b.binary(Type::I1, Binary::Ult, biased, min);
                         let above = b.binary(Type::I1, Binary::Ult, max, biased);
-                        let floor = b.emit(
-                            wide,
-                            Op::Select {
-                                condition: below,
-                                yes: min,
-                                no: biased,
-                            },
-                        );
-                        let word = b.emit(
-                            wide,
-                            Op::Select {
-                                condition: above,
-                                yes: max,
-                                no: floor,
-                            },
-                        );
-                        b.emit(
-                            narrow,
-                            Op::Extract {
-                                source: word,
-                                offset: 0,
-                            },
-                        )
+                        let floor = b.select(wide, below, min, biased);
+                        let word = b.select(wide, above, max, floor);
+                        b.extract(narrow, word, 0)
                     })
                 }
-                "phaddd" | "phsubd" => self.assemble(I32, |b, i| {
-                    let source = if lane == 0 { lhs } else { rhs }[usize::from(i)];
-                    let [x, y] = [0, 32].map(|offset| b.emit(I32, Op::Extract { source, offset }));
-                    b.binary(
-                        I32,
-                        if name == "phaddd" {
-                            Binary::Add
-                        } else {
-                            Binary::Sub
-                        },
-                        x,
-                        y,
-                    )
-                }),
-                "haddpd" | "hsubpd" => {
-                    let [lhs, rhs] = if lane == 0 { lhs } else { rhs };
-                    self.emit(
-                        I64,
-                        Op::ScalarFloat {
-                            kind: if name == "hsubpd" { Sub } else { Add },
-                            lhs,
-                            rhs,
-                        },
-                    )
+                "haddpd" | "hsubpd" => self.float(
+                    I64,
+                    if name == "hsubpd" { Sub } else { Add },
+                    parts[0],
+                    parts[1],
+                ),
+                "phaddd" | "phsubd" | "haddps" | "hsubps" => {
+                    let op = match (name, rule) {
+                        ("haddps" | "hsubps", _) => None,
+                        (_, Some(Rule::Horizontal(kind))) => Some(kind),
+                        _ => anyhow::bail!("missing horizontal rule"),
+                    };
+                    self.assemble(I32, |b, i| {
+                        let source = parts[usize::from(i)];
+                        let [x, y] = [0, 32].map(|offset| b.extract(I32, source, offset));
+                        match op {
+                            Some(kind) => b.binary(I32, kind, x, y),
+                            None => b.float(I32, if name == "hsubps" { Sub } else { Add }, x, y),
+                        }
+                    })
                 }
-                "haddps" | "hsubps" => self.assemble(I32, |b, i| {
-                    let source = (if lane == 0 { lhs } else { rhs })[usize::from(i)];
-                    let [lhs, rhs] =
-                        [0, 32].map(|offset| b.emit(I32, Op::Extract { source, offset }));
-                    b.emit(
-                        I32,
-                        Op::ScalarFloat {
-                            kind: if name == "hsubps" { Sub } else { Add },
-                            lhs,
-                            rhs,
-                        },
-                    )
-                }),
-                "packuswb" => self.assemble(Type::I8, |b, i| {
-                    let source = if lane == 0 { lhs } else { rhs };
-                    let word = b.emit(
-                        Type::I16,
-                        Op::Extract {
-                            source: source[usize::from(i / 4)],
-                            offset: 16 * (i % 4),
-                        },
-                    );
-                    let neg = b.emit(
-                        Type::I1,
-                        Op::Extract {
-                            source: word,
-                            offset: 15,
-                        },
-                    );
-                    let max = b.constant(Type::I16, 255);
-                    let high = b.binary(Type::I1, Binary::Ult, max, word);
-                    let zero = b.constant(Type::I16, 0);
-                    let clamp = b.emit(
-                        Type::I16,
-                        Op::Select {
-                            condition: high,
-                            yes: max,
-                            no: word,
-                        },
-                    );
-                    let clamped = b.emit(
-                        Type::I16,
-                        Op::Select {
-                            condition: neg,
-                            yes: zero,
-                            no: clamp,
-                        },
-                    );
-                    b.emit(
-                        Type::I8,
-                        Op::Extract {
-                            source: clamped,
-                            offset: 0,
-                        },
-                    )
-                }),
                 _ => {
                     let kind = match name {
                         "roundps" => Round(if predicate & 4 != 0 {
@@ -1055,14 +724,8 @@ impl Builder {
                         "sqrtps" | "sqrtpd" => Sqrt,
                         "rcpps" => ReciprocalEstimate,
                         "rsqrtps" => ReciprocalSqrtEstimate,
-                        "addsubpd" => {
-                            if lane == 0 {
-                                Sub
-                            } else {
-                                Add
-                            }
-                        }
-                        "addsubps" => Sub,
+                        "addsubpd" if lane == 1 => Add,
+                        "addsubpd" | "addsubps" => Sub,
                         "cvtdq2ps" => FromSigned,
                         "cvttps2dq" => ToSignedTruncate,
                         "cvtps2dq" => ToSignedNearest,
@@ -1075,59 +738,20 @@ impl Builder {
                         "maxps" | "maxpd" => Max,
                         _ => anyhow::bail!("unsupported packed operation"),
                     };
-                    if ty == I64 {
-                        self.emit(
-                            I64,
-                            Op::ScalarFloat {
-                                kind,
-                                lhs: if kind == Sqrt { r } else { l },
-                                rhs: r,
-                            },
-                        )
-                    } else {
-                        self.assemble(I32, |b, i| {
-                            let right = b.emit(
-                                I32,
-                                Op::Extract {
-                                    source: r,
-                                    offset: i * 32,
-                                },
-                            );
-                            let kind = if name == "addsubps" && i == 1 {
-                                Add
-                            } else {
-                                kind
-                            };
-                            let left = if matches!(
-                                kind,
-                                FromSigned
-                                    | Round(_)
-                                    | ToSignedTruncate
-                                    | ToSignedNearest
-                                    | Sqrt
-                                    | ReciprocalEstimate
-                                    | ReciprocalSqrtEstimate
-                            ) {
-                                right
-                            } else {
-                                b.emit(
-                                    I32,
-                                    Op::Extract {
-                                        source: l,
-                                        offset: i * 32,
-                                    },
-                                )
-                            };
-                            b.emit(
-                                I32,
-                                Op::ScalarFloat {
-                                    kind,
-                                    lhs: left,
-                                    rhs: right,
-                                },
-                            )
-                        })
-                    }
+                    self.assemble(ty, |b, i| {
+                        let right = b.element(ty, r, i);
+                        let left = if unary_float(kind) {
+                            right
+                        } else {
+                            b.element(ty, l, i)
+                        };
+                        let op = if name == "addsubps" && i == 1 {
+                            Add
+                        } else {
+                            kind
+                        };
+                        b.float(ty, op, left, right)
+                    })
                 }
             };
             self.set_lane(reg, lane, value);
@@ -1137,11 +761,6 @@ impl Builder {
 
     pub(super) fn scalar_float(&mut self, name: &str, dst: Operand, src: Operand) -> Result<()> {
         use crate::ir::{Location::*, ScalarFloat::*};
-        let low = |reg, ty| Register {
-            loc: Vector { reg, lane: 0 },
-            ty,
-            offset: 0,
-        };
         let from_int = matches!(name, "cvtsi2ss" | "cvtsi2sd");
         let to_int = matches!(name, "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si");
         let input = if from_int {
@@ -1151,25 +770,15 @@ impl Builder {
         } else {
             I64
         };
-        let rhs = if let Some(r) = xmm(src) {
-            self.get(low(r, input))
-        } else {
-            self.source(src, input)?
-        };
+        let rhs = self.scalar_input(src, input)?;
         if to_int {
             let d = register(dst)?;
-            let result = self.emit(
-                d.ty,
-                Op::ScalarFloat {
-                    kind: if name.starts_with("cvtt") {
-                        ToSignedTruncate
-                    } else {
-                        ToSignedNearest
-                    },
-                    lhs: rhs,
-                    rhs,
-                },
-            );
+            let kind = if name.starts_with("cvtt") {
+                ToSignedTruncate
+            } else {
+                ToSignedNearest
+            };
+            let result = self.float(d.ty, kind, rhs, rhs);
             return self.write(d, result);
         }
         let reg = xmm(dst).context("missing scalar destination")?;
@@ -1189,16 +798,13 @@ impl Builder {
             "maxsd" | "maxss" => Max,
             _ => anyhow::bail!("unsupported scalar operation"),
         };
-        let lhs = if matches!(
-            kind,
-            FromSigned | Convert | Sqrt | ReciprocalEstimate | ReciprocalSqrtEstimate
-        ) {
+        let lhs = if unary_float(kind) {
             rhs
         } else {
-            self.get(low(reg, input))
+            self.get(low_xmm(reg, input))
         };
         if matches!(kind, Compare | QuietCompare) {
-            let status = self.emit(Type::I8, Op::ScalarFloat { kind, lhs, rhs });
+            let status = self.float(Type::I8, kind, lhs, rhs);
             for (flag, bit) in [(Cf, 0), (Pf, 2), (Zf, 6)] {
                 self.flag_bit(flag, status, bit);
             }
@@ -1208,19 +814,8 @@ impl Builder {
             }
         } else {
             let ty = if name.ends_with("ss") { I32 } else { I64 };
-            let mut value = self.emit(ty, Op::ScalarFloat { kind, lhs, rhs });
-            if ty == I32 {
-                let base = self.read(Vector { reg, lane: 0 });
-                value = self.emit(
-                    I64,
-                    Op::Insert {
-                        base,
-                        part: value,
-                        offset: 0,
-                    },
-                );
-            }
-            self.set_lane(reg, 0, value);
+            let value = self.float(ty, kind, lhs, rhs);
+            self.scalar_result(reg, ty, value);
         }
         Ok(())
     }
@@ -1231,55 +826,24 @@ impl Builder {
         } else {
             I64
         };
-        let value = if let Some(reg) = xmm(src) {
-            self.get(Register {
-                loc: Vector { reg, lane: 0 },
-                ty,
-                offset: 0,
-            })
-        } else {
-            self.source(src, ty)?
-        };
+        let value = self.scalar_input(src, ty)?;
         if let Some(reg) = xmm(dst) {
             if xmm(src).is_some() && matches!(name, "movss" | "movsd") {
                 // Legacy scalar register copies preserve the other XMM bits.
-                let part = if ty == I32 {
-                    let base = self.read(Vector { reg, lane: 0 });
-                    self.emit(
-                        I64,
-                        Op::Insert {
-                            base,
-                            part: value,
-                            offset: 0,
-                        },
-                    )
-                } else {
-                    value
-                };
-                self.set_lane(reg, 0, part);
+                self.scalar_result(reg, ty, value);
             } else {
                 let lo = if ty == I32 {
-                    self.emit(
-                        I64,
-                        Op::Extend {
-                            source: value,
-                            signed: false,
-                        },
-                    )
+                    self.extend(I64, value, false)
                 } else {
                     value
                 };
                 let hi = self.constant(I64, 0);
-                self.set_lane(reg, 0, lo);
-                self.set_lane(reg, 1, hi);
+                self.set_pair(reg, [lo, hi]);
             }
             Ok(())
         } else {
             xmm(src).context("missing XMM source")?;
-            let place = match dst {
-                Operand::Register { .. } => Place::Reg(register(dst)?),
-                _ => self.place(dst)?,
-            };
+            let place = self.place(dst)?;
             ensure!(place.ty() == ty, "invalid scalar transfer width");
             self.write_place(place, value)
         }

@@ -177,6 +177,122 @@ packed_forms! {
     2 1 0xbe "vfnmsub231ps" "vfnmsub231pd";
 }
 
+// Two-operand VEX forms with reserved vvvv, a ModRM.reg destination,
+// and optionally an imm8. Widths refer to the source. Narrow memory
+// sources still use XMM for a register operand.
+#[derive(Clone, Copy)]
+enum Source {
+    Full,
+    Control,
+    Mask,
+    Narrow(u16),
+    Fraction(u16),
+    Duplicate,
+    BroadcastDouble,
+    BroadcastBlock,
+}
+
+// Decode and encode share one row. Decode-only rows still reserve their
+// mnemonic, even when the same operand shape is supported for another opcode.
+macro_rules! forms {
+    ($decode:ident, $encode_fn:ident, $source:ident; $($map:literal $pp:literal $op:literal $wide:tt $bits:tt $name:literal $encode:literal => $form:expr;)*) => {
+        fn $decode(map: u8, pp: u8, op: u8, wide: bool, bits: u16) -> Option<(&'static str, $source)> {
+            use $source::*;
+            match (map, pp, op, wide, bits) {
+                $(($map, $pp, $op, $wide, $bits) => Some(($name, $form)),)*
+                _ => None,
+            }
+        }
+
+        fn $encode_fn(name: &str) -> Option<(u8, u8, u8)> {
+            match name {
+                $($name => $encode.then_some(($map, $pp, $op)),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+// Map, pp, opcode, W and vector length (_ accepts either), mnemonic,
+// selected-encoder support and source rule. Encodable rows canonicalize W=0.
+forms! { decode_unary, unary_encoding, Source;
+    1 0 0x2e false 128 "vucomiss"       true  => Narrow(32);
+    1 1 0x2e false 128 "vucomisd"       true  => Narrow(64);
+    1 0 0x2f false 128 "vcomiss"        true  => Narrow(32);
+    1 1 0x2f false 128 "vcomisd"        true  => Narrow(64);
+    1 0 0x50 _     _   "vmovmskps"      true  => Mask;
+    1 1 0x50 _     _   "vmovmskpd"      true  => Mask;
+    1 0 0x5b _     _   "vcvtdq2ps"      true  => Full;
+    1 1 0x5b _     _   "vcvtps2dq"      false => Full;
+    1 2 0x5b _     _   "vcvttps2dq"     true  => Full;
+    1 2 0x12 _     _   "vmovsldup"      false => Full;
+    1 2 0x16 _     _   "vmovshdup"      false => Full;
+    1 3 0x12 _     _   "vmovddup"       false => Duplicate;
+    1 1 0x70 _     _   "vpshufd"        true  => Control;
+    1 2 0x70 _     _   "vpshufhw"       false => Control;
+    1 3 0x70 _     _   "vpshuflw"       false => Control;
+    1 1 0xd7 _     _   "vpmovmskb"      true  => Mask;
+    1 1 0xe6 false 128 "vcvttpd2dq"     true  => Full;
+    1 2 0xe6 _     _   "vcvtdq2pd"      true  => Fraction(2);
+    1 3 0xe6 false 128 "vcvtpd2dq"      true  => Full;
+    2 1 0x0e false _   "vtestps"        true  => Full;
+    2 1 0x13 false _   "vcvtph2ps"      false => Fraction(2);
+    2 1 0x17 false _   "vptest"         false => Full;
+    2 1 0x18 false _   "vbroadcastss"   true  => Narrow(32);
+    2 1 0x19 false _   "vbroadcastsd"   false => BroadcastDouble;
+    2 1 0x25 false _   "vpmovsxdq"      true  => Fraction(2);
+    2 1 0x32 false _   "vpmovzxbq"      false => Fraction(8);
+    2 1 0x35 false _   "vpmovzxdq"      true  => Fraction(2);
+    2 1 0x58 false _   "vpbroadcastd"   true  => Narrow(32);
+    2 1 0x59 false _   "vpbroadcastq"   true  => Narrow(64);
+    2 1 0x5a false _   "vbroadcasti128" false => BroadcastBlock;
+    2 1 0x78 false _   "vpbroadcastb"   false => Narrow(8);
+    2 1 0x79 false _   "vpbroadcastw"   false => Narrow(16);
+    3 1 0x00 true  256 "vpermq"         false => Control;
+    3 1 0x04 false _   "vpermilps"      true  => Control;
+    3 1 0x08 false _   "vroundps"       true  => Control;
+    3 1 0x09 false _   "vroundpd"       false => Control;
+}
+
+// Forms with a vvvv source and a nonuniform right operand or control.
+enum Rhs {
+    Full,
+    Scalar(u16),
+    RegisterOnly,
+    Control,
+    ScalarControl(u64),
+    Predicate,
+    Blend,
+    Insert(u16),
+}
+
+forms! { decode_binary, binary_encoding, Rhs;
+    1 3 0xc2 false 128 "vcmpsd"      true  => ScalarControl(7);
+    3 1 0x0b false 128 "vroundsd"    true  => ScalarControl(3);
+    1 0 0x16 false 128 "vmovlhps"    true  => RegisterOnly;
+    1 1 0x7c false 128 "vhaddpd"     true  => Full;
+    3 1 0x02 false _   "vpblendd"    false => Control;
+    3 1 0x0e false _   "vpblendw"    false => Control;
+    3 1 0x0c false _   "vblendps"    true  => Control;
+    3 1 0x06 false 256 "vperm2f128"  true  => Control;
+    3 1 0x46 false 256 "vperm2i128"  false => Control;
+    1 0 0xc2 _     _   "vcmpps"      true  => Predicate;
+    3 1 0x4a false _   "vblendvps"   false => Blend;
+    1 0 0xc6 _     _   "vshufps"     true  => Control;
+    1 1 0xc6 _     _   "vshufpd"     true  => Control;
+    2 1 0xdc false _   "vaesenc"     true  => Full;
+    2 1 0xdd false _   "vaesenclast" true  => Full;
+    3 1 0x44 false _   "vpclmulqdq"  true  => Control;
+    3 1 0x0f false _   "vpalignr"    false => Control;
+    3 1 0x18 false 256 "vinsertf128" true  => Insert(128);
+    3 1 0x38 false 256 "vinserti128" false => Insert(128);
+    3 1 0x22 false 128 "vpinsrd"     false => Insert(32);
+    3 1 0x22 true  128 "vpinsrq"     false => Insert(64);
+}
+
+// VEX uses vvvv for the destination and ModRM.reg for the group digit.
+use super::sse::VEX_SHIFTS as SHIFTS;
+
 impl Reader<'_> {
     pub(super) fn vex(&mut self, lead: u8) -> Result<(&'static str, Vec<Operand>, Flow)> {
         ensure!(
@@ -329,188 +445,104 @@ impl Reader<'_> {
             );
             return Ok((if load { "vldmxcsr" } else { "vstmxcsr" }, vec![slot], next));
         }
-        if let Some((name, mem)) = decode_scalar(map, pp | (u8::from(wide) << 7), op) {
+        let binary = if let Some((name, mem)) = decode_scalar(map, pp | (u8::from(wide) << 7), op) {
             ensure!(bits == 128, "unsupported scalar VEX length");
-            let m = self.byte()?;
-            return Ok((
-                name,
-                vec![
-                    self.reg_field(m, 128),
-                    self.reg(src, 128),
-                    self.rm(m, if m >= 192 { 128 } else { mem })?,
-                ],
-                next,
-            ));
-        }
-        if bits == 128 && !wide {
-            let scalar = match (map, pp, op) {
-                (1, 3, 0xc2) => Some("vcmpsd"),
-                (3, 1, 0x0b) => Some("vroundsd"),
-                _ => None,
-            };
-            if let Some(name) = scalar {
-                let m = self.byte()?;
-                let mut args = vec![
-                    self.reg_field(m, 128),
-                    self.reg(src, 128),
-                    self.rm(m, if m >= 192 { 128 } else { 64 })?,
-                ];
-                let control = self.immediate(8, false)?;
-                ensure!(
-                    matches!(
-                        (name, control),
-                        ("vcmpsd", Operand::Immediate { raw: 0..=7, .. })
-                            | ("vroundsd", Operand::Immediate { raw: 0..=3, .. })
-                    ),
-                    "unsupported scalar control"
-                );
-                args.push(control);
-                return Ok((name, args, next));
-            }
-            if (map, pp, op) == (1, 0, 0x16) {
-                let m = self.byte()?;
-                ensure!(m >= 192, "VMOVLHPS requires register operands");
-                return Ok((
-                    "vmovlhps",
-                    vec![self.reg_field(m, 128), self.reg(src, 128), self.rm(m, 128)?],
-                    next,
-                ));
-            }
-        }
-        let binary = match (map, pp, op) {
-            (1, 1, 0x7c) if bits == 128 && !wide => Some("vhaddpd"),
-            (3, 1, 0x02) if !wide => Some("vpblendd"),
-            (3, 1, 0x0e) if !wide => Some("vpblendw"),
-            (3, 1, 0x0c) if !wide => Some("vblendps"),
-            (3, 1, 0x06) if !wide && bits == 256 => Some("vperm2f128"),
-            (3, 1, 0x46) if !wide && bits == 256 => Some("vperm2i128"),
-            (1, 0, 0xc2) => Some("vcmpps"),
-            (3, 1, 0x4a) if !wide => Some("vblendvps"),
-            (1, 0, 0xc6) => Some("vshufps"),
-            (1, 1, 0xc6) => Some("vshufpd"),
-            (2, 1, 0xdc) if !wide => Some("vaesenc"),
-            (2, 1, 0xdd) if !wide => Some("vaesenclast"),
-            (3, 1, 0x44) if !wide => Some("vpclmulqdq"),
-            (3, 1, 0x0f) if !wide => Some("vpalignr"),
-            _ => decode_packed(map, pp, op, wide),
+            Some((name, Rhs::Scalar(mem)))
+        } else {
+            decode_binary(map, pp, op, wide, bits)
+                .or_else(|| decode_packed(map, pp, op, wide).map(|name| (name, Rhs::Full)))
         };
-        if let Some(name) = binary {
+        if let Some((name, rhs)) = binary {
+            use Rhs::*;
             let m = self.byte()?;
+            let width = match rhs {
+                Scalar(mem) if m < 192 => mem,
+                ScalarControl(_) if m < 192 => 64,
+                RegisterOnly if m < 192 => bail!("VMOVLHPS requires register operands"),
+                Insert(width) => width,
+                _ => bits,
+            };
             let mut args = vec![
                 self.reg_field(m, bits),
                 self.reg(src, bits),
-                self.rm(m, bits)?,
+                self.rm(m, width)?,
             ];
-            if name == "vblendvps" {
-                // The fourth register is encoded in imm8[7:4].
-                let control = self.byte()?;
-                ensure!(control & 15 == 0, "noncanonical VBLENDVPS control");
-                args.push(self.reg(usize::from(control >> 4), bits));
-            } else if name == "vcmpps" {
-                let control = self.immediate(8, false)?;
-                ensure!(
-                    matches!(control, Operand::Immediate { raw: 0..=7, .. }),
-                    "unsupported VCMPPS predicate"
-                );
-                args.push(control);
-            } else if map == 3 || op == 0xc6 {
+            match rhs {
+                Blend => {
+                    // The fourth register is encoded in imm8[7:4].
+                    let control = self.byte()?;
+                    ensure!(control & 15 == 0, "noncanonical VBLENDVPS control");
+                    args.push(self.reg(usize::from(control >> 4), bits));
+                }
+                Control | Insert(_) | ScalarControl(_) | Predicate => {
+                    let control = self.immediate(8, false)?;
+                    if let ScalarControl(max) = rhs {
+                        ensure!(
+                            matches!(control, Operand::Immediate { raw, .. } if raw <= max),
+                            "unsupported scalar control"
+                        );
+                    } else if matches!(rhs, Predicate) {
+                        ensure!(
+                            matches!(control, Operand::Immediate { raw: 0..=7, .. }),
+                            "unsupported VCMPPS predicate"
+                        );
+                    }
+                    args.push(control);
+                }
+                Full | Scalar(_) | RegisterOnly => {}
+            }
+            return Ok((name, args, next));
+        }
+        if let (1, 1, 0x71..=0x73) = (map, pp, op) {
+            let m = self.byte()?;
+            ensure!(m >= 0xc0, "expected VEX shift register");
+            let Some(&(_, _, name, _)) = SHIFTS
+                .iter()
+                .find(|&&(opcode, digit, _, _)| opcode == op && digit == (m >> 3) & 7)
+            else {
+                bail!("unsupported VEX shift");
+            };
+            let args = vec![
+                self.reg(src, bits),
+                self.rm(m, bits)?,
+                self.immediate(8, false)?,
+            ];
+            return Ok((name, args, next));
+        }
+        ensure!(src == 0, "unsupported VEX source or reserved vvvv");
+        if let Some((name, source)) = decode_unary(map, pp, op, wide, bits) {
+            use Source::*;
+            let m = self.byte()?;
+            let reg = m >= 0xc0;
+            let (dst, rm) = match source {
+                Full | Control => (bits, bits),
+                Mask => {
+                    if op == 0xd7 {
+                        ensure!(reg, "expected vector register for vpmovmskb");
+                    } else {
+                        ensure!(reg, "VMOVMSK requires register source");
+                    }
+                    (32, bits)
+                }
+                Narrow(width) => (bits, if reg { 128 } else { width }),
+                Fraction(divisor) => (bits, if reg { 128 } else { bits / divisor }),
+                Duplicate => (bits, if !reg && bits == 128 { 64 } else { bits }),
+                BroadcastDouble => {
+                    ensure!(bits == 256, "invalid vbroadcastsd");
+                    (bits, if reg { 128 } else { 64 })
+                }
+                BroadcastBlock => {
+                    ensure!(bits == 256 && !reg, "invalid vbroadcasti128");
+                    (bits, 128)
+                }
+            };
+            let mut args = vec![self.reg_field(m, dst), self.rm(m, rm)?];
+            if matches!(source, Control) {
                 args.push(self.immediate(8, false)?);
             }
             return Ok((name, args, next));
         }
-        match (map, pp, op) {
-            (1, 1, 0x71..=0x73) => {
-                let m = self.byte()?;
-                ensure!(m >= 0xc0, "expected VEX shift register");
-                let name = match (op, (m >> 3) & 7) {
-                    (0x71, 2) => "vpsrlw",
-                    (0x72, 2) => "vpsrld",
-                    (0x73, 2) => "vpsrlq",
-                    (0x73, 3) => "vpsrldq",
-                    (0x71, 4) => "vpsraw",
-                    (0x72, 4) => "vpsrad",
-                    (0x71, 6) => "vpsllw",
-                    (0x72, 6) => "vpslld",
-                    (0x73, 6) => "vpsllq",
-                    (0x73, 7) => "vpslldq",
-                    _ => bail!("unsupported VEX shift"),
-                };
-                return Ok((
-                    name,
-                    vec![
-                        self.reg(src, bits),
-                        self.rm(m, bits)?,
-                        self.immediate(8, false)?,
-                    ],
-                    next,
-                ));
-            }
-            (3, 1, 0x18 | 0x38) if !wide && bits == 256 => {
-                let m = self.byte()?;
-                return Ok((
-                    if op == 0x18 {
-                        "vinsertf128"
-                    } else {
-                        "vinserti128"
-                    },
-                    vec![
-                        self.reg_field(m, bits),
-                        self.reg(src, bits),
-                        self.rm(m, 128)?,
-                        self.immediate(8, false)?,
-                    ],
-                    next,
-                ));
-            }
-            (3, 1, 0x22) if bits == 128 => {
-                let m = self.byte()?;
-                return Ok((
-                    if wide { "vpinsrq" } else { "vpinsrd" },
-                    vec![
-                        self.reg_field(m, 128),
-                        self.reg(src, 128),
-                        self.rm(m, if wide { 64 } else { 32 })?,
-                        self.immediate(8, false)?,
-                    ],
-                    next,
-                ));
-            }
-            _ => {}
-        }
-        ensure!(src == 0, "unsupported VEX source or reserved vvvv");
-        if (map, pp, op) == (1, 1, 0xe6) && bits == 128 && !wide {
-            return Ok(("vcvttpd2dq", self.two_operands(128, 128, true)?, next));
-        }
         let (name, args) = match (map, pp, op) {
-            (1, 0 | 1, 0x50) => {
-                let m = self.byte()?;
-                ensure!(m >= 192, "VMOVMSK requires register source");
-                let name = if pp == 0 { "vmovmskps" } else { "vmovmskpd" };
-                (name, vec![self.reg_field(m, 32), self.rm(m, bits)?])
-            }
-            (2, 1, 0x0e) if !wide => ("vtestps", self.two_operands(bits, bits, true)?),
-            (1, 3, 0xe6) if bits == 128 && !wide => {
-                ("vcvtpd2dq", self.two_operands(128, 128, true)?)
-            }
-            (1, 0 | 1, 0x2e | 0x2f) if bits == 128 && !wide => {
-                let m = self.byte()?;
-                let width = if m >= 0xc0 {
-                    128
-                } else if pp == 0 {
-                    32
-                } else {
-                    64
-                };
-                (
-                    match (op, pp) {
-                        (0x2e, 0) => "vucomiss",
-                        (0x2e, _) => "vucomisd",
-                        (0x2f, 0) => "vcomiss",
-                        _ => "vcomisd",
-                    },
-                    vec![self.reg_field(m, 128), self.rm(m, width)?],
-                )
-            }
             (3, 1, 0x16) if bits == 128 => {
                 let mut args = self.two_operands(128, if wide { 64 } else { 32 }, false)?;
                 args.push(self.immediate(8, false)?);
@@ -524,57 +556,6 @@ impl Reader<'_> {
                 );
                 (if op == 0x2b { "vmovntps" } else { "vmovntdq" }, args)
             }
-            (1, 0, 0x5b) => ("vcvtdq2ps", self.two_operands(bits, bits, true)?),
-            (1, 1, 0x5b) => ("vcvtps2dq", self.two_operands(bits, bits, true)?),
-            (1, 2, 0x5b) => ("vcvttps2dq", self.two_operands(bits, bits, true)?),
-            (1, 3, 0x12) => {
-                let m = self.byte()?;
-                (
-                    "vmovddup",
-                    vec![
-                        self.reg_field(m, bits),
-                        self.rm(m, if m < 0xc0 && bits == 128 { 64 } else { bits })?,
-                    ],
-                )
-            }
-            (1, 2, 0xe6) => {
-                // The input is XMM or half as many bytes as the result.
-                let m = self.byte()?;
-                (
-                    "vcvtdq2pd",
-                    vec![
-                        self.reg_field(m, bits),
-                        self.rm(m, if m >= 0xc0 { 128 } else { bits / 2 })?,
-                    ],
-                )
-            }
-            (2, 1, 0x13) if !wide => {
-                let m = self.byte()?;
-                (
-                    "vcvtph2ps",
-                    vec![
-                        self.reg_field(m, bits),
-                        self.rm(m, if m >= 0xc0 { 128 } else { bits / 2 })?,
-                    ],
-                )
-            }
-            (3, 1, 0x04 | 0x08 | 0x09) if !wide => {
-                let mut args = self.two_operands(bits, bits, true)?;
-                args.push(self.immediate(8, false)?);
-                (
-                    match op {
-                        4 => "vpermilps",
-                        8 => "vroundps",
-                        _ => "vroundpd",
-                    },
-                    args,
-                )
-            }
-            (3, 1, 0x00) if wide && bits == 256 => {
-                let mut args = self.two_operands(256, 256, true)?;
-                args.push(self.immediate(8, false)?);
-                ("vpermq", args)
-            }
             (1, 0, 0x77) => (
                 if bits == 128 {
                     "vzeroupper"
@@ -587,28 +568,6 @@ impl Reader<'_> {
                 if wide { "vmovq" } else { "vmovd" },
                 self.two_operands(128, if wide { 64 } else { 32 }, op == 0x6e)?,
             ),
-            (1, 1, 0xd7) => {
-                let m = self.byte()?;
-                ensure!(m >= 0xc0, "expected vector register for vpmovmskb");
-                ("vpmovmskb", vec![self.reg_field(m, 32), self.rm(m, bits)?])
-            }
-            (1, 1..=3, 0x70) => {
-                let mut args = self.two_operands(bits, bits, true)?;
-                args.push(self.immediate(8, false)?);
-                (
-                    match pp {
-                        1 => "vpshufd",
-                        2 => "vpshufhw",
-                        _ => "vpshuflw",
-                    },
-                    args,
-                )
-            }
-            (1, 2, 0x12 | 0x16) => (
-                if op == 0x12 { "vmovsldup" } else { "vmovshdup" },
-                self.two_operands(bits, bits, true)?,
-            ),
-            (2, 1, 0x17) if !wide => ("vptest", self.two_operands(bits, bits, true)?),
             (1, 2, 0x7e) | (1, 1, 0xd6) if bits == 128 => {
                 let m = self.byte()?;
                 let reg = self.reg_field(m, 128);
@@ -620,36 +579,6 @@ impl Reader<'_> {
                     } else {
                         vec![rm, reg]
                     },
-                )
-            }
-            (2, 1, 0x18 | 0x19 | 0x78 | 0x79 | 0x58 | 0x59 | 0x5a | 0x25 | 0x32 | 0x35)
-                if !wide =>
-            {
-                let m = self.byte()?;
-                let (name, mem_bits) = match op {
-                    0x18 => ("vbroadcastss", 32),
-                    0x19 => {
-                        ensure!(bits == 256, "invalid vbroadcastsd");
-                        ("vbroadcastsd", 64)
-                    }
-                    0x78 => ("vpbroadcastb", 8),
-                    0x79 => ("vpbroadcastw", 16),
-                    0x58 => ("vpbroadcastd", 32),
-                    0x59 => ("vpbroadcastq", 64),
-                    0x5a => {
-                        ensure!(bits == 256 && m < 0xc0, "invalid vbroadcasti128");
-                        ("vbroadcasti128", 128)
-                    }
-                    0x25 => ("vpmovsxdq", bits / 2),
-                    0x32 => ("vpmovzxbq", bits / 8),
-                    _ => ("vpmovzxdq", bits / 2),
-                };
-                (
-                    name,
-                    vec![
-                        self.reg_field(m, bits),
-                        self.rm(m, if m >= 0xc0 { 128 } else { mem_bits })?,
-                    ],
                 )
             }
             (3, 1, 0x19 | 0x39) if !wide && bits == 256 => {
@@ -722,14 +651,8 @@ pub(super) fn encode(i: &super::Decoded, wide_disp: bool) -> Result<super::encod
             .iter()
             .any(|op| matches!(op, Register { bits: 256, .. }));
     let (map, pp, op, field, src, rm) = match (i.mnemonic, ops) {
-        ("vpermilps", [dst, src]) => (3, 1, 0x04, n(dst)?, 0, src),
-        ("vperm2f128", [dst, a, b]) => (3, 1, 0x06, n(dst)?, n(a)?, b),
-        ("vblendps", [dst, a, b]) => (3, 1, 0x0c, n(dst)?, n(a)?, b),
-        ("vinsertf128", [dst, a, b]) => (3, 1, 0x18, n(dst)?, n(a)?, b),
         ("vextractf128", [dst, src]) => (3, 1, 0x19, n(src)?, 0, dst),
         ("vextracti128", [dst, src]) => (3, 1, 0x39, n(src)?, 0, dst),
-        ("vshufps", [dst, a, b]) => (1, 0, 0xc6, n(dst)?, n(a)?, b),
-        ("vshufpd", [dst, a, b]) => (1, 1, 0xc6, n(dst)?, n(a)?, b),
         ("vzeroupper", []) if imm.is_none() => {
             return Ok(Encoded {
                 bytes: vec![197, 248, 119],
@@ -759,53 +682,19 @@ pub(super) fn encode(i: &super::Decoded, wide_disp: bool) -> Result<super::encod
         ("vcvtps2pd", [dst, src]) => (1, 0, 0x5a, n(dst)?, 0, src),
         ("vcvtss2sd", [dst, a, b]) => (1, 2, 0x5a, n(dst)?, n(a)?, b),
         ("vcvtsd2ss", [dst, a, b]) => (1, 3, 0x5a, n(dst)?, n(a)?, b),
-        ("vcvtss2si", [dst, src]) => (
-            1,
-            if matches!(dst, Register { bits: 64, .. }) {
-                130
+        ("vcvtss2si" | "vcvttsd2si", [dst, src]) => {
+            let (pp, op) = if i.mnemonic == "vcvtss2si" {
+                (2, 0x2d)
             } else {
-                2
-            },
-            0x2d,
-            n(dst)?,
-            0,
-            src,
-        ),
-        ("vcvtsi2ss", [dst, a, b]) => (
-            1,
-            if matches!(b, Register { bits: 64, .. } | Memory { bits: 64, .. }) {
-                130
-            } else {
-                2
-            },
-            0x2a,
-            n(dst)?,
-            n(a)?,
-            b,
-        ),
-        ("vpshufd", [dst, src]) => (1, 1, 0x70, n(dst)?, 0, src),
-        ("vcvtdq2pd", [dst, src]) => (1, 2, 0xe6, n(dst)?, 0, src),
-        ("vcomiss" | "vcomisd", [a, b]) => {
-            (1, u8::from(i.mnemonic == "vcomisd"), 0x2f, n(a)?, 0, b)
+                (3, 0x2c)
+            };
+            let w = matches!(dst, Register { bits: 64, .. });
+            (1, pp | (u8::from(w) << 7), op, n(dst)?, 0, src)
         }
-        ("vcmpsd", [dst, a, b]) => (1, 3, 0xc2, n(dst)?, n(a)?, b),
-        ("vroundsd", [dst, a, b]) => (3, 1, 0x0b, n(dst)?, n(a)?, b),
-        ("vmovlhps", [dst, a, b]) => (1, 0, 0x16, n(dst)?, n(a)?, b),
-        ("vhaddpd", [dst, a, b]) => (1, 1, 0x7c, n(dst)?, n(a)?, b),
-        ("vcvttpd2dq", [dst, src]) => (1, 1, 0xe6, n(dst)?, 0, src),
-        ("vcvttsd2si", [dst, src]) => (
-            1,
-            if matches!(dst, Register { bits: 64, .. }) {
-                131
-            } else {
-                3
-            },
-            0x2c,
-            n(dst)?,
-            0,
-            src,
-        ),
-        ("vcvtpd2dq", [dst, src]) => (1, 3, 0xe6, n(dst)?, 0, src),
+        ("vcvtsi2ss", [dst, a, b]) => {
+            let w = matches!(b, Register { bits: 64, .. } | Memory { bits: 64, .. });
+            (1, 2 | (u8::from(w) << 7), 0x2a, n(dst)?, n(a)?, b)
+        }
         ("vmovsd", [dst @ Memory { .. }, src]) => (1, 3, 0x11, n(src)?, 0, dst),
         ("vmovsd", [dst, src @ Memory { .. }]) => (1, 3, 0x10, n(dst)?, 0, src),
         ("vmovsd", [dst, a, b]) => {
@@ -817,47 +706,9 @@ pub(super) fn encode(i: &super::Decoded, wide_disp: bool) -> Result<super::encod
         }
         ("vmovss", [dst @ Memory { .. }, src]) => (1, 2, 0x11, n(src)?, 0, dst),
         ("vmovss", [dst, src @ Memory { .. }]) => (1, 2, 0x10, n(dst)?, 0, src),
-        ("vcvtdq2ps", [dst, src]) => (1, 0, 0x5b, n(dst)?, 0, src),
-        ("vcvttps2dq", [dst, src]) => (1, 2, 0x5b, n(dst)?, 0, src),
-        ("vroundps", [dst, src]) => (3, 1, 0x08, n(dst)?, 0, src),
-        ("vtestps", [a, b]) => (2, 1, 0x0e, n(a)?, 0, b),
-        ("vpmovmskb", [dst, src]) => (1, 1, 0xd7, n(dst)?, 0, src),
-        ("vmovmskps" | "vmovmskpd", [dst, src]) => (
-            1,
-            u8::from(i.mnemonic == "vmovmskpd"),
-            0x50,
-            n(dst)?,
-            0,
-            src,
-        ),
         ("vblendvps", [dst, a, b, mask]) if imm.is_none() => {
             imm = Some(n(mask)? << 4);
             (3, 1, 0x4a, n(dst)?, n(a)?, b)
-        }
-        ("vpmovsxdq", [dst, src]) => (2, 1, 0x25, n(dst)?, 0, src),
-        ("vpmovzxdq", [dst, src]) => (2, 1, 0x35, n(dst)?, 0, src),
-        ("vpbroadcastq", [dst, src]) => (2, 1, 0x59, n(dst)?, 0, src),
-        ("vpsllq" | "vpsrlq", [dst, src]) => (
-            1,
-            1,
-            0x73,
-            if i.mnemonic == "vpsllq" { 6 } else { 2 },
-            n(dst)?,
-            src,
-        ),
-        ("vpsllw", [dst, src]) => (1, 1, 0x71, 6, n(dst)?, src),
-        ("vpsrld", [dst, src]) => (1, 1, 0x72, 2, n(dst)?, src),
-        ("vpslld" | "vpsrad", [dst, src]) => (
-            1,
-            1,
-            0x72,
-            if i.mnemonic == "vpslld" { 6 } else { 4 },
-            n(dst)?,
-            src,
-        ),
-        ("vpbroadcastd", [dst, src]) => (2, 1, 0x58, n(dst)?, 0, src),
-        ("vucomiss" | "vucomisd", [a, b]) => {
-            (1, u8::from(i.mnemonic == "vucomisd"), 0x2e, n(a)?, 0, b)
         }
         ("vpextrd" | "vpextrq", [dst, src]) => (
             3,
@@ -889,8 +740,6 @@ pub(super) fn encode(i: &super::Decoded, wide_disp: bool) -> Result<super::encod
                 (1, pp, opcode, n(a)?, 0, b)
             }
         }
-        ("vcmpps", [dst, a, b]) => (1, 0, 0xc2, n(dst)?, n(a)?, b),
-        ("vbroadcastss", [dst, a]) => (2, 1, 0x18, n(dst)?, 0, a),
         ("vmovdqu" | "vmovdqa", [a, b]) => {
             let pp = if i.mnemonic == "vmovdqa" { 1 } else { 2 };
             if matches!(a, Memory { .. }) {
@@ -920,27 +769,23 @@ pub(super) fn encode(i: &super::Decoded, wide_disp: bool) -> Result<super::encod
                 (1, pp, 126, n(b)?, 0, a)
             }
         }
-        ("vpslldq" | "vpsrldq", [a, b]) => (
-            1,
-            1,
-            115,
-            if i.mnemonic == "vpslldq" { 7 } else { 3 },
-            n(a)?,
-            b,
-        ),
-        (name, [dst, a, b]) => {
-            if let Some((map, pp, opcode)) = scalar_encoding(name).or_else(|| packed_encoding(name))
-            {
-                (map, pp, opcode, n(dst)?, n(a)?, b)
+        (name, [dst, src]) => {
+            if let Some((map, pp, op)) = unary_encoding(name) {
+                (map, pp, op, n(dst)?, 0, src)
             } else {
-                let (map, op) = match name {
-                    "vpclmulqdq" => (3, 68),
-                    "vaesenc" => (2, 220),
-                    "vaesenclast" => (2, 221),
-                    _ => bail!("unsupported VEX instruction"),
-                };
-                (map, 1, op, n(dst)?, n(a)?, b)
+                let &(op, field, _, _) = SHIFTS
+                    .iter()
+                    .find(|&&(_, _, mnemonic, emit)| emit && mnemonic == name)
+                    .context("unsupported VEX operands")?;
+                (1, 1, op, field, n(dst)?, src)
             }
+        }
+        (name, [dst, a, b]) => {
+            let (map, pp, opcode) = scalar_encoding(name)
+                .or_else(|| packed_encoding(name))
+                .or_else(|| binary_encoding(name))
+                .context("unsupported VEX instruction")?;
+            (map, pp, opcode, n(dst)?, n(a)?, b)
         }
         _ => bail!("unsupported VEX operands"),
     };

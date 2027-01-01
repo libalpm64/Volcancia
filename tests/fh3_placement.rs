@@ -1,7 +1,10 @@
 //! Assemble a synthetic PE for static inspection. No fixture code is run.
 #![cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
 
-use std::{fs, process::Command};
+#[path = "native/assembly.rs"]
+mod assembly;
+use assembly::write_assembly;
+use std::fs;
 use volcanica::{
     cfg::Analyzer,
     codegen::framed::{CompiledRange, RangeCompiler},
@@ -13,32 +16,18 @@ fn fixture() -> Vec<u8> {
 
 fn fixture_with_catch(rethrow: u8) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
-    let run = |tool: &str, args: &[&str]| {
-        assert!(
-            Command::new(tool)
-                .current_dir(dir.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    };
+    let run = |tool: &str, args: &[&str]| assembly::run(dir.path(), tool, args);
     fs::write(
         dir.path().join("vcrt.def"),
         "LIBRARY VCRUNTIME140.dll\nEXPORTS\n__CxxFrameHandler3\n_CxxThrowException\n",
     )
     .unwrap();
     run("dlltool", &["-d", "vcrt.def", "-l", "vcrt.a"]);
-    fs::write(
+    write_assembly(
         dir.path().join("late.s"),
         r#"
 .text
-.globl late
-.seh_proc late
-late:
-subq $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func late, 56
 movq $-2,40(%rsp)
 threshold:
 call cleanup
@@ -52,21 +41,15 @@ ret
 .text
 .seh_endproc
 .p2align 4
-.seh_proc cleanup
-cleanup:
-.seh_endprologue
-ret
-.seh_endproc
+seh_func cleanup, 0, local=1
+seh_return
 
 .if scoped
 .data
 dynamic_amount: .long 33
 .text
 .p2align 4
-.globl limit_probe
-.seh_proc limit_probe
-limit_probe:
-.seh_endprologue
+seh_func limit_probe, 0
 .byte 0x48,0x83,0xec,0x10,0x4c,0x89,0x14,0x24,0x4c,0x89,0x5c,0x24,0x08,0x4d,0x33,0xdb,0x4c,0x8d,0x54,0x24,0x18,0x4c,0x2b,0xd0,0x4d,0x0f,0x42,0xd3,0x65,0x4c,0x8b,0x1c,0x25,0x10,0x00,0x00,0x00,0x4d,0x3b,0xd3,0x73,0x16,0x66,0x41,0x81,0xe2,0x00,0xf0,0x4d,0x8d,0x9b,0x00,0xf0,0xff,0xff,0x41,0xc6,0x03,0x00,0x4d,0x3b,0xd3,0x75,0xf0,0x4c,0x8b,0x14,0x24,0x4c,0x8b,0x5c,0x24,0x08,0x48,0x83,0xc4,0x10,0xc3
 .seh_endproc
 .endif
@@ -74,17 +57,12 @@ limit_probe:
 # A second owner and its outlined catch share the same IP map.
 .globl owner,catch_target
 .p2align 4
-.seh_proc owner
-owner:
+seh_func owner, local=1
 .if realign
-pushq %rbp
-.seh_pushreg %rbp
-pushq %rsi
-.seh_pushreg %rsi
-pushq %rbx
-.seh_pushreg %rbx
-subq $128,%rsp
-.seh_stackalloc 128
+seh_push rbp
+seh_push rsi
+seh_push rbx
+seh_alloc 128
 leaq 64(%rsp),%rbp
 .seh_setframe %rbp,64
 .seh_endprologue
@@ -94,17 +72,14 @@ movq %rbp,112(%rbx)
 movq $-2,56(%rbp)
 movl %ecx,80(%rbx)
 .elseif returning
-pushq %rbp
-.seh_pushreg %rbp
-subq $48,%rsp
-.seh_stackalloc 48
+seh_push rbp
+seh_alloc 48
 leaq 48(%rsp),%rbp
 .seh_setframe %rbp,48
 .seh_endprologue
 movq $-2,-8(%rbp)
 .else
-subq $56,%rsp
-.seh_stackalloc 56
+seh_alloc 56
 .seh_endprologue
 movq $-2,40(%rsp)
 .endif
@@ -162,16 +137,12 @@ ret
 .seh_endproc
 
 .p2align 4
-.seh_proc outlined
-outlined:
+seh_func outlined, local=1
 movq %rdx,16(%rsp)
 .if terminal
-pushq %rbp
-.seh_pushreg %rbp
-pushq %rsi
-.seh_pushreg %rsi
-subq $56,%rsp
-.seh_stackalloc 56
+seh_push rbp
+seh_push rsi
+seh_alloc 56
 leaq 48(%rdx),%rbp
 movaps %xmm6,32(%rsp)
 .seh_savexmm %xmm6,32
@@ -197,17 +168,13 @@ call _CxxThrowException
 int3
 .elseif rethrow
 .if iterator
-pushq %rbx
-.seh_pushreg %rbx
+seh_push rbx
 .endif
-pushq %rbp
-.seh_pushreg %rbp
+seh_push rbp
 .if iterator
-pushq %rdi
-.seh_pushreg %rdi
+seh_push rdi
 .endif
-subq $32,%rsp
-.seh_stackalloc 32
+seh_alloc 32
 .seh_endprologue
 .byte 0x48,0x8b,0xea
 catch_target:
@@ -231,14 +198,10 @@ call cleanup
 call _CxxThrowException
 nop
 .elseif realign
-pushq %rbp
-.seh_pushreg %rbp
-pushq %rsi
-.seh_pushreg %rsi
-pushq %rbx
-.seh_pushreg %rbx
-subq $32,%rsp
-.seh_stackalloc 32
+seh_push rbp
+seh_push rsi
+seh_push rbx
+seh_alloc 32
 leaq 64(%rdx),%rbp
 .seh_endprologue
 andq $-64,%rdx
@@ -261,10 +224,8 @@ popq %rsi
 popq %rbp
 ret
 .elseif returning
-pushq %rbp
-.seh_pushreg %rbp
-subq $32,%rsp
-.seh_stackalloc 32
+seh_push rbp
+seh_alloc 32
 leaq 48(%rdx),%rbp
 .seh_endprologue
 catch_target:
@@ -279,8 +240,7 @@ addq $32,%rsp
 popq %rbp
 ret
 .else
-subq $40,%rsp
-.seh_stackalloc 40
+seh_alloc 40
 .seh_endprologue
 catch_target:
 leaq resume(%rip),%rax
@@ -295,14 +255,11 @@ ret
 
 .if (rethrow == 2) || multi
 .p2align 4
-.seh_proc second_catch
-second_catch:
+seh_func second_catch, local=1
 movq %rdx,16(%rsp)
 .if multi
-pushq %rbp
-.seh_pushreg %rbp
-subq $32,%rsp
-.seh_stackalloc 32
+seh_push rbp
+seh_alloc 32
 leaq 48(%rdx),%rbp
 .seh_endprologue
 .if multi == 2
@@ -319,10 +276,8 @@ addq $32,%rsp
 popq %rbp
 ret
 .else
-pushq %rbp
-.seh_pushreg %rbp
-subq $32,%rsp
-.seh_stackalloc 32
+seh_push rbp
+seh_alloc 32
 .seh_endprologue
 .byte 0x48,0x8b,0xea
 second_target:
@@ -473,12 +428,7 @@ descriptor
 
 .text
 .p2align 4
-.globl dispatch_caller
-.seh_proc dispatch_caller
-dispatch_caller:
-subq $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func dispatch_caller, 56
 movq $-2,40(%rsp)
 cmpq $1,%rcx
 ja default_case
@@ -504,13 +454,10 @@ ret
 .rva dispatch_info
 .text
 .seh_endproc
-.seh_proc read_arg
-read_arg:
-.seh_endprologue
+seh_func read_arg, 0, local=1
 lock incq (%r8)
 movq 40(%rsp),%rax
-ret
-.seh_endproc
+seh_return
 
 .section .rdata,"dr"
 .p2align 4
@@ -600,14 +547,7 @@ dispatch_ips:
 fn late_fh3_threshold_is_placement_only_and_requires_readonly_tables() {
     let bytes = fixture();
     let a = Analyzer::new(&bytes).unwrap();
-    let export = |name: &str| {
-        *a.map()
-            .exports
-            .iter()
-            .find(|(_, names)| names.iter().any(|n| n == name))
-            .unwrap()
-            .0
-    };
+    let export = |name: &str| assembly::entry(&a, name);
     let entry = export("late");
     let row = a.map().lookup(entry).unwrap().range;
     assert!(a.relative_eh_graph(row).is_err());
@@ -647,14 +587,7 @@ fn late_fh3_threshold_is_placement_only_and_requires_readonly_tables() {
 fn catch_uses_original_owner_and_rejects_bad_tables() {
     let bytes = fixture();
     let a = Analyzer::new(&bytes).unwrap();
-    let export = |name: &str| {
-        *a.map()
-            .exports
-            .iter()
-            .find(|(_, names)| names.iter().any(|n| n == name))
-            .unwrap()
-            .0
-    };
+    let export = |name: &str| assembly::entry(&a, name);
     let entry = export("owner");
     let row = a.map().lookup(entry).unwrap().range;
     let (g, _, proof) = a.source_eh_graph(row).unwrap();
@@ -708,13 +641,7 @@ fn catch_uses_original_owner_and_rejects_bad_tables() {
 fn empty_noexcept_map_relocates_only_the_inactive_threshold() {
     let mut bytes = fixture();
     let a = Analyzer::new(&bytes).unwrap();
-    let entry = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, names)| names.iter().any(|n| n == "late"))
-        .unwrap()
-        .0;
+    let entry = assembly::entry(&a, "late");
     let row = a.map().lookup(entry).unwrap().range;
     let offset = |rva| {
         let section = a.map().headers.section(rva).unwrap();
@@ -764,14 +691,7 @@ fn empty_noexcept_map_relocates_only_the_inactive_threshold() {
 fn rethrow_preserves_external_thresholds_and_appends_only_the_owner() {
     let bytes = fixture_with_catch(1);
     let a = Analyzer::new(&bytes).unwrap();
-    let export = |name: &str| {
-        *a.map()
-            .exports
-            .iter()
-            .find(|(_, names)| names.iter().any(|n| n == name))
-            .unwrap()
-            .0
-    };
+    let export = |name: &str| assembly::entry(&a, name);
     let entry = export("owner");
     let target = export("catch_target");
     let row = a.map().lookup(entry).unwrap().range;
@@ -854,13 +774,7 @@ fn rethrow_preserves_external_thresholds_and_appends_only_the_owner() {
 fn rethrow_checks_each_disjoint_try_and_inherited_prologue_state() {
     let bytes = fixture_with_catch(2);
     let a = Analyzer::new(&bytes).unwrap();
-    let entry = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, names)| names.iter().any(|n| n == "owner"))
-        .unwrap()
-        .0;
+    let entry = assembly::entry(&a, "owner");
     let row = a.map().lookup(entry).unwrap().range;
     let (_, _, proof) = a
         .relative_eh_with_switches(row, &mut |_, _, _, _| Ok(()))
@@ -914,13 +828,7 @@ fn rethrow_checks_each_disjoint_try_and_inherited_prologue_state() {
 fn rethrow_accepts_exactly_shared_child_records_without_sharing_body_proofs() {
     let bytes = fixture_with_catch(2);
     let a = Analyzer::new(&bytes).unwrap();
-    let entry = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, names)| names.iter().any(|n| n == "owner"))
-        .unwrap()
-        .0;
+    let entry = assembly::entry(&a, "owner");
     let row = a.map().lookup(entry).unwrap().range;
     let (_, _, proof) = a
         .relative_eh_with_switches(row, &mut |_, _, _, _| Ok(()))
@@ -981,14 +889,7 @@ fn rethrow_accepts_exactly_shared_child_records_without_sharing_body_proofs() {
 fn destructor_loop_rethrows_without_a_returning_catch_path() {
     let bytes = fixture_with_catch(3);
     let a = Analyzer::new(&bytes).unwrap();
-    let export = |name: &str| {
-        *a.map()
-            .exports
-            .iter()
-            .find(|(_, names)| names.iter().any(|n| n == name))
-            .unwrap()
-            .0
-    };
+    let export = |name: &str| assembly::entry(&a, name);
     let row = a.map().lookup(export("owner")).unwrap().range;
     let target = export("catch_target");
     let child = a.map().lookup(target).unwrap().range;
@@ -1106,13 +1007,7 @@ fn terminal_catch_compiles_with_its_owner() {
     for count in [1, 2] {
         let bytes = fixture_with_catch(count);
         let a = Analyzer::new(&bytes).unwrap();
-        let target = *a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-            .unwrap()
-            .0;
+        let target = assembly::entry(&a, "catch_target");
         let child = a.map().lookup(target).unwrap().range;
         let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
         let compiler = RangeCompiler::new(&a).unwrap();
@@ -1174,13 +1069,7 @@ fn terminal_catch_compiles_with_its_owner() {
 fn terminal_catch_rejects_partial_or_inconsistent_groups() {
     let bytes = fixture_with_catch(2);
     let a = Analyzer::new(&bytes).unwrap();
-    let entry = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, n)| n.iter().any(|s| s == "owner"))
-        .unwrap()
-        .0;
+    let entry = assembly::entry(&a, "owner");
     let row = a.map().lookup(entry).unwrap().range;
     let (_, _, proof) = a
         .relative_eh_with_switches(row, &mut |_, _, _, _| Ok(()))
@@ -1216,13 +1105,7 @@ fn terminal_catch_rejects_partial_or_inconsistent_groups() {
 }
 
 fn dispatch_target(a: &Analyzer<'_>) -> (u32, u32) {
-    let owner = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, names)| names.iter().any(|n| n == "dispatch_caller"))
-        .unwrap()
-        .0;
+    let owner = assembly::entry(&a, "dispatch_caller");
     (owner, a.map().lookup(owner).unwrap().range.end_rva)
 }
 #[test]
@@ -1284,13 +1167,7 @@ fn cleanup_caller_rejects_partial_argument_and_unbounded_index() {
 fn returning_catch_rebinds_only_with_its_parent() {
     let bytes = fixture_with_catch(4);
     let a = Analyzer::new(&bytes).unwrap();
-    let target = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-        .unwrap()
-        .0;
+    let target = assembly::entry(&a, "catch_target");
     let child = a.map().lookup(target).unwrap().range;
     let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
     let (_, _, proof) = a
@@ -1338,13 +1215,7 @@ fn returning_catch_rebinds_only_with_its_parent() {
 fn returning_catch_rejects_inconsistent_targets_and_restores() {
     let bytes = fixture_with_catch(4);
     let a = Analyzer::new(&bytes).unwrap();
-    let target = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-        .unwrap()
-        .0;
+    let target = assembly::entry(&a, "catch_target");
     let child = a.map().lookup(target).unwrap().range;
     let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
     let sec = a.map().headers.section(target).unwrap();
@@ -1378,13 +1249,7 @@ fn returning_catch_rejects_inconsistent_targets_and_restores() {
 fn returning_catch_cannot_keep_a_switch_into_the_source_owner() {
     let bytes = fixture_with_catch(5);
     let a = Analyzer::new(&bytes).unwrap();
-    let target = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-        .unwrap()
-        .0;
+    let target = assembly::entry(&a, "catch_target");
     let child = a.map().lookup(target).unwrap().range;
     let parent = a.fh3_catch_candidate(child.begin_rva).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
@@ -1409,13 +1274,7 @@ fn scoped_fh3_requires_a_verified_probe_and_balanced_outgoing_areas() {
 fn check_aligned_catch(mode: u8) {
     let data = fixture_with_catch(mode);
     let a = Analyzer::new(&data).unwrap();
-    let target = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-        .unwrap()
-        .0;
+    let target = assembly::entry(&a, "catch_target");
     let child = a.map().lookup(target).unwrap().range;
     let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
@@ -1459,13 +1318,7 @@ fn check_aligned_catch(mode: u8) {
         changes.push((owner, &[0x48, 0x29, 0xc4], 0xcc));
         changes.push((child, &[0x4c, 0x8d, 0x43, 12], 112));
         // Keep the allocation and the call intact but alter the probe's page step.
-        let probe = *a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, names)| names.iter().any(|s| s == "limit_probe"))
-            .unwrap()
-            .0;
+        let probe = assembly::entry(&a, "limit_probe");
         changes.push((
             a.map().lookup(probe).unwrap().range,
             &[0x4d, 0x8d, 0x9b, 0, 0xf0],
@@ -1497,13 +1350,7 @@ fn multiple_returning_catches_preserve_handler_order_and_rebind_each_exit() {
     for mode in [7, 8] {
         let bytes = fixture_with_catch(mode);
         let a = Analyzer::new(&bytes).unwrap();
-        let target = *a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-            .unwrap()
-            .0;
+        let target = assembly::entry(&a, "catch_target");
         let child = a.map().lookup(target).unwrap().range;
         let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
         let (_, _, mut proof) = a
@@ -1570,13 +1417,7 @@ fn multiple_returning_catches_reject_corrupt_siblings_and_state_maps() {
     for mode in [7, 8] {
         let bytes = fixture_with_catch(mode);
         let a = Analyzer::new(&bytes).unwrap();
-        let target = *a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-            .unwrap()
-            .0;
+        let target = assembly::entry(&a, "catch_target");
         let child = a.map().lookup(target).unwrap().range;
         let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
         let file = |pc: u32| {
@@ -1635,13 +1476,7 @@ fn multiple_returning_catches_reject_corrupt_siblings_and_state_maps() {
 fn frame_rethrow_checks_parent_locals_vector_saves_and_throw_path() {
     let bytes = fixture_with_catch(9);
     let a = Analyzer::new(&bytes).unwrap();
-    let target = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, names)| names.iter().any(|s| s == "catch_target"))
-        .unwrap()
-        .0;
+    let target = assembly::entry(&a, "catch_target");
     let child = a.map().lookup(target).unwrap().range;
     let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
     let (_, _, proof) = a
@@ -1708,13 +1543,7 @@ fn frame_rethrow_checks_parent_locals_vector_saves_and_throw_path() {
 fn frame_rethrow_keeps_the_dead_jump_local_to_its_trap() {
     let bytes = fixture_with_catch(10);
     let a = Analyzer::new(&bytes).unwrap();
-    let target = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-        .unwrap()
-        .0;
+    let target = assembly::entry(&a, "catch_target");
     let child = a.map().lookup(target).unwrap().range;
     let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
@@ -1748,13 +1577,7 @@ fn frame_rethrow_keeps_the_dead_jump_local_to_its_trap() {
 fn frame_rethrow_rejects_external_tables_into_the_source_owner() {
     let bytes = fixture_with_catch(11);
     let a = Analyzer::new(&bytes).unwrap();
-    let target = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, n)| n.iter().any(|s| s == "catch_target"))
-        .unwrap()
-        .0;
+    let target = assembly::entry(&a, "catch_target");
     let child = a.map().lookup(target).unwrap().range;
     let owner = a.fh3_catch_candidate(child.begin_rva).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();

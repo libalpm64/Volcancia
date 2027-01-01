@@ -3,29 +3,7 @@
 use super::Bits;
 use std::collections::{BTreeSet, VecDeque};
 
-/// A block may be scheduled again while its transfer is running. Coalesce
-/// pending evaluations only when the transfer reads the latest input state.
-#[derive(Default)]
-pub(super) struct Worklist<K = u32> {
-    queue: VecDeque<K>,
-    pending: BTreeSet<K>,
-}
-
-impl<K: Copy + Ord> Worklist<K> {
-    pub fn schedule(&mut self, at: K) {
-        if self.pending.insert(at) {
-            self.queue.push_back(at);
-        }
-    }
-    pub fn pop(&mut self) -> Option<K> {
-        let at = self.queue.pop_front()?;
-        self.pending.remove(&at);
-        Some(at)
-    }
-    pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-}
+pub(super) use crate::cfg::WorkQueue as Worklist;
 
 /// Propagate deltas in seed order until no join changes. Never coalesce
 /// competing arrivals. An unseeded cycle has no fact, even after convergence.

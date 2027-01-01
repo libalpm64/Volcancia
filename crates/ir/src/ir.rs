@@ -289,6 +289,18 @@ pub enum Binary {
     Ult,
 }
 
+impl Binary {
+    /// Constant result when the operand IDs coincide, even if the
+    /// underlying bits are unknown. Rewrites must preserve this evidence.
+    fn same_input_result(self) -> Option<u64> {
+        match self {
+            Self::Xor | Self::Sub | Self::Ult => Some(0),
+            Self::Eq => Some(1),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeTag {
@@ -305,6 +317,23 @@ pub enum RangeTag {
     Vector512Start,
     /// Paired load/store at the same RVA, replayed single-threaded.
     Atomic(Atomic),
+}
+
+impl RangeTag {
+    /// Complete vector span in bytes and whether this is a streaming access.
+    /// Scalars and continuation lanes do not begin a new vector span.
+    fn access_shape(self) -> (u8, bool) {
+        match self {
+            Self::ProgramVisible | Self::Atomic(_) => (0, false),
+            Self::Streaming => (0, true),
+            Self::VectorStart => (16, false),
+            Self::Vector256Start => (32, false),
+            Self::Vector512Start => (64, false),
+            Self::StreamingVectorStart => (16, true),
+            Self::StreamingVector256Start => (32, true),
+            Self::StreamingVector512Start => (64, true),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -618,6 +647,25 @@ pub(crate) fn string_name(copy: bool, element: Type) -> &'static str {
         (_, Type::I1) => "invalid",
     }
 }
+/// Trace an entire slice through an insert. A slice straddling a
+/// boundary depends on both operands and cannot be forwarded as a copy.
+fn inserted_slice(
+    base: Value,
+    part: Value,
+    offset: u8,
+    ty: Type,
+    bits: std::ops::Range<u8>,
+) -> Option<(Value, u8)> {
+    let end = offset + ty.bits();
+    if bits.start >= offset && bits.end <= end {
+        Some((part, bits.start - offset))
+    } else if bits.end <= offset || bits.start >= end {
+        Some((base, bits.start))
+    } else {
+        None
+    }
+}
+
 impl Op {
     fn extract(source: Value, offset: u8) -> Self {
         Self::Extract { source, offset }

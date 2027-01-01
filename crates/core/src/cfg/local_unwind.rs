@@ -294,7 +294,7 @@ impl ExceptionTable {
                     }
                     continue;
                 }
-                let to = u32::try_from(edge.target_rva?).ok()?;
+                let to = edge.target_u32()?;
                 if edge.resolution != Resolution::Block || to < begin + 9 {
                     return None;
                 }
@@ -308,7 +308,7 @@ impl ExceptionTable {
                 continue;
             }
             pending.extend(incoming.get(&at).into_iter().flatten().copied());
-            let block = &g.blocks[g.blocks.binary_search_by_key(&at, |b| b.begin_rva).ok()?];
+            let block = g.block_at(at)?;
             for loc in &block.instructions {
                 let ins = &loc.instruction;
                 if loc.rva < begin + 9

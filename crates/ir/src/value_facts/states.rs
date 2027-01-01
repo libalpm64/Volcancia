@@ -101,7 +101,7 @@ impl VisitGraph {
             .collect();
         let mut masks = vec![Paths::default(); self.visits.len()];
         masks[0].without = headers.values().fold(0u64, |bits, h| bits | h);
-        let mut pending = crate::ir::dataflow::Worklist::default();
+        let mut pending = crate::ir::dataflow::Worklist::coalesced();
         pending.schedule(0usize);
         while let Some(id) = pending.pop() {
             let prior = masks[id];

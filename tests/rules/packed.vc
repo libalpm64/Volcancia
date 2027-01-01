@@ -1,0 +1,204 @@
+// Domain of the signed helpers is widened 8, 16 and 32-bit lanes.
+// The sign of each difference fits in i64, even for u32 inputs.
+fn positive(v: i64) { return v & ~(v >> 63) }
+fn minimum(a: i64, b: i64) { return a - positive(a - b) }
+fn maximum(a: i64, b: i64) { return a + positive(b - a) }
+fn abs(v: i64) { return maximum(v, -v) }
+fn sat8(v: i64) { return u8(maximum(-128, minimum(v, 127))) }
+fn sat16(v: i64) { return u16(maximum(-32768, minimum(v, 32767))) }
+fn byte_diff(a: u64, b: u64) { return abs(i64(u8(a)) - i64(u8(b))) }
+fn zero_mask(v: u64) { return ((v | -v) >> 63) - 1 }
+
+fn choose(lo: u64, hi: u64, selector: u64) {
+    return lo ^ ((lo ^ hi) & -(selector & 1))
+}
+fn element(lo: u64, hi: u64, pos: u64) {
+    return choose(lo, hi, pos >> 6) >> (pos & 63)
+}
+fn interleave(a: u64, b: u64, pos: u64, width: u64) {
+    return choose(a, b, pos / width) >> ((pos / (2 * width)) * width)
+}
+
+// The result width defines the stride for x and y. Register shifts
+// read the low qword of xmm1. Immediate shifts use the encoded byte.
+let x = symbolic<u64>("x")
+let y = symbolic<u64>("y")
+let count = symbolic<u64>("count")
+// Widen once, preserving signedness, for arithmetic before saturation.
+let ux8 = i64(u8(x))
+let uy8 = i64(u8(y))
+let ux16 = i64(u16(x))
+let uy16 = i64(u16(y))
+let sx8 = i64(i8(x))
+let sy8 = i64(i8(y))
+let sx16 = i64(i16(x))
+let sy16 = i64(i16(y))
+let sx32 = i64(i32(x))
+let sy32 = i64(i32(y))
+let valid16 = zero_mask(count >> 4)
+let valid32 = zero_mask(count >> 5)
+let valid64 = zero_mask(count >> 6)
+
+// Shared expressions give each supported encoding a named result.
+let paddd = u32(x) + u32(y)
+let paddq = x + y
+let psubd = u32(x) - u32(y)
+let psubq = x - y
+let pand = x & y
+let por = x | y
+let pxor = x ^ y
+let andnpd = ~x & y
+let pcmpeqb = u8(zero_mask(u64(u8(x ^ y))))
+let pcmpeqw = u16(zero_mask(u64(u16(x ^ y))))
+let pmuludq = u64(u32(x)) * u64(u32(y))
+let psllw = u16((x << (count & 15)) & valid16)
+let pslld = u32((x << (count & 31)) & valid32)
+let psllq = (x << (count & 63)) & valid64
+let psrld = (u32(x) >> (count & 31)) & u32(valid32)
+let psrlq = (x >> (count & 63)) & valid64
+let psrad = u32(sx32 >> ((count | ~valid32) & 31))
+
+// Each 128-bit group has two source words per register. bit indexes
+// the output element within the group. narrow supplies the low half
+// of the second operand in successive 64-bit chunks for widening.
+let x0 = symbolic<u64>("x0")
+let x1 = symbolic<u64>("x1")
+let y0 = symbolic<u64>("y0")
+let y1 = symbolic<u64>("y1")
+let bit = symbolic<u64>("bit")
+let narrow = symbolic<u64>("narrow")
+let half = bit >> 6
+let lo = choose(x0, y0, half)
+let hi = choose(x1, y1, half)
+let pair = element(lo, hi, (bit & 63) * 2)
+let byte_pick = element(x0, x1, (y & 15) * 8) & zero_mask((y >> 7) & 1)
+let pick32 = ((count >> (bit / 16)) & 3) * 32
+let pick16 = ((count >> ((bit & 63) / 8)) & 3) * 16
+let unpack32 = u32(interleave(x0, y0, bit, 32))
+let unpack32hi = u32(interleave(x1, y1, bit, 32))
+let widen32 = narrow >> (bit / 2)
+let shufps = u32(element(lo, hi, pick32))
+let pshufd = u32(element(y0, y1, pick32))
+
+emit {
+    punpcklbw: u8(interleave(x0, y0, bit, 8)),
+    punpckhbw: u8(interleave(x1, y1, bit, 8)),
+    punpcklwd: u16(interleave(x0, y0, bit, 16)),
+    punpckhwd: u16(interleave(x1, y1, bit, 16)),
+    punpckldq: unpack32, vpunpckldq: unpack32,
+    punpckhdq: unpack32hi,
+    punpcklqdq: lo, punpckhqdq: hi,
+    unpcklps: unpack32, unpckhps: unpack32hi,
+    unpcklpd: lo, vunpcklpd: lo, unpckhpd: hi,
+    movlhps: lo, movhlps: choose(y1, x1, half),
+
+    packsswb: sat8(i64(i16(pair))),
+    packuswb: u8(minimum(positive(i64(i16(pair))), 255)),
+    packssdw: sat16(i64(i32(pair))),
+    packusdw: u16(minimum(positive(i64(i32(pair))), 65535)),
+    phaddd: u32(pair) + u32(pair >> 32),
+    phsubd: u32(pair) - u32(pair >> 32),
+
+    pmovsxbw: u16(i8(narrow >> (bit / 2))),
+    pmovsxbd: u32(i8(narrow >> (bit / 4))),
+    pmovsxbq: u64(i8(narrow >> (bit / 8))),
+    pmovsxwd: u32(i16(narrow >> (bit / 2))),
+    pmovsxwq: u64(i16(narrow >> (bit / 4))),
+    pmovsxdq: u64(i32(widen32)), vpmovsxdq: u64(i32(widen32)),
+    pmovzxbw: u16(u8(narrow >> (bit / 2))),
+    pmovzxbd: u32(u8(narrow >> (bit / 4))),
+    pmovzxbq: u64(u8(narrow >> (bit / 8))),
+    pmovzxwd: u32(u16(narrow >> (bit / 2))),
+    pmovzxwq: u64(u16(narrow >> (bit / 4))),
+    pmovzxdq: u64(u32(widen32)), vpmovzxdq: u64(u32(widen32)),
+
+    pshufb: u8(byte_pick), vpshufb: u8(byte_pick),
+    pshufd, vpshufd: pshufd,
+    pshuflw: u16(choose(y0 >> pick16, y, half)),
+    pshufhw: u16(choose(y, y1 >> pick16, half)),
+    shufps, vshufps: shufps,
+    shufpd: choose(lo, hi, count >> half),
+    pblendw: u16(choose(x, y, count >> (bit / 16))),
+    blendps: u32(choose(x, y, count >> (bit / 32))),
+    blendpd: choose(x, y, count >> half),
+
+    paddb: u8(x) + u8(y),
+    paddw: u16(x) + u16(y),
+    paddd, vpaddd: paddd,
+    paddq, vpaddq: paddq,
+    psubb: u8(x) - u8(y),
+    psubw: u16(x) - u16(y),
+    psubd, vpsubd: psubd,
+    psubq, vpsubq: psubq,
+
+    pand, vpand: pand,
+    pandn: ~x & y,
+    por, vpor: por,
+    pxor, vpxor: pxor,
+    andpd: pand, vandpd: pand,
+    andnpd, vandnpd: andnpd,
+    orpd: por, vorpd: por,
+    xorpd: pxor, vxorpd: pxor,
+    andps: pand, vandps: pand,
+    andnps: andnpd,
+    orps: por, vorps: por,
+    xorps: pxor, vxorps: pxor,
+
+    pcmpeqb, vpcmpeqb: pcmpeqb,
+    pcmpeqw, vpcmpeqw: pcmpeqw,
+    vpcmpeqq: zero_mask(x ^ y),
+    pcmpeqd: u32(zero_mask(u64(u32(x ^ y)))),
+    pcmpgtb: u8((sy8 - sx8) >> 63),
+    pcmpgtw: u16((sy16 - sx16) >> 63),
+    pcmpgtd: u32((sy32 - sx32) >> 63),
+
+    paddsb: sat8(sx8 + sy8),
+    paddsw: sat16(sx16 + sy16),
+    psubsb: sat8(sx8 - sy8),
+    psubsw: sat16(sx16 - sy16),
+    paddusb: u8(minimum(ux8 + uy8, 255)),
+    paddusw: u16(minimum(ux16 + uy16, 65535)),
+    psubusb: u8(positive(ux8 - uy8)),
+    psubusw: u16(positive(ux16 - uy16)),
+    pavgb: u8((ux8 + uy8 + 1) / 2),
+    pavgw: u16((ux16 + uy16 + 1) / 2),
+
+    pminub: u8(minimum(ux8, uy8)),
+    pmaxub: u8(maximum(ux8, uy8)),
+    pminuw: u16(minimum(ux16, uy16)),
+    pmaxuw: u16(maximum(ux16, uy16)),
+    pminud: u32(minimum(i64(u32(x)), i64(u32(y)))),
+    pmaxud: u32(maximum(i64(u32(x)), i64(u32(y)))),
+    pminsb: u8(minimum(sx8, sy8)),
+    pmaxsb: u8(maximum(sx8, sy8)),
+    pminsw: u16(minimum(sx16, sy16)),
+    pmaxsw: u16(maximum(sx16, sy16)),
+    pminsd: u32(minimum(sx32, sy32)),
+    pmaxsd: u32(maximum(sx32, sy32)),
+    pabsb: u8(abs(sy8)),
+    pabsw: u16(abs(sy16)),
+    pabsd: u32(abs(sy32)),
+
+    pmuludq, vpmuludq: pmuludq,
+    pmuldq: u64(sx32 * sy32),
+    pmullw: u16(x) * u16(y),
+    pmulld: u32(x) * u32(y),
+    pmulhw: u16((sx16 * sy16) >> 16),
+    pmulhuw: u16((ux16 * uy16) >> 16),
+    pmulhrsw: u16((sx16 * sy16 + 16384) >> 15),
+    pmaddwd: u32(sx16 * sy16 + i64(i16(x >> 16)) * i64(i16(y >> 16))),
+    pmaddubsw: sat16(ux8 * sy8 + i64(u8(x >> 8)) * i64(i8(y >> 8))),
+    psadbw: u64(byte_diff(x, y) + byte_diff(x >> 8, y >> 8)
+        + byte_diff(x >> 16, y >> 16) + byte_diff(x >> 24, y >> 24)
+        + byte_diff(x >> 32, y >> 32) + byte_diff(x >> 40, y >> 40)
+        + byte_diff(x >> 48, y >> 48) + byte_diff(x >> 56, y >> 56)),
+
+    psllw, vpsllw: psllw,
+    pslld, vpslld: pslld,
+    psllq, vpsllq: psllq,
+    psrlw: (u16(x) >> (count & 15)) & u16(valid16),
+    psrld, vpsrld: psrld,
+    psrlq, vpsrlq: psrlq,
+    psraw: u16(sx16 >> ((count | ~valid16) & 15)),
+    psrad, vpsrad: psrad
+}

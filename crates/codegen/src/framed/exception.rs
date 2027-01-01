@@ -1320,7 +1320,7 @@ impl<'a, 'data> RangeCompiler<'a, 'data> {
                 && edge.resolution == cfg::Resolution::UnvisitedTarget
                 && let Some(owner) = edge.target_owner_rva
                 && owner != g.range.begin_rva
-                && let Some(target) = edge.target_rva.and_then(|r| u32::try_from(r).ok())
+                && let Some(target) = edge.target_u32()
                 && structural::trap_sibling(self.analyzer, owner, target).is_some()
             {
                 edge.resolution = cfg::Resolution::OtherInstruction;

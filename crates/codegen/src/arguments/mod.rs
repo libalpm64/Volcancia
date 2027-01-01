@@ -126,6 +126,23 @@ pub struct CallerIndex<'a, 'image> {
     transfers: BTreeMap<u32, Vec<(u32, u32)>>,
 }
 
+// Reuse the same evidence for the initial footprint probe and the
+// minimum-slot compilation. Only the caller decides whether a complete
+// report or an explicit declaration allows this retry.
+fn compile_inputs(
+    a: &Analyzer<'_>,
+    entry: u32,
+    slots: u8,
+    paired_reads: Option<&BTreeSet<u32>>,
+    index: Option<&RangeCompiler<'_, '_>>,
+) -> Result<Independent> {
+    let evidence = Evidence {
+        paired_reads,
+        ..Evidence::default()
+    };
+    independent::compile_indexed(a, entry, slots, true, true, evidence, index)
+}
+
 impl<'a, 'image> CallerIndex<'a, 'image> {
     pub(super) fn stored_callback(&self, entry: u32) -> bool {
         self.stored_callbacks.contains(&entry)
@@ -298,7 +315,7 @@ impl<'a, 'image> CallerIndex<'a, 'image> {
             }
             let mut calls = Vec::new();
             for e in g.edges() {
-                let Some(target) = e.target_rva.and_then(|t| u32::try_from(t).ok()) else {
+                let Some(target) = e.target_u32() else {
                     continue;
                 };
                 if e.kind == EdgeKind::Call {
@@ -453,18 +470,7 @@ impl<'a, 'image> CallerIndex<'a, 'image> {
                     .filter(|r| r.complete && r.stop.is_none() && !r.unresolved.is_empty())
                     .context("incomplete memory report")?;
                 let (None, Some(contract)) = self.attempt(entry, |a, at, n| {
-                    independent::compile_indexed(
-                        a,
-                        at,
-                        n,
-                        true,
-                        true,
-                        Evidence {
-                            paired_reads: Some(&report.unresolved),
-                            ..Evidence::default()
-                        },
-                        Some(index),
-                    )
+                    compile_inputs(a, at, n, Some(&report.unresolved), Some(index))
                 })?
                 else {
                     bail!("no open contract")
@@ -478,16 +484,11 @@ impl<'a, 'image> CallerIndex<'a, 'image> {
                 && contract.tail_callers.is_empty(),
             "incoming transfer requires proof"
         );
-        let mut body = independent::compile_indexed(
+        let mut body = compile_inputs(
             self.image,
             entry,
             contract.minimum_slots,
-            true,
-            true,
-            Evidence {
-                paired_reads: report.as_ref().map(|r| &r.unresolved),
-                ..Evidence::default()
-            },
+            report.as_ref().map(|r| &r.unresolved),
             Some(index),
         )?;
         ensure!(
@@ -523,18 +524,7 @@ impl<'a, 'image> CallerIndex<'a, 'image> {
         // never certifies an access. Re-run caller inference including the
         // minimum-width compile rather than returning the wide probe.
         let retry = self.attempt(entry, |a, at, n| {
-            independent::compile_indexed(
-                a,
-                at,
-                n,
-                true,
-                true,
-                Evidence {
-                    paired_reads: Some(&report.unresolved),
-                    ..Evidence::default()
-                },
-                index,
-            )
+            compile_inputs(a, at, n, Some(&report.unresolved), index)
         });
         match retry {
             Ok((Some(mut body), contract)) => {
@@ -577,19 +567,8 @@ impl<'a, 'image> CallerIndex<'a, 'image> {
         else {
             return Ok(None);
         };
-        let paired = |a: &Analyzer<'_>, at, n| {
-            independent::compile(
-                a,
-                at,
-                n,
-                true,
-                true,
-                Evidence {
-                    paired_reads: Some(&report.unresolved),
-                    ..Evidence::default()
-                },
-            )
-        };
+        let paired =
+            |a: &Analyzer<'_>, at, n| compile_inputs(a, at, n, Some(&report.unresolved), None);
         let Ok((None, Some(contract))) = self.attempt(entry, paired) else {
             return Ok(None);
         };
@@ -1107,15 +1086,7 @@ pub(super) fn constant_arguments(a: &Analyzer<'_>, contract: &mut StackContract)
         budget = budget.checked_sub(1 + g.instructions().count())?;
         let u = a.map().lookup(entry)?.unwind.as_ref()?;
         let (frame, start) = homes::call_frame(&g, u, None, false).ok()?;
-        let (capacity, masks) = replay_outgoing_with(
-            &g,
-            None,
-            frame,
-            start,
-            None,
-            outgoing::State::step_constants,
-        )
-        .ok()?;
+        let (capacity, masks) = replay_constants(&g, frame, start).ok()?;
         for s in sites {
             let written = masks.get(&s.site_rva).copied().flatten()?;
             if capacity != s.allocation?
@@ -1137,6 +1108,10 @@ pub(super) fn constant_arguments(a: &Analyzer<'_>, contract: &mut StackContract)
     }
     contract.blocker = None;
     Some(())
+}
+
+fn replay_constants(g: &cfg::Graph, frame: Frame, start: u32) -> Result<(u32, CallStates)> {
+    replay_outgoing_with(g, None, frame, start, None, outgoing::State::step_constants)
 }
 
 fn replay_outgoing(
@@ -1196,11 +1171,10 @@ fn replay_outgoing_with(
         // A tail-recursive jump after a complete release starts again
         // with the same empty outgoing mask as external entry. Check the
         // state immediately before the release, before POP poisons it.
-        let restart = b.edges.iter().any(|e| {
-            e.kind != EdgeKind::Call
-                && e.resolution == Resolution::Block
-                && e.target_rva == Some(i64::from(root))
-        });
+        let restart = b
+            .edges
+            .iter()
+            .any(|e| e.is_local_successor() && e.target_rva == Some(i64::from(root)));
         let mut end = b.instructions.len();
         if restart {
             ensure!(
@@ -1240,10 +1214,7 @@ fn replay_outgoing_with(
                 });
             }
         }
-        for e in &b.edges {
-            if e.kind == EdgeKind::Call || e.resolution != Resolution::Block {
-                continue;
-            }
+        for e in b.local_edges() {
             let dest = u32::try_from(e.target_rva.context("missing successor")?)?;
             if dest == root {
                 ensure!(restart && state.is_some(), "reentered prologue");

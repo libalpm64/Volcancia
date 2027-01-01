@@ -1,11 +1,15 @@
 //! Statically verify the synthetic PE. No diagnostic code is run.
 #![cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
 
-use std::{fs, process::Command};
+#[path = "native/dll.rs"]
+mod dll;
+#[path = "common/wrapper.rs"]
+mod wrapper;
 use volcanica::{
     cfg::Analyzer,
     codegen::framed::{CompiledRange, RangeCompiler},
 };
+use wrapper::wrapper_and_observer;
 
 fn image(observation: &str, calculation: &str, second: &str) -> Vec<u8> {
     assemble(&format!(
@@ -62,57 +66,19 @@ ret
 }
 
 fn assemble(source: &str) -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("observer.s"), source).unwrap();
-    fs::write(
-        dir.path().join("crt.def"),
-        "LIBRARY vcruntime140.dll\nEXPORTS\nmemset\nmemcpy\n",
+    dll::assemble(
+        "observer",
+        source,
+        Some((
+            "crt.def",
+            "LIBRARY vcruntime140.dll\nEXPORTS\nmemset\nmemcpy\n",
+            "crt.a",
+        )),
     )
-    .unwrap();
-    for (tool, args) in [
-        ("dlltool", &["-d", "crt.def", "-l", "crt.a"][..]),
-        ("as", &["-o", "observer.o", "observer.s"][..]),
-        (
-            "ld",
-            &[
-                "-shared",
-                "--export-all-symbols",
-                "-e",
-                "0",
-                "-o",
-                "observer.dll",
-                "observer.o",
-                "crt.a",
-            ][..],
-        ),
-    ] {
-        assert!(
-            Command::new(tool)
-                .current_dir(dir.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    fs::read(dir.path().join("observer.dll")).unwrap()
 }
 
 fn entry(a: &Analyzer<'_>) -> u32 {
-    let wrapper = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, names)| names.iter().any(|s| s == "wrapper"))
-        .unwrap()
-        .0;
-    let target = a
-        .at(wrapper)
-        .unwrap()
-        .instructions()
-        .find_map(|l| l.instruction.direct_target())
-        .unwrap();
-    target.try_into().unwrap()
+    wrapper_and_observer(a).1
 }
 
 const FIRST: &str = "movq 72(%rbp),%rax";

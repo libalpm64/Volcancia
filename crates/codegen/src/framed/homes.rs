@@ -44,10 +44,7 @@ pub(super) fn capture(i: &Decoded) -> Option<&'static str> {
                 name: name @ ("rax" | "r11"),
                 bits: 64,
             },
-            Register {
-                name: "rsp",
-                bits: 64,
-            },
+            gpr::RSP,
         ] = i.operands.as_slice()
     {
         return Some(name);
@@ -69,14 +66,7 @@ pub(super) fn outgoing_capture(
         return None;
     };
     let i = &first.instruction;
-    let [
-        dst @ Register { name, bits: 64 },
-        Register {
-            name: "rsp",
-            bits: 64,
-        },
-    ] = i.operands.as_slice()
-    else {
+    let [dst @ Register { name, bits: 64 }, gpr::RSP] = i.operands.as_slice() else {
         return None;
     };
     let reg = reg_num(*dst)?;
@@ -101,7 +91,7 @@ pub(super) fn outgoing_capture(
             return None;
         }
         let next = call.rva.checked_add(call.instruction.len.into())?;
-        let block = &g.blocks[g.blocks.binary_search_by_key(&next, |b| b.begin_rva).ok()?];
+        let block = g.block_at(next)?;
         if block.instructions.len() != frame.saved.len() + 2 {
             return None;
         }
@@ -291,19 +281,7 @@ fn working_base(bias: i32, size: u64) -> bool {
 pub(super) fn copies_stack_base(i: &Decoded) -> bool {
     i.mnemonic == "mov"
         && i.modifier.is_none()
-        && matches!(
-            i.operands.as_slice(),
-            [
-                Register {
-                    name: "rbp",
-                    bits: 64
-                },
-                Register {
-                    name: "rsp",
-                    bits: 64
-                }
-            ]
-        )
+        && matches!(i.operands.as_slice(), [gpr::RBP, gpr::RSP])
 }
 
 fn entry_capture(prefix: &[cfg::Located]) -> Option<&'static str> {
@@ -321,14 +299,7 @@ fn entry_capture(prefix: &[cfg::Located]) -> Option<&'static str> {
 }
 
 fn probe_size_load(i: &Decoded) -> Option<u32> {
-    let [
-        Register {
-            name: "eax",
-            bits: 32,
-        },
-        Operand::Immediate { raw, .. },
-    ] = i.operands.as_slice()
-    else {
+    let [gpr::EAX, Operand::Immediate { raw, .. }] = i.operands.as_slice() else {
         return None;
     };
     if i.mnemonic != "mov" || i.modifier.is_some() {
@@ -419,22 +390,13 @@ pub(super) fn unused_aligned_rbp(g: &cfg::Graph, u: &UnwindInfo) -> Option<usize
         || lea.instruction.mnemonic != "lea"
         || !matches!(
             lea.instruction.operands.as_slice(),
-            [
-                Register {
-                    name: "rbp",
-                    bits: 64
-                },
-                base_mem!("rsp", 32, 0)
-            ]
+            [gpr::RBP, base_mem!("rsp", 32, 0)]
         )
         || mask.instruction.mnemonic != "and"
         || !matches!(
             mask.instruction.operands.as_slice(),
             [
-                Register {
-                    name: "rbp",
-                    bits: 64
-                },
+                gpr::RBP,
                 Operand::Immediate {
                     raw: 0xe0,
                     encoded_bits: 8,
@@ -450,11 +412,9 @@ pub(super) fn unused_aligned_rbp(g: &cfg::Graph, u: &UnwindInfo) -> Option<usize
     let frame = Frame::checked_prefix(first.instructions.iter(), &physical, None).ok()?;
     // Reject all alternate entries, calls, split releases and all uses of
     // either stack register, including aliases and SIB index registers.
-    if g.edges().any(|e| {
-        e.resolution != cfg::Resolution::Block
-            || e.kind == cfg::EdgeKind::Call
-            || e.target_rva.is_none_or(|pc| pc < i64::from(end))
-    }) {
+    if g.edges()
+        .any(|e| !e.is_local_successor() || e.target_rva.is_none_or(|pc| pc < i64::from(end)))
+    {
         return None;
     }
     let mut returned = false;
@@ -596,14 +556,13 @@ fn volatile_address_slot(g: &cfg::Graph, u: &UnwindInfo) -> Option<UnwindInfo> {
         .iter()
         .filter(|l| (start..end).contains(&l.rva));
     let address = code.next()?;
-    let rax = Register {
-        name: "rax",
-        bits: 64,
-    };
     if address.rva != start
         || address.instruction.mnemonic != "lea"
         || address.instruction.modifier.is_some()
-        || !matches!(address.instruction.operands.as_slice(),[r, base_mem!("rip",_,_) ] if *r==rax)
+        || !matches!(
+            address.instruction.operands.as_slice(),
+            [gpr::RAX, base_mem!("rip", _, _)]
+        )
     {
         return None;
     }
@@ -628,7 +587,7 @@ fn volatile_address_slot(g: &cfg::Graph, u: &UnwindInfo) -> Option<UnwindInfo> {
         || pc.checked_add(i.len.into())? != end
         || i.modifier.is_some()
         || i.mnemonic != "mov"
-        || !matches!(i.operands.as_slice(),[base_mem!("rsp",disp,64),r] if *r == rax && *disp == slot)
+        || !matches!(i.operands.as_slice(), [base_mem!("rsp", disp, 64), gpr::RAX] if *disp == slot)
     {
         return None;
     }
@@ -670,39 +629,12 @@ fn initialization(i: &Decoded, allocation: u32, saved_rbp: bool) -> bool {
         return false;
     }
     match (i.mnemonic, i.operands.as_slice()) {
-        (
-            "mov",
-            [
-                Register {
-                    name: "rax",
-                    bits: 64,
-                },
-                base_mem!("rip", _, 64),
-            ],
-        ) => true,
-        (
-            "mov",
-            [
-                base_mem!("rsp", disp, 64),
-                Register {
-                    name: "rax",
-                    bits: 64,
-                },
-            ],
-        ) => u32::try_from(*disp)
+        ("mov", [gpr::RAX, base_mem!("rip", _, 64)]) => true,
+        ("mov", [base_mem!("rsp", disp, 64), gpr::RAX]) => u32::try_from(*disp)
             .ok()
             .and_then(|n| n.checked_add(8))
             .is_some_and(|end| end <= allocation),
-        (
-            "lea",
-            [
-                Register {
-                    name: "rbp",
-                    bits: 64,
-                },
-                base_mem!("rcx" | "rdx" | "r8" | "r9", _, _),
-            ],
-        ) => saved_rbp,
+        ("lea", [gpr::RBP, base_mem!("rcx" | "rdx" | "r8" | "r9", _, _)]) => saved_rbp,
         _ => false,
     }
 }
@@ -972,7 +904,7 @@ fn captured_dispatch(g: &cfg::Graph, u: &UnwindInfo, table: &cfg::ExceptionTable
         if !seen.insert((pc, byte)) {
             continue;
         }
-        let block = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+        let block = g.block_at(pc)?;
         let start = if pc == entry {
             frame.body_start(block)
         } else {
@@ -1061,10 +993,10 @@ fn captured_dispatch(g: &cfg::Graph, u: &UnwindInfo, table: &cfg::ExceptionTable
             return None;
         }
         for edge in &block.edges {
-            if edge.resolution != cfg::Resolution::Block || edge.kind == cfg::EdgeKind::Call {
+            if !edge.is_local_successor() {
                 return None;
             }
-            let target = u32::try_from(edge.target_rva?).ok()?;
+            let target = edge.target_u32()?;
             if target == entry {
                 return None;
             }
@@ -1192,13 +1124,7 @@ pub(super) fn argument_prefix(g: &cfg::Graph, u: &UnwindInfo, probe: Option<u32>
         // It contributes no unwind code when there is no frame register.
         if u.frame_register.is_none()
             && i.mnemonic == "lea"
-            && let [
-                Register {
-                    name: "rbp",
-                    bits: 64,
-                },
-                base_mem!("rsp", displacement, _),
-            ] = i.operands.as_slice()
+            && let [gpr::RBP, base_mem!("rsp", displacement, _)] = i.operands.as_slice()
         {
             ensure!(
                 pushed_rbp && working.is_none() && stream.len() == pushes as usize,
@@ -1214,13 +1140,7 @@ pub(super) fn argument_prefix(g: &cfg::Graph, u: &UnwindInfo, probe: Option<u32>
         if i.mnemonic == "push" {
             ensure!(working.is_none(), "push after working RBP");
             pushes += 1;
-            pushed_rbp |= matches!(
-                i.operands.as_slice(),
-                [Register {
-                    name: "rbp",
-                    bits: 64
-                }]
-            );
+            pushed_rbp |= matches!(i.operands.as_slice(), [gpr::RBP]);
         }
         stream.push(i);
         offset = offset.checked_add(i.len).context("frame prefix overflow")?;
@@ -1372,13 +1292,7 @@ fn check_setup_prefix(
         let working_base = frame.frame_pointer.is_some()
             && u.frame_register.is_none()
             && matches!(i.mnemonic, "mov" | "lea")
-            && matches!(
-                i.operands.first(),
-                Some(Register {
-                    name: "rbp",
-                    bits: 64
-                })
-            );
+            && matches!(i.operands.first(), Some(&gpr::RBP));
         ensure!(
             i.flow == Flow::Next
                 && i.modifier.is_none()
@@ -1632,7 +1546,7 @@ fn decode_setup(
                 called = true;
                 continue;
             }
-            if matches!(i.operands.as_slice(), [Register{name:"eax",bits:32}, Operand::Immediate{raw,..}] if *raw==u64::from(p.bytes))
+            if matches!(i.operands.as_slice(), [gpr::EAX, Operand::Immediate { raw, .. }] if *raw == u64::from(p.bytes))
                 && i.mnemonic == "mov"
             {
                 ensure!(!loaded && at == p.call, "ambiguous home probe size");
@@ -1694,30 +1608,18 @@ fn decode_setup(
             && frame.frame_pointer.is_none()
             && i.mnemonic == "mov"
             && matches!(i.operands.as_slice(), [
-                Register { name: "rbp", bits: 64 },
+                gpr::RBP,
                 src @ Register { name: "rcx" | "rdx" | "r8" | "r9", bits: 64 }
             ] if reg_num(*src).is_some_and(|r| g.instructions()
                 .take_while(|l| l.rva < loc.rva)
                 .all(|l| writes(&l.instruction) & (1 << r) == 0)));
         // Some prologues use RBP as a fixed base without UWOP_SET_FPREG.
         // Only accept an already pushed RBP. The unwind base stays RSP.
-        if let [
-            Register {
-                name: "rbp",
-                bits: 64,
-            },
-            src,
-        ] = i.operands.as_slice()
+        if let [gpr::RBP, src] = i.operands.as_slice()
             && !argument_rbp
         {
             let bias = match (i.mnemonic, src) {
-                (
-                    "mov",
-                    Register {
-                        name: "rsp",
-                        bits: 64,
-                    },
-                ) => -depth,
+                ("mov", &gpr::RSP) => -depth,
                 ("lea", base_mem!(base, displacement, _)) => {
                     let origin = if *base == "rsp" {
                         -depth
@@ -1809,16 +1711,7 @@ fn decode_setup(
                 depth += 8;
                 Operation::Push { register }
             }
-            (
-                "sub",
-                [
-                    Register {
-                        name: "rsp",
-                        bits: 64,
-                    },
-                    _,
-                ],
-            ) => {
+            ("sub", [gpr::RSP, _]) => {
                 let bytes = if let Some(p) = probe {
                     ensure!(
                         called && p.subtract == loc.rva && p.bytes <= i32::MAX as u32 - 128,
@@ -2050,30 +1943,14 @@ fn independent_of_release(i: &Decoded) -> bool {
     // and flags. The count is an immediate, an implicit one or CL.
     if matches!(i.mnemonic, "shl" | "shr" | "sar" | "rol" | "ror") {
         return matches!(i.operands.as_slice(),
-            [Register { name, bits }, Operand::Immediate { .. } | Operand::Constant { value: 1 } | Register { name: "cl", bits: 8 }]
+            [Register { name, bits }, Operand::Immediate { .. } | Operand::Constant { value: 1 } | gpr::CL]
             if structural::mask(name, *bits) & PAIR == 0);
     }
     if i.operands.len() < 2 && !i.mnemonic.starts_with("set") {
         return false;
     }
     if !(ops::scalar_sse(i.mnemonic)
-        || matches!(
-            i.mnemonic,
-            "imul"
-                | "cvtdq2pd"
-                | "cvtps2pd"
-                | "movss"
-                | "movsd"
-                | "movd"
-                | "movq"
-                | "xorps"
-                | "xorpd"
-                | "pxor"
-                | "unpcklps"
-                | "unpcklpd"
-                | "shufps"
-                | "shufpd"
-        )
+        || ops::Home::Release.allows(i.mnemonic)
         || i.mnemonic.starts_with("set")
         || i.mnemonic.starts_with("cmov"))
     {
@@ -2142,18 +2019,7 @@ impl Frame {
     // Prove their complete byte range misses the saves, and do not permit
     // either stack base as a value. The usual body checks handle the data.
     fn local_release_move(&self, i: &Decoded) -> bool {
-        if !matches!(
-            i.mnemonic,
-            "mov"
-                | "movss"
-                | "movsd"
-                | "movups"
-                | "movaps"
-                | "movdqu"
-                | "movdqa"
-                | "movapd"
-                | "movupd"
-        ) {
+        if !ops::Home::ReleaseMove.allows(i.mnemonic) {
             return false;
         }
         let (reg, mem) = match i.operands.as_slice() {
@@ -2199,19 +2065,7 @@ impl Frame {
         let site = &code[index];
         if site.instruction.mnemonic != "mov"
             || site.instruction.modifier.is_some()
-            || !matches!(
-                site.instruction.operands.as_slice(),
-                [
-                    Register {
-                        name: "rsp",
-                        bits: 64
-                    },
-                    Register {
-                        name: "r11",
-                        bits: 64
-                    }
-                ]
-            )
+            || !matches!(site.instruction.operands.as_slice(), [gpr::RSP, gpr::R11])
         {
             return None;
         }
@@ -2232,16 +2086,7 @@ impl Frame {
                 return None;
             }
             match (i.mnemonic, i.operands.as_slice()) {
-                (
-                    "lea",
-                    [
-                        Register {
-                            name: "r11",
-                            bits: 64,
-                        },
-                        base_mem!(name, displacement, _),
-                    ],
-                ) => {
+                ("lea", [gpr::R11, base_mem!(name, displacement, _)]) => {
                     let origin = self.entry_base(name)?;
                     if origin.checked_add(*displacement)? != base {
                         return None;
@@ -2576,11 +2421,7 @@ pub(super) fn verify_entries(
     }
     while let Some(pc) = flow.pop() {
         let (mut restored, mut captured) = flow.state(pc);
-        let block = &g.blocks[g
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .ok()
-            .context("missing home block")?];
+        let block = g.block_at(pc).context("missing home block")?;
         let skip = if let Some(split) = guard.filter(|s| pc == s.setup) {
             frame.prologue.len() + usize::from(split.captured)
         } else if pc == root {
@@ -2602,36 +2443,8 @@ pub(super) fn verify_entries(
                     // Unknown liveness for vector or flag operations is not a
                     // read of every GPR. The listed forms have no implicit
                     // RAX/R11 input. Check both address components as well.
-                    let explicit = matches!(
-                        i.mnemonic,
-                        "pxor"
-                            | "xorps"
-                            | "xorpd"
-                            | "movd"
-                            | "movq"
-                            | "movsd"
-                            | "movss"
-                            | "movaps"
-                            | "movups"
-                            | "movdqa"
-                            | "movdqu"
-                            | "movapd"
-                            | "movupd"
-                            | "shl"
-                            | "shr"
-                            | "sar"
-                            | "rol"
-                            | "ror"
-                            | "bt"
-                            | "adc"
-                            | "sbb"
-                            | "neg"
-                            | "not"
-                            | "nop"
-                            | "prefetcht0"
-                            | "prefetcht1"
-                            | "pop"
-                    ) || (i.mnemonic == "imul" && i.operands.len() > 1);
+                    let explicit = ops::Home::CapturedBase.allows(i.mnemonic)
+                        || (i.mnemonic == "imul" && i.operands.len() > 1);
                     let touches = i.operands.iter().any(|&op| match op {
                         Memory {
                             base,
@@ -2720,7 +2533,10 @@ pub(super) fn verify_entries(
             flow.send(edge.rva, &(outgoing, captured));
         }
     }
-    ensure!(flow.len() == g.blocks.len(), "unvisited home restore state");
+    ensure!(
+        flow.reached_count() == g.blocks.len(),
+        "unvisited home restore state"
+    );
     Ok(needs_origins)
 }
 

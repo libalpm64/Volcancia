@@ -126,7 +126,7 @@ impl RangeCompiler<'_, '_> {
             .edges()
             .filter(|e| e.kind == EdgeKind::Call && e.from_rva >= body)
         {
-            let Some(direct) = e.target_rva.and_then(|t| u32::try_from(t).ok()) else {
+            let Some(direct) = e.target_u32() else {
                 continue;
             };
             let Some(code) = e

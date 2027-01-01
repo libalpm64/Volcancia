@@ -146,13 +146,7 @@ fn mxcsr_sampling_is_an_ordered_dword_write_to_a_checked_slot() {
     use volcanica_ir::{Op, RangeTag, Type, lowering};
     use volcanica_x64::{decode_slot, decode_typed, encode::encode};
 
-    let frame = Frame {
-        allocation: 40,
-        saved: vec![],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(40);
     for (bytes, offset) in [
         (&[0x0f, 0xae, 0x1c, 0x24][..], -40),
         (&[0x0f, 0xae, 0x5c, 0x24, 48], 8),
@@ -339,10 +333,7 @@ fn recursion_rebases_only_an_exact_call_to_the_entry() {
 
 #[test]
 fn dispatch_kills_require_full_overwrite_and_fresh_flags() {
-    let at = |bytes: &[u8]| cfg::Located {
-        rva: 0x1000,
-        instruction: volcanica_x64::decode_typed(bytes, 0x1000).unwrap(),
-    };
+    let at = |bytes: &[u8]| crate::fixtures::located(0x1000, bytes);
     let kills_dispatch_state = |code: &[cfg::Located], r: u8| {
         dispatch_remainder(code, DISPATCH_FLAGS | (1u64 << r)) == Some(0)
     };
@@ -374,10 +365,7 @@ fn reject_address_width_order_and_target_changes() {
         boundaries: BTreeMap::new(),
         rsp_deltas: BTreeMap::new(),
     };
-    let at = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: volcanica_x64::decode_typed(bytes, rva).unwrap(),
-    };
+    let at = crate::fixtures::located;
     let load = at(0x1000, &[0x48, 0x8b, 0x44, 0x24, 0x20]);
     for changed in [
         at(0x1000, &[0x48, 0x8b, 0x44, 0x24, 0x21]),
@@ -407,13 +395,7 @@ fn reject_address_width_order_and_target_changes() {
 fn mxcsr_control_load_is_ordered_after_a_checked_dword_read() {
     use volcanica_ir::{Op, RangeTag, Type, lowering};
     use volcanica_x64::{decode_slot, decode_typed, encode::encode};
-    let frame = Frame {
-        allocation: 40,
-        saved: vec![],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(40);
     for (bytes, at) in [
         (&[0x0f, 0xae, 0x54, 0x24, 8][..], -32),
         (&[0x0f, 0xae, 0x54, 0x24, 48], 8),

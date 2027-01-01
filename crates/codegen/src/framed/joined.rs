@@ -1316,7 +1316,7 @@ fn check_secondary(
             if inst.flow == Flow::Trap
                 && inst.mnemonic == "int3"
                 && inst.len == 1
-                && g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).is_ok()
+                && g.block_index(pc).is_some()
             {
                 continue;
             }
@@ -1414,7 +1414,7 @@ fn released_return_row(
     {
         return None;
     }
-    let index = g.blocks.binary_search_by_key(&leaf, |b| b.begin_rva).ok()?;
+    let index = g.block_index(leaf)?;
     let body = g.blocks.get(index.checked_sub(1)?)?;
     let [edge] = body.edges.as_slice() else {
         return None;
@@ -1467,11 +1467,7 @@ fn verify_depth(
             ensure!(old == sp, "inconsistent joined RSP");
             continue;
         }
-        let b = &g.blocks[g
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .ok()
-            .context("missing joined block")?];
+        let b = g.block_at(pc).context("missing joined block")?;
         let row = rows.partition_point(|r| r.end_rva <= pc);
         if row > 0 && rows[row].begin_rva == pc {
             ensure!(
@@ -1642,32 +1638,14 @@ fn verify_processor_region(
     ensure!(
         load.rva >= start
             && load.instruction.mnemonic == "mov"
-            && matches!(load.instruction.operands.as_slice(),[Register{name:"rcx",bits:64},base_mem!("rsp",disp,64)] if u32::try_from(*disp)==Ok(c.slot))
+            && matches!(load.instruction.operands.as_slice(),[gpr::RCX,base_mem!("rsp",disp,64)] if u32::try_from(*disp)==Ok(c.slot))
             && mix.instruction.mnemonic == "xor"
-            && matches!(
-                mix.instruction.operands.as_slice(),
-                [
-                    Register {
-                        name: "rcx",
-                        bits: 64
-                    },
-                    Register {
-                        name: "rsp",
-                        bits: 64
-                    }
-                ]
-            )
+            && matches!(mix.instruction.operands.as_slice(), [gpr::RCX, gpr::RSP])
             && call.instruction.flow == Flow::Call
             && a.checked_cookie_slot(u32::try_from(*target_rva)?)? == c.cookie_rva
             && allocate::stack_adjustment(&release.instruction) == Some(bytes.into())
             && pop.instruction.mnemonic == "pop"
-            && matches!(
-                pop.instruction.operands.as_slice(),
-                [Register {
-                    name: "rbx",
-                    bits: 64
-                }]
-            )
+            && matches!(pop.instruction.operands.as_slice(), [gpr::RBX])
             && ret.instruction.mnemonic == "ret"
             && ret.instruction.operands.is_empty()
             && !g.edges().any(|e| e
@@ -1934,39 +1912,22 @@ fn cookie_sequence(
             .checked_add(i.len.into())
             .context("GS instruction overflow")?;
         match (i.mnemonic, i.operands.as_slice()) {
-            (
-                "mov",
-                [
-                    Register {
-                        name: "rax",
-                        bits: 64,
-                    },
-                    base_mem!("rip", disp, 64),
-                ],
-            ) if !loaded && pc.checked_add_signed(*disp) == Some(c.cookie_rva) => loaded = true,
+            ("mov", [gpr::RAX, base_mem!("rip", disp, 64)])
+                if !loaded && pc.checked_add_signed(*disp) == Some(c.cookie_rva) =>
+            {
+                loaded = true
+            }
             (
                 "xor",
                 [
-                    Register {
-                        name: "rax",
-                        bits: 64,
-                    },
+                    gpr::RAX,
                     Register {
                         name: src,
                         bits: 64,
                     },
                 ],
             ) if loaded && !mixed && *src == base => mixed = true,
-            (
-                "mov",
-                [
-                    base_mem!(dst, disp, 64),
-                    Register {
-                        name: "rax",
-                        bits: 64,
-                    },
-                ],
-            ) if mixed && !stored => {
+            ("mov", [base_mem!(dst, disp, 64), gpr::RAX]) if mixed && !stored => {
                 let offset = frame
                     .allocated_base(dst)
                     .or_else(|| alias.and_then(|(name, n)| (name == *dst).then_some(n)));

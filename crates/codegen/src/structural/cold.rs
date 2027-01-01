@@ -160,14 +160,14 @@ impl Image<'_, '_> {
                 if !seen.insert(pc) {
                     continue;
                 }
-                let Ok(i) = g.blocks.binary_search_by_key(&pc, |b| b.begin_rva) else {
+                let Some(i) = g.block_index(pc) else {
                     continue;
                 };
                 for e in &g.blocks[i].edges {
-                    let Some(t) = e.target_rva.and_then(|x| u32::try_from(x).ok()) else {
+                    let Some(t) = e.target_u32() else {
                         continue;
                     };
-                    if e.resolution == Resolution::Block && e.kind != EdgeKind::Call {
+                    if e.is_local_successor() {
                         pending.insert(t);
                         continue;
                     }

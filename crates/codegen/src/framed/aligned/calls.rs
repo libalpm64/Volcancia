@@ -78,20 +78,7 @@ impl Setup {
                 );
                 Ok(true)
             }
-            (
-                "mov",
-                [
-                    Register {
-                        name: "rdx",
-                        bits: 64,
-                    },
-                    base_mem!("rsp", _, 64)
-                    | Register {
-                        name: "rsi",
-                        bits: 64,
-                    },
-                ],
-            ) => Ok(false),
+            ("mov", [gpr::RDX, base_mem!("rsp", _, 64) | gpr::RSI]) => Ok(false),
             ("movaps" | "movdqa" | "pcmpeqd", _)
                 if i.operands.iter().all(|op| {
                     matches!(op, Register { bits: 128, .. } | base_mem!("rsp", _, 128))
@@ -289,7 +276,7 @@ pub(super) fn prove(
         if call {
             let i = &last.instruction;
             let target = i.direct_target().map(u32::try_from).transpose()?;
-            ensure!(edges==[b.end_rva] && (matches!(i.operands.as_slice(),[Register{name:"rax",bits:64}])
+            ensure!(edges==[b.end_rva] && (matches!(i.operands.as_slice(),[gpr::RAX])
                 || target.is_some_and(|t| !(root..g.range.end_rva).contains(&t))) &&
                 block.ordered_effects().any(|(site,_,effect)|site==last.rva && matches!(effect,
                     ir::MemoryEffect::Call{target:t,continuation:Some(next)}

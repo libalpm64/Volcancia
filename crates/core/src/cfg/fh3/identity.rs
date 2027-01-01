@@ -227,7 +227,7 @@ impl Analyzer<'_> {
                 if matches!(edge.kind, EdgeKind::Jump | EdgeKind::Taken)
                     && edge.resolution == Resolution::UnvisitedTarget
                     && edge.target_owner_rva == Some(id.row.begin_rva)
-                    && let Some(target) = edge.target_rva.and_then(|v| u32::try_from(v).ok())
+                    && let Some(target) = edge.target_u32()
                     && (gap.begin_rva..gap.end_rva).contains(&target)
                 {
                     targets.insert(target);
@@ -249,25 +249,7 @@ impl Analyzer<'_> {
             ensure!(roots.len() < SURVEY_INSTRUCTIONS, "FH3 root budget");
             roots.insert(pc);
         }
-        let walk = |roots: &BTreeSet<u32>| {
-            let mut g = Graph {
-                range: row.into(),
-                origin: Origin::Runtime,
-                exception: None,
-                blocks: vec![],
-                issues: vec![],
-                unvisited: vec![],
-            };
-            g.walk(
-                id.source,
-                &self.map,
-                Some(index),
-                roots,
-                SURVEY_INSTRUCTIONS,
-                x64::decode_slot,
-            );
-            g
-        };
+        let walk = |roots: &BTreeSet<u32>| self.walk_slots(row, id.source, index, roots);
         let mut g = walk(&roots);
         let mut additional = BTreeSet::new();
         if !self.source_leaders(&g, &mut additional)? {

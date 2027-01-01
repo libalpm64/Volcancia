@@ -46,9 +46,8 @@ impl Demand {
                 locations.insert(item.rva, (idx, n));
             }
             for e in &b.edges {
-                if e.kind != EdgeKind::Call
-                    && e.resolution == Resolution::Block
-                    && let Some(dest) = e.target_rva.and_then(|r| u32::try_from(r).ok())
+                if e.is_local_successor()
+                    && let Some(dest) = e.target_u32()
                 {
                     pred.entry(dest).or_default().push(idx);
                 }

@@ -72,15 +72,10 @@ pub(super) fn recover(
             continue;
         }
         let n = expanded
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .ok()
+            .block_index(pc)
             .context("missing landing successor")?;
         let block = &expanded.blocks[n];
-        for edge in &block.edges {
-            if edge.kind == EdgeKind::Call || edge.resolution != Resolution::Block {
-                continue;
-            }
+        for edge in block.local_edges() {
             if edge.kind == EdgeKind::Jump {
                 ensure!(
                     block

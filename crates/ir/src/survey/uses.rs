@@ -243,7 +243,7 @@ pub(super) fn calls(a: &Analyzer<'_>, g: &Graph) -> Vec<Call> {
                 continuation,
                 predicate,
                 selections: window.selections,
-                entry: e.target_rva.and_then(|t| u32::try_from(t).ok()),
+                entry: e.target_u32(),
                 resolution: e.resolution,
                 import: e.slot_rva.and_then(|slot| a.imports().get(&slot).cloned()),
                 reads,

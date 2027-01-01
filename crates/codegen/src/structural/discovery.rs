@@ -113,9 +113,7 @@ impl<'data> Image<'_, 'data> {
             let source = reached[&pc];
             let i = w
                 .graph
-                .blocks
-                .binary_search_by_key(&pc, |b| b.begin_rva)
-                .ok()
+                .block_index(pc)
                 .context("missing independent root")?;
             for e in &w.graph.blocks[i].edges {
                 if e.resolution != Resolution::Block {
@@ -154,10 +152,7 @@ impl<'data> Image<'_, 'data> {
             {
                 continue;
             }
-            let (Some(owner), Some(target)) = (
-                e.target_owner_rva,
-                e.target_rva.and_then(|t| u32::try_from(t).ok()),
-            ) else {
+            let (Some(owner), Some(target)) = (e.target_owner_rva, e.target_u32()) else {
                 continue;
             };
             if owner == g.range.begin_rva || target <= owner {
@@ -1158,11 +1153,7 @@ impl<'data> Image<'_, 'data> {
                 graph = a.survey_with_roots(entry, &roots)?;
                 ensure!(graph.issues.is_empty(), "invalid disconnected decode");
                 for (&site, want) in &tables {
-                    let i = graph
-                        .blocks
-                        .binary_search_by_key(&site, |b| b.begin_rva)
-                        .ok()
-                        .context("lost dispatch")?;
+                    let i = graph.block_index(site).context("lost dispatch")?;
                     let (proof, got) = self
                         .dispatch(&graph, &graph.blocks[i], &roots, independent, anchored)
                         .context("changed dispatch evidence")?;
@@ -1282,11 +1273,7 @@ impl<'data> Image<'_, 'data> {
                                             .and_then(|d| d.direct_target())
                                             .and_then(|v| u32::try_from(v).ok())
                                             .is_some_and(|t| {
-                                                t != entry
-                                                    && graph
-                                                        .blocks
-                                                        .binary_search_by_key(&t, |b| b.begin_rva)
-                                                        .is_ok()
+                                                t != entry && graph.block_index(t).is_some()
                                             })
                                 })
                             {
@@ -1371,22 +1358,14 @@ impl<'data> Image<'_, 'data> {
                         }
                     }
                     for (&site, &table) in &open_tables {
-                        let pos = graph
-                            .blocks
-                            .binary_search_by_key(&site, |b| b.begin_rva)
-                            .ok()
-                            .context("lost table use")?;
+                        let pos = graph.block_index(site).context("lost table use")?;
                         ensure!(
                             bounds::open_table(&graph, &graph.blocks[pos]) == Some(table),
                             "split table use"
                         );
                     }
                     for (&site, want) in &tables {
-                        let pos = graph
-                            .blocks
-                            .binary_search_by_key(&site, |b| b.begin_rva)
-                            .ok()
-                            .context("lost dispatch")?;
+                        let pos = graph.block_index(site).context("lost dispatch")?;
                         let (proof, got) = self
                             .dispatch(&graph, &graph.blocks[pos], &roots, false, anchored)
                             .context("changed dispatch evidence")?;
@@ -1453,10 +1432,7 @@ impl<'data> Image<'_, 'data> {
                 );
                 if let Some(offset) = site.landing_offset {
                     ensure!(
-                        graph
-                            .blocks
-                            .binary_search_by_key(&(entry + offset), |b| b.begin_rva)
-                            .is_ok(),
+                        graph.block_index(entry + offset).is_some(),
                         "missing landing block"
                     );
                 }

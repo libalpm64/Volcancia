@@ -1,7 +1,8 @@
 //! Synthetic Windows unwind records. No fixture code is executed.
 #![cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
 
-use std::{fs, process::Command};
+#[path = "native/dll.rs"]
+mod dll;
 use volcanica::{
     cfg::Analyzer,
     codegen::{
@@ -37,40 +38,15 @@ dest_info:
 "#;
 
 fn assemble(source: &str) -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("tail.s"), source).unwrap();
-    fs::write(
-        dir.path().join("test.def"),
-        "LIBRARY sample.dll\nEXPORTS\ncallee\n",
+    dll::assemble(
+        "tail",
+        source,
+        Some((
+            "test.def",
+            "LIBRARY sample.dll\nEXPORTS\ncallee\n",
+            "sample.a",
+        )),
     )
-    .unwrap();
-    for (tool, args) in [
-        ("dlltool", &["-d", "test.def", "-l", "sample.a"][..]),
-        ("as", &["-o", "tail.o", "tail.s"][..]),
-        (
-            "ld",
-            &[
-                "-shared",
-                "--export-all-symbols",
-                "-e",
-                "0",
-                "-o",
-                "tail.dll",
-                "tail.o",
-                "sample.a",
-            ][..],
-        ),
-    ] {
-        assert!(
-            Command::new(tool)
-                .current_dir(dir.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    fs::read(dir.path().join("tail.dll")).unwrap()
 }
 
 fn branch_end_target(bytes: &[u8], end: u32) -> u32 {

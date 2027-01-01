@@ -8,96 +8,59 @@ fn native_integer_float_strings_and_gaps() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    let cases = [
-        ("double_left", "", "mov %rdx,%rax\nshld %cl,%r8,%rax"),
-        ("double_word", "", "mov %rdx,%rax\nshrd %cl,%r8w,%ax"),
-        ("double_right", "", "mov %ecx,%eax\nshrd $9,%edx,%eax"),
-        ("mask_ps", "", "movq %rcx,%xmm0\nmovmskps %xmm0,%eax"),
-        ("mask_pd", "", "movq %rcx,%xmm1\nmovmskpd %xmm1,%eax"),
-        (
-            "copy_dwords",
+    let cases = asm_cases! {
+        double_left => ("", "mov %rdx,%rax\nshld %cl,%r8,%rax"),
+        double_word => ("", "mov %rdx,%rax\nshrd %cl,%r8w,%ax"),
+        double_right => ("", "mov %ecx,%eax\nshrd $9,%edx,%eax"),
+        mask_ps => ("", "movq %rcx,%xmm0\nmovmskps %xmm0,%eax"),
+        mask_pd => ("", "movq %rcx,%xmm1\nmovmskpd %xmm1,%eax"),
+        copy_dwords => (
             "push %rdi\n.seh_pushreg rdi\npush %rsi\n.seh_pushreg rsi",
             "mov %rcx,%rdi\nmov %rdx,%rsi\nmov %r8,%rcx\nrep movsl\npop %rsi\npop %rdi",
         ),
-        (
-            "fill_bytes",
-            "push %rdi\n.seh_pushreg rdi",
-            "mov %rcx,%rdi\nmov %rdx,%rax\nmov %r8,%rcx\nrep stosb\npop %rdi",
+        fill_bytes => (
+            "push %rdi\n.seh_pushreg rdi", "mov %rcx,%rdi\nmov %rdx,%rax\nmov %r8,%rcx\nrep stosb\npop %rdi",
         ),
-        (
-            "copy_bytes",
+        copy_bytes => (
             "push %rdi\n.seh_pushreg rdi\npush %rsi\n.seh_pushreg rsi",
             "mov %rcx,%rdi\nmov %rdx,%rsi\nmov %r8,%rcx\nrep movsb\npop %rsi\npop %rdi",
         ),
-        ("exchange_byte", "", "mov %rcx,%rax\nxchg %ah,%al"),
-        ("exchange_word", "", "xchg %edx,(%rcx)\nmov %edx,%eax"),
-        (
-            "bit_update",
-            "",
-            "mov %rcx,%rax\nbts %rdx,%rax\nbtr $17,%rax\nbtc $31,%rax",
-        ),
-        ("shift_pair", "", "shlx %rdx,%rcx,%r9\nshrx %rdx,%r9,%rax"),
-        ("rotate_imm", "", "rorx $13,%rcx,%rax"),
-        ("shift_signed", "", "sarx %rdx,%rcx,%rax"),
-        ("widen", "", "mov %ecx,%eax\ncwde\ncdqe"),
-        (
-            "padding",
-            "",
-            "jmp 1f\n.rept 48\nnop\n.endr\n1: lea 3(%rcx),%rax",
-        ),
-        (
-            "quotient_u",
-            "",
-            "mov %rdx,%r8\nxor %edx,%edx\nmov %rcx,%rax\ndiv %r8",
-        ),
-        (
-            "quotient_s",
-            "",
-            "mov %rcx,%rax\nmov %rdx,%r8\ncqo\nmov %r8,%r9\nidiv %r9",
-        ),
-        ("product_high", "", "mov %rcx,%rax\nmul %rdx\nmov %rdx,%rax"),
-        (
-            "scalar",
+        exchange_byte => ("", "mov %rcx,%rax\nxchg %ah,%al"),
+        exchange_word => ("", "xchg %edx,(%rcx)\nmov %edx,%eax"),
+        bit_update => ("", "mov %rcx,%rax\nbts %rdx,%rax\nbtr $17,%rax\nbtc $31,%rax"),
+        shift_pair => ("", "shlx %rdx,%rcx,%r9\nshrx %rdx,%r9,%rax"),
+        rotate_imm => ("", "rorx $13,%rcx,%rax"),
+        shift_signed => ("", "sarx %rdx,%rcx,%rax"),
+        widen => ("", "mov %ecx,%eax\ncwde\ncdqe"),
+        padding => ("", "jmp 1f\n.rept 48\nnop\n.endr\n1: lea 3(%rcx),%rax"),
+        quotient_u => ("", "mov %rdx,%r8\nxor %edx,%edx\nmov %rcx,%rax\ndiv %r8"),
+        quotient_s => ("", "mov %rcx,%rax\nmov %rdx,%r8\ncqo\nmov %r8,%r9\nidiv %r9"),
+        product_high => ("", "mov %rcx,%rax\nmul %rdx\nmov %rdx,%rax"),
+        scalar => (
             "",
             "cvtsi2sd %rcx,%xmm0\ncvtsi2sd %rdx,%xmm1\naddsd %xmm1,%xmm0\nmulsd %xmm1,%xmm0\nmovq %xmm0,%rax",
         ),
-        ("truncate_d", "", "movq %rcx,%xmm0\ncvttsd2si %xmm0,%rax"),
-        (
-            "unordered",
-            "",
-            "movq %rcx,%xmm0\nmovq %rdx,%xmm1\nucomisd %xmm1,%xmm0\nsetp %al\nmovzbl %al,%eax",
-        ),
-        (
-            "fill_dwords",
+        truncate_d => ("", "movq %rcx,%xmm0\ncvttsd2si %xmm0,%rax"),
+        unordered => ("", "movq %rcx,%xmm0\nmovq %rdx,%xmm1\nucomisd %xmm1,%xmm0\nsetp %al\nmovzbl %al,%eax"),
+        fill_dwords => (
             "push %rdi\n.seh_pushreg rdi",
             "mov %rcx,%rdi\nmov %rdx,%rax\nmov %r8,%rcx\nrep stosl\nmov %rdi,%rax\npop %rdi",
         ),
-        (
-            "fill_words",
-            "push %rdi\n.seh_pushreg rdi",
-            "mov %rcx,%rdi\nmov %rdx,%rax\nmov %r8,%rcx\nrep stosq\npop %rdi",
+        fill_words => (
+            "push %rdi\n.seh_pushreg rdi", "mov %rcx,%rdi\nmov %rdx,%rax\nmov %r8,%rcx\nrep stosq\npop %rdi",
         ),
-        (
-            "copy_words",
+        copy_words => (
             "push %rdi\n.seh_pushreg rdi\npush %rsi\n.seh_pushreg rsi",
             "mov %rcx,%rdi\nmov %rdx,%rsi\nmov %r8,%rcx\nrep movsq\npop %rsi\npop %rdi",
         ),
-    ];
-    let rejected = [
-        (
-            "clobber_high",
-            "",
-            "mov %rdx,%r8\nxor %edx,%edx\nmov %ecx,%edx\nmov %rcx,%rax\ndiv %r8",
-        ),
-        (
-            "bad_sign",
-            "",
-            "mov %rdx,%r8\nmov %rcx,%rax\ncqo\nmov %r9,%rax\nidiv %r8",
-        ),
-        ("bad_gap", "", "jmp 1f\n.byte 0xcc\n1: mov %rcx,%rax"),
-        ("bad_save", "", "rep stosq"),
-        ("bad_exchange", "", "xchg %rbx,%rcx"),
-    ];
+    };
+    let rejected = asm_cases! {
+        clobber_high => ("", "mov %rdx,%r8\nxor %edx,%edx\nmov %ecx,%edx\nmov %rcx,%rax\ndiv %r8"),
+        bad_sign => ("", "mov %rdx,%r8\nmov %rcx,%rax\ncqo\nmov %r9,%rax\nidiv %r8"),
+        bad_gap => ("", "jmp 1f\n.byte 0xcc\n1: mov %rcx,%rax"),
+        bad_save => ("", "rep stosq"),
+        bad_exchange => ("", "xchg %rbx,%rcx"),
+    };
     for (name, setup, op) in cases.into_iter().chain(rejected) {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\n{setup}\n.seh_endprologue\n{op}\nret\n.seh_endproc").unwrap();
     }
@@ -305,10 +268,7 @@ fn exchange_image(dir: &Path) -> Vec<u8> {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-.seh_endprologue
+seh_func {name}, 0
 mov %rdx,%rax
 test %rcx,%rcx
 je 1f
@@ -320,7 +280,7 @@ int $0x29
         )
         .unwrap();
     }
-    fs::write(dir.join("exchanges.s"), asm).unwrap();
+    write_assembly(dir.join("exchanges.s"), asm).unwrap();
     assembly_image(dir, "exchanges")
 }
 
@@ -404,63 +364,44 @@ fn relocated_exchange_rejects_unverified_forms() {
 #[test]
 fn relocated_indexed_bits_and_dword_exchange() {
     use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let cases = [
-        ("reset", "btrl $31,8(%rcx,%rdx,4)", true),
-        ("set", "btsq $63,16(%rcx,%rdx,8)", true),
-        ("toggle", "btcw $15,2(%rcx,%rdx,2)", true),
-        ("test", "btl $0,(%rcx,%rdx,4)", true),
-        ("swap", "xchg %eax,8(%rcx)", true),
-        ("indexed_swap", "xchg %eax,8(%rcx,%rdx,4)", true),
-        ("bit_overflow", "btrl $32,8(%rcx,%rdx,4)", false),
-        ("variable_bit", "btrl %r8d,8(%rcx,%rdx,4)", false),
-        ("frame_base", "btrl $7,(%rsp,%rdx,4)", false),
-        (
-            "derived_index",
-            "lea 32(%rsp),%rdx\nbtrl $7,(%rcx,%rdx,4)",
-            false,
-        ),
-        ("swap_alias", "lea 40(%rsp),%rcx\nxchg %eax,(%rcx)", false),
-        ("swap_base", "xchg %ecx,8(%rcx)", false),
-        ("swap_index", "xchg %edx,8(%rcx,%rdx,4)", false),
-        ("swap_frame", "xchg %eax,(%rsp,%rdx,4)", false),
-        (
-            "alias_barrier",
-            "xchg %eax,8(%rcx)\nxor 32(%rsp),%eax",
-            false,
-        ),
-        ("unsaved", "xchg %ebx,8(%rcx)", false),
-    ];
+    let cases = asm_cases! {
+        reset => ("btrl $31,8(%rcx,%rdx,4)", true),
+        set => ("btsq $63,16(%rcx,%rdx,8)", true),
+        toggle => ("btcw $15,2(%rcx,%rdx,2)", true),
+        test => ("btl $0,(%rcx,%rdx,4)", true),
+        swap => ("xchg %eax,8(%rcx)", true),
+        indexed_swap => ("xchg %eax,8(%rcx,%rdx,4)", true),
+        bit_overflow => ("btrl $32,8(%rcx,%rdx,4)", false),
+        variable_bit => ("btrl %r8d,8(%rcx,%rdx,4)", false),
+        frame_base => ("btrl $7,(%rsp,%rdx,4)", false),
+        derived_index => ("lea 32(%rsp),%rdx\nbtrl $7,(%rcx,%rdx,4)", false),
+        swap_alias => ("lea 40(%rsp),%rcx\nxchg %eax,(%rcx)", false),
+        swap_base => ("xchg %ecx,8(%rcx)", false),
+        swap_index => ("xchg %edx,8(%rcx,%rdx,4)", false),
+        swap_frame => ("xchg %eax,(%rsp,%rdx,4)", false),
+        alias_barrier => ("xchg %eax,8(%rcx)\nxor 32(%rsp),%eax", false),
+        unsaved => ("xchg %ebx,8(%rcx)", false),
+    };
     let mut asm = String::from(".text\n");
     for (name, op, _) in cases {
         writeln!(
             asm,
             r#"
-.globl mem_{name}
-.seh_proc mem_{name}
-mem_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func mem_{name}, 40
 mov %r8d,%eax
 xor 32(%rsp),%eax
 {op}
 btrl $1,16(%rcx,%rdx,4)
-add $40,%rsp
-ret
-.seh_endproc"#
+seh_return 40"#
         )
         .unwrap();
     }
-    fs::write(dir.join("memforms.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "memforms");
+    let bytes = assemble("memforms", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, ok) in cases {
         let pc = entry(&a, &format!("mem_{name}"));
-        let mut trace = vec![];
-        let result = compiler.compile_traced(pc, |s, e| trace.push((s, format!("{e:#}"))));
+        let (result, trace) = verification::traced(&compiler, pc);
         if !ok {
             assert!(result.is_err(), "{name} {trace:?}");
             continue;

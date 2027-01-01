@@ -1,10 +1,14 @@
 //! Static inspection only. The synthetic fast-fail path is never executed.
 #![cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
-use std::{fs, process::Command};
+#[path = "native/dll.rs"]
+mod dll;
+#[path = "common/wrapper.rs"]
+mod wrapper;
 use volcanica::{
     cfg::Analyzer,
     codegen::framed::{CompiledRange, RangeCompiler},
 };
+use wrapper::wrapper_and_observer;
 
 fn fixture(homes: &str, body: &str) -> Vec<u8> {
     fixture_with_wrapper(
@@ -29,10 +33,9 @@ fn fixture_with_wrapper(homes: &str, body: &str, caller: &str) -> Vec<u8> {
 }
 
 fn fixture_with_metadata(homes: &str, body: &str, caller: &str, extra: &str) -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("pc.s"),
-        format!(
+    dll::assemble(
+        "pc",
+        &format!(
             r#"
 .text
 .globl wrapper
@@ -70,50 +73,8 @@ arguments: .zero 128
 {extra}
 "#
         ),
+        None,
     )
-    .unwrap();
-    for (tool, args) in [
-        ("as", &["-o", "pc.o", "pc.s"][..]),
-        (
-            "ld",
-            &[
-                "-shared",
-                "--export-all-symbols",
-                "-e",
-                "0",
-                "-o",
-                "pc.dll",
-                "pc.o",
-            ][..],
-        ),
-    ] {
-        assert!(
-            Command::new(tool)
-                .current_dir(dir.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    fs::read(dir.path().join("pc.dll")).unwrap()
-}
-
-fn wrapper_and_observer(a: &Analyzer<'_>) -> (u32, u32) {
-    let owner = *a
-        .map()
-        .exports
-        .iter()
-        .find(|(_, names)| names.iter().any(|n| n == "wrapper"))
-        .unwrap()
-        .0;
-    let observer = a
-        .at(owner)
-        .unwrap()
-        .instructions()
-        .find_map(|l| l.instruction.direct_target())
-        .unwrap();
-    (owner, observer.try_into().unwrap())
 }
 
 fn check(bytes: &[u8], accepted: bool) {

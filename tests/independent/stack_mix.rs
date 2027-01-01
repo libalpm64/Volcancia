@@ -6,12 +6,7 @@ fn stack_cookie_round_trip_keeps_both_check_outcomes() {
     let dir = tmp.path();
     let data = ".data\n.globl seed\nseed: .quad 0x123456789abcdef0\n.text\n";
     let source = r#"
-.globl checked
-.seh_proc checked
-checked:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func checked, 40
 mov seed(%rip),%r11
 xor %rsp,%r11
 mov %r11,32(%rsp)
@@ -25,11 +20,9 @@ add $40,%rsp
 ret
 1:
 xor %eax,%eax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#;
-    fs::write(dir.join("body.s"), format!("{data}{source}")).unwrap();
+    write_assembly(dir.join("body.s"), format!("{data}{source}")).unwrap();
     fs::write(dir.join("exports.def"), "EXPORTS\nchecked\nseed DATA\n").unwrap();
     fs::write(
         dir.join("test.c"),
@@ -89,7 +82,7 @@ int main(void) {
         2
     );
     emit_with_symbols("checked", &body, &[(refs[0], "seed")], &mut asm);
-    fs::write(dir.join("rebuilt.s"), asm).unwrap();
+    write_assembly(dir.join("rebuilt.s"), asm).unwrap();
     fs::rename(dir.join("mix.dll"), dir.join("original.dll")).unwrap();
     gcc(
         dir,

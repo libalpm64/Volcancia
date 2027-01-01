@@ -1,6 +1,7 @@
 //! Verify partition recovery and the exact emitted bytes without executing the PE.
 #![cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
-use std::{fs, process::Command};
+#[path = "native/dll.rs"]
+mod dll;
 use volcanica::{
     cfg::Analyzer,
     codegen::framed::{CompiledRange, RangeCompiler},
@@ -11,36 +12,10 @@ fn assemble(body: &str) -> Vec<u8> {
 }
 
 fn assemble_frame(prefix: &str, body: &str) -> Vec<u8> {
-    let tmp = tempfile::tempdir().unwrap();
     let source = format!(
         ".text\n.p2align 4\n.globl sample\n.seh_proc sample\nsample:\n{prefix}\n.seh_endprologue\n{body}\n.seh_endproc\n"
     );
-    fs::write(tmp.path().join("sample.s"), source).unwrap();
-    for (tool, args) in [
-        ("as", &["-o", "sample.o", "sample.s"][..]),
-        (
-            "ld",
-            &[
-                "-shared",
-                "--export-all-symbols",
-                "-e",
-                "0",
-                "-o",
-                "sample.dll",
-                "sample.o",
-            ][..],
-        ),
-    ] {
-        assert!(
-            Command::new(tool)
-                .args(args)
-                .current_dir(tmp.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    fs::read(tmp.path().join("sample.dll")).unwrap()
+    dll::assemble("sample", &source, None)
 }
 
 fn compile(body: &str, valid: bool) {

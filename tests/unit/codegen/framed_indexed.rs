@@ -1,44 +1,9 @@
 use super::*;
+use crate::fixtures::local_block as block;
 use volcanica_x64::decode_typed;
 
 fn frame() -> Frame {
-    Frame {
-        saved: vec![],
-        allocation: 64,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    }
-}
-
-fn block(begin: u32, bytes: &[u8], edges: &[(EdgeKind, u32)]) -> cfg::Block {
-    let mut instructions = vec![];
-    let mut at = begin;
-    while at - begin < bytes.len() as u32 {
-        let instruction = decode_typed(&bytes[(at - begin) as usize..], at).unwrap();
-        let len = instruction.len;
-        instructions.push(cfg::Located {
-            rva: at,
-            instruction,
-        });
-        at += u32::from(len);
-    }
-    cfg::Block {
-        begin_rva: begin,
-        end_rva: at,
-        edges: edges
-            .iter()
-            .map(|&(kind, to)| cfg::Edge {
-                from_rva: instructions.last().unwrap().rva,
-                kind,
-                target_rva: Some(i64::from(to)),
-                resolution: Resolution::Block,
-                target_owner_rva: None,
-                slot_rva: None,
-            })
-            .collect(),
-        instructions,
-    }
+    crate::fixtures::frame(64)
 }
 
 fn diamond(rhs: u8) -> cfg::Graph {
@@ -66,18 +31,7 @@ fn diamond(rhs: u8) -> cfg::Graph {
             &[],
         ),
     ];
-    cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x1019,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks,
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    }
+    crate::fixtures::graph(0x1000, 0x1019, None, blocks)
 }
 
 #[test]

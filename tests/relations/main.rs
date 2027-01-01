@@ -14,6 +14,43 @@ use volcanica::{
 
 mod evolution;
 
+fn lift_export(a: &Analyzer<'_>, name: &str) -> (u32, ir::Function, ir::Function) {
+    let (&entry, _) = a
+        .map()
+        .exports
+        .iter()
+        .find(|(_, exports)| exports.iter().any(|n| n == name))
+        .unwrap_or_else(|| panic!("missing export {name}"));
+    let f = ir::lift_at(a, entry).unwrap();
+    let (opt, _) = f.optimize().unwrap();
+    (entry, f, opt)
+}
+
+// Each reference row starts with three register inputs, followed by one
+// result per export. Check both SSA versions and the inferred known bits.
+#[track_caller]
+fn check_native_rows<const N: usize>(
+    name: &str,
+    index: usize,
+    rows: &[[u64; N]],
+    f: &ir::Function,
+    optimized: &ir::Function,
+    memory: &ir::Snapshot,
+    bits: ir::Bits,
+) {
+    for row in rows {
+        let args = BTreeMap::from([(Rcx, row[0]), (Rdx, row[1]), (R8, row[2]), (Rsp, 0x2008)]);
+        let (run, _) = f.run_checked(optimized, &args, memory, 5000).unwrap();
+        let native = row[index + 3];
+        assert_eq!(
+            run.outputs[&Rax].concrete(Type::I64),
+            Some(native),
+            "{name} {args:?}"
+        );
+        assert_eq!(bits.value, bits.known & native, "{name} {args:?}");
+    }
+}
+
 fn native<const N: usize>(fixture: &str) -> (Vec<u8>, Vec<[u64; N]>) {
     let tmp = tempfile::tempdir().unwrap();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native");
@@ -65,14 +102,7 @@ fn saturation_proves_products_and_keeps_distinct_lanes_and_carries() {
         "carry_overlap",
     ];
     for (i, name) in names.into_iter().enumerate() {
-        let (&entry, _) = a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, exports)| exports.iter().any(|e| e == name))
-            .unwrap();
-        let f = ir::lift_at(&a, entry).unwrap();
-        let (opt, _) = f.optimize().unwrap();
+        let (entry, f, opt) = lift_export(&a, name);
         let states = f.visit_states().unwrap();
         let bits = states.return_rax.unwrap();
         let doc = investigate(&a, entry, "rax", None, None, 2000).unwrap();
@@ -113,17 +143,7 @@ fn saturation_proves_products_and_keeps_distinct_lanes_and_carries() {
                 "{name}"
             ),
         }
-        for row in &rows {
-            let args = BTreeMap::from([(Rcx, row[0]), (Rdx, row[1]), (R8, row[2]), (Rsp, 0x2008)]);
-            let (run, _) = f.run_checked(&opt, &args, &mem, 5000).unwrap();
-            let result = row[i + 3];
-            assert_eq!(
-                run.outputs[&Rax].concrete(Type::I64),
-                Some(result),
-                "{name} {args:?}"
-            );
-            assert_eq!(result & bits.known, bits.value, "{name} {args:?}");
-        }
+        check_native_rows(name, i, &rows, &f, &opt, &mem, bits);
     }
     eprintln!(
         "{} native saturation comparisons across {} functions",
@@ -149,14 +169,7 @@ fn automatic_feedback_reaches_later_guards_and_respects_divergent_inputs() {
     ];
     assert_eq!(rows.len(), 512);
     for (i, name) in names.into_iter().enumerate() {
-        let (&entry, _) = a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, exports)| exports.iter().any(|n| n == name))
-            .unwrap();
-        let f = ir::lift_at(&a, entry).unwrap();
-        let (opt, _) = f.optimize().unwrap();
+        let (entry, f, opt) = lift_export(&a, name);
         let states = f.visit_states().unwrap();
         assert_eq!(states.limit, None, "{name}");
         let bits = states.return_rax.unwrap();
@@ -203,16 +216,7 @@ fn automatic_feedback_reaches_later_guards_and_respects_divergent_inputs() {
                 }
             }
         }
-        for row in &rows {
-            let args = BTreeMap::from([(Rcx, row[0]), (Rdx, row[1]), (R8, row[2]), (Rsp, 0x2008)]);
-            let (run, _) = f.run_checked(&opt, &args, &mem, 5000).unwrap();
-            assert_eq!(
-                run.outputs[&Rax].concrete(Type::I64),
-                Some(row[i + 3]),
-                "{name} {args:?}"
-            );
-            assert_eq!(bits.value, bits.known & row[i + 3], "{name} {args:?}");
-        }
+        check_native_rows(name, i, &rows, &f, &opt, &mem, bits);
     }
     eprintln!(
         "{} native feedback comparisons across {} functions",
@@ -243,14 +247,7 @@ fn recovered_formulas_survive_only_agreeing_bytes_and_iterations() {
     ];
     assert_eq!(rows.len(), 512);
     for (i, name) in names.into_iter().enumerate() {
-        let (&entry, _) = a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, exports)| exports.iter().any(|n| n == name))
-            .unwrap();
-        let f = ir::lift_at(&a, entry).unwrap();
-        let (opt, _) = f.optimize().unwrap();
+        let (entry, f, opt) = lift_export(&a, name);
         let graph = f.visit_states().unwrap();
         assert_eq!(graph.limit, None, "{name}");
         let bits = graph.return_rax.unwrap();
@@ -341,16 +338,7 @@ fn recovered_formulas_survive_only_agreeing_bytes_and_iterations() {
                 }
             }
         }
-        for row in &rows {
-            let args = BTreeMap::from([(Rcx, row[0]), (Rdx, row[1]), (R8, row[2]), (Rsp, 0x2008)]);
-            let (run, _) = f.run_checked(&opt, &args, &mem, 5000).unwrap();
-            assert_eq!(
-                run.outputs[&Rax].concrete(Type::I64),
-                Some(row[i + 3]),
-                "{name} {args:?}"
-            );
-            assert_eq!(bits.value, bits.known & row[i + 3], "{name} {args:?}");
-        }
+        check_native_rows(name, i, &rows, &f, &opt, &mem, bits);
     }
     eprintln!(
         "{} native propagation comparisons across {} functions",
@@ -392,14 +380,7 @@ fn weighted_expressions_match_native_at_the_proved_width() {
         "compose_carry_lane",
     ];
     for (i, name) in names.into_iter().enumerate() {
-        let (&entry, _) = a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, exports)| exports.iter().any(|n| n == name))
-            .unwrap();
-        let f = ir::lift_at(&a, entry).unwrap();
-        let (opt, _) = f.optimize().unwrap();
+        let (entry, f, opt) = lift_export(&a, name);
         let graph = f.visit_states().unwrap();
         assert_eq!(graph.limit, None, "{name}");
         let bits = graph.return_rax.unwrap();
@@ -541,17 +522,7 @@ fn weighted_expressions_match_native_at_the_proved_width() {
             }
             _ => unreachable!(),
         }
-        for row in &rows {
-            let args = BTreeMap::from([(Rcx, row[0]), (Rdx, row[1]), (R8, row[2]), (Rsp, 0x2008)]);
-            let (run, _) = f.run_checked(&opt, &args, &mem, 5000).unwrap();
-            let native = row[i + 3];
-            assert_eq!(
-                run.outputs[&Rax].concrete(Type::I64),
-                Some(native),
-                "{name} {args:?}"
-            );
-            assert_eq!(native & bits.known, bits.value, "{name} {args:?}");
-        }
+        check_native_rows(name, i, &rows, &f, &opt, &mem, bits);
     }
     eprintln!(
         "{} native arithmetic comparisons across {} functions",
@@ -586,14 +557,7 @@ fn synchronized_incoming_values_agree_with_native_results() {
         "rel_clobber",
     ];
     for (i, name) in names.into_iter().enumerate() {
-        let (&entry, _) = a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, exports)| exports.iter().any(|e| e == name))
-            .unwrap();
-        let f = ir::lift_at(&a, entry).unwrap();
-        let (opt, _) = f.optimize().unwrap();
+        let (entry, f, opt) = lift_export(&a, name);
         let graph = f.visit_states().unwrap();
         assert_eq!(graph.limit, None, "{name}");
         let bits = graph.return_rax.unwrap();

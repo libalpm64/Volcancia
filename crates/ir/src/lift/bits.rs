@@ -17,13 +17,7 @@ impl Builder {
                 let word = if ty == I64 {
                     word
                 } else {
-                    self.emit(
-                        I64,
-                        Op::Extend {
-                            source: word,
-                            signed: true,
-                        },
-                    )
+                    self.extend(I64, word, true)
                 };
                 let size = self.constant(I64, u64::from(ty.bits() / 8));
                 let delta = self.binary(I64, Mul, word, size);
@@ -84,14 +78,7 @@ impl Builder {
                     count
                 };
                 let unknown = self.emit(ty, Op::Undefined);
-                self.emit(
-                    ty,
-                    Op::Select {
-                        condition: empty,
-                        yes: unknown,
-                        no: index,
-                    },
-                )
+                self.select(ty, empty, unknown, index)
             }
             "popcnt" => {
                 let clear = self.constant(I1, 0);
@@ -155,24 +142,10 @@ impl Builder {
             // a successful dword comparison preserves the upper half of RAX.
             self.write(acc, old)?;
             let no = self.read(Rax);
-            let result = self.emit(
-                I64,
-                Op::Select {
-                    condition,
-                    yes: prior,
-                    no,
-                },
-            );
+            let result = self.select(I64, condition, prior, no);
             self.state.insert(Rax, result);
             // CMPXCHG performs a write cycle on either path.
-            self.emit(
-                ty,
-                Op::Select {
-                    condition,
-                    yes: source,
-                    no: old,
-                },
-            )
+            self.select(ty, condition, source, old)
         };
         self.write_place(place, stored)
     }

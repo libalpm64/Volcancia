@@ -1,15 +1,10 @@
 use super::*;
+use crate::fixtures::unwind_code;
 use volcanica_x64::decode_typed;
 
 #[test]
 fn vector_reads_preserve_caller_state_without_creating_writes() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 88,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(88);
     let step = |state: State, bytes: &[u8]| state.step(&frame, &decode_typed(bytes, 0).unwrap());
     let state = step(State::default(), &[0x48, 0x8d, 0x4c, 0x24, 0x20]).unwrap();
     assert_eq!(state.aliases[1], Some(32));
@@ -28,22 +23,9 @@ fn vector_reads_preserve_caller_state_without_creating_writes() {
 fn interleaved_caller_replays_post_allocation_bytes_and_loop_edges() {
     let mut pc = 0x1000;
     let mut block = |bytes: &[u8]| {
-        let begin_rva = pc;
-        let mut instructions = vec![];
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let instruction = decode_typed(rest, pc).unwrap();
-            let rva = pc;
-            pc += u32::from(instruction.len);
-            rest = &rest[usize::from(instruction.len)..];
-            instructions.push(cfg::Located { rva, instruction });
-        }
-        cfg::Block {
-            begin_rva,
-            end_rva: pc,
-            instructions,
-            edges: vec![],
-        }
+        let b = crate::fixtures::block(pc, bytes);
+        pc = b.end_rva;
+        b
     };
     let mut blocks = vec![
         block(&[
@@ -54,14 +36,7 @@ fn interleaved_caller_replays_post_allocation_bytes_and_loop_edges() {
         block(&[0xe8, 0, 2, 0, 0]),
         block(&[0x0f, 0x28, 0x74, 0x24, 64, 0x48, 0x83, 0xc4, 88, 0xc3]),
     ];
-    let edge = |from, to, kind| cfg::Edge {
-        from_rva: from,
-        target_rva: Some(to),
-        kind,
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
-    };
+    let edge = |from, to, kind| crate::fixtures::edge(from, kind, Some(to), Resolution::Block);
     for i in 0..4 {
         let from = blocks[i].instructions.last().unwrap().rva;
         let to = i64::from(blocks[i + 1].begin_rva);
@@ -82,42 +57,15 @@ fn interleaved_caller_replays_post_allocation_bytes_and_loop_edges() {
         }
         blocks[i].edges.push(edge(from, to, kind));
     }
-    let mut g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: pc,
-            unwind_rva: Some(0x2000),
-        },
-        blocks,
-        issues: vec![],
-        unvisited: vec![],
-        origin: cfg::Origin::Runtime,
-        exception: None,
-    };
+    let mut g = crate::fixtures::graph(0x1000, pc, Some(0x2000), blocks);
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 14,
-        frame_register: None,
-        frame_offset: 0,
         stack_bytes: 88,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
         codes: vec![
-            Code {
-                end_offset: 14,
-                op: Operation::SaveXmm {
-                    register: 6,
-                    offset: 64,
-                },
-            },
-            Code {
-                end_offset: 4,
-                op: Operation::Allocate { bytes: 88 },
-            },
+            unwind_code::save_xmm(14, 6, 64),
+            unwind_code::allocate(4, 88),
         ],
+        ..crate::fixtures::unwind()
     };
     let replay = |g: &cfg::Graph, u: &UnwindInfo| {
         let (frame, start) = chained_setup(g, u, None).unwrap();
@@ -150,69 +98,22 @@ fn interleaved_caller_replays_post_allocation_bytes_and_loop_edges() {
 }
 
 fn caller_block(begin: u32, code: &[u8], edges: &[(EdgeKind, u32)]) -> cfg::Block {
-    let mut pc = begin;
-    let mut instructions = vec![];
-    while pc - begin < code.len() as u32 {
-        let i = decode_typed(&code[(pc - begin) as usize..], pc).unwrap();
-        let len = i.len;
-        instructions.push(cfg::Located {
-            rva: pc,
-            instruction: i,
-        });
-        pc += u32::from(len);
+    let mut block = crate::fixtures::local_block(begin, code, edges);
+    for edge in &mut block.edges {
+        if matches!(edge.kind, EdgeKind::Call | EdgeKind::Jump) {
+            edge.resolution = Resolution::OtherRange;
+        }
     }
-    let edges = edges
-        .iter()
-        .map(|&(kind, to)| cfg::Edge {
-            from_rva: instructions.last().unwrap().rva,
-            kind,
-            target_rva: Some(i64::from(to)),
-            resolution: if matches!(kind, EdgeKind::Call | EdgeKind::Jump) {
-                Resolution::OtherRange
-            } else {
-                Resolution::Block
-            },
-            target_owner_rva: None,
-            slot_rva: None,
-        })
-        .collect();
-    cfg::Block {
-        begin_rva: begin,
-        end_rva: pc,
-        instructions,
-        edges,
-    }
+    block
 }
 
 fn caller_fixture(blocks: Vec<cfg::Block>, alloc: u8) -> (cfg::Graph, UnwindInfo) {
-    use volcanica_core::unwind::Code;
-    let g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: blocks.last().unwrap().end_rva,
-            unwind_rva: Some(0x2000),
-        },
-        blocks,
-        origin: cfg::Origin::Runtime,
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    };
+    let g = crate::fixtures::graph(0x1000, blocks.last().unwrap().end_rva, Some(0x2000), blocks);
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: alloc,
-        frame_register: None,
-        frame_offset: 0,
         stack_bytes: 56,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
-        codes: vec![Code {
-            end_offset: alloc,
-            op: Operation::Allocate { bytes: 56 },
-        }],
+        codes: vec![unwind_code::allocate(alloc, 56)],
+        ..crate::fixtures::unwind()
     };
     (g, u)
 }
@@ -258,7 +159,6 @@ fn guarded_caller_proves_only_the_allocated_arm() {
 
 #[test]
 fn delayed_caller_tail_requires_complete_release() {
-    use volcanica_core::unwind::Code;
     let (mut g, mut u) = caller_fixture(
         vec![
             caller_block(
@@ -283,16 +183,7 @@ fn delayed_caller_tail_requires_complete_release() {
         4,
     );
     u.prologue_size = 22;
-    u.codes.insert(
-        0,
-        Code {
-            end_offset: 22,
-            op: Operation::Save {
-                register: 3,
-                offset: 48,
-            },
-        },
-    );
+    u.codes.insert(0, unwind_code::save(22, 3, 48));
     let (frame, start) = chained_setup(&g, &u, None).unwrap();
     assert_eq!((start, frame.usable()), (0x1004, 48));
     g.blocks[1].instructions[0].instruction =
@@ -302,13 +193,7 @@ fn delayed_caller_tail_requires_complete_release() {
 
 #[test]
 fn stack_extent_counts_only_fully_determined_updates() {
-    let frame = Frame {
-        allocation: 88,
-        saved: vec![],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(88);
     let step = |s: State, b: &[u8]| s.step_constants(&frame, &decode_typed(b, 0).unwrap());
     let ones = &[0x48, 0x83, 0x4c, 0x24, 0x28, 0xff]; // or qword [rsp+40],-1
     let word = step(State::default(), ones).unwrap();

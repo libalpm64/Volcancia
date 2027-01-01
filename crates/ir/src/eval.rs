@@ -44,6 +44,30 @@ impl Bits {
         (self.known == ty.mask()).then_some(self.value)
     }
 
+    pub(super) fn parity(self) -> Option<bool> {
+        (self.known & 0xff == 0xff).then_some((self.value as u8).count_ones().is_multiple_of(2))
+    }
+
+    fn upper(self, mask: u64) -> u64 {
+        self.value | (mask & !self.known)
+    }
+
+    /// Unknown bits can vary independently. Prove the comparison only
+    /// when even the extreme values agree.
+    pub(super) fn ult(self, rhs: Self, mask: u64) -> Option<bool> {
+        if self.upper(mask) < rhs.value {
+            Some(true)
+        } else if self.value >= rhs.upper(mask) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn xor(self, rhs: Self, mask: u64) -> Self {
+        Self::new(self.value ^ rhs.value, self.known & rhs.known & mask)
+    }
+
     /// Combine two independent proofs about the same value on the same path.
     /// Conflicting facts cannot certify any conclusion about that path.
     pub(super) fn refine(self, other: Self) -> Option<Self> {
@@ -102,6 +126,7 @@ pub(super) fn eval(d: &Definition, slots: &[(Type, Bits)]) -> Bits {
     let read = |id: Value| slots[id.0 as usize].1;
     let exact = |bits| Bits::exact(bits, ty);
     let partial = |bits, known| Bits::new(bits, known & mask);
+    let predicate = |v: Option<bool>| v.map_or_else(Bits::default, |v| exact(u64::from(v)));
     let width = |id: Value| slots[id.0 as usize].0;
     match d.op {
         Op::MaskedBytes { .. }
@@ -258,14 +283,7 @@ pub(super) fn eval(d: &Definition, slots: &[(Type, Bits)]) -> Bits {
             result,
             ..
         } => super::bundle::evaluate(kind, width(result), [lhs, rhs, first, result], read),
-        Op::Parity { source } => {
-            let n = read(source);
-            if n.known & 0xff == 0xff {
-                exact(u64::from((n.value as u8).count_ones().is_multiple_of(2)))
-            } else {
-                Bits::default()
-            }
-        }
+        Op::Parity { source } => predicate(read(source).parity()),
         Op::Select { condition, yes, no } => match read(condition).concrete(Type::I1) {
             Some(0) => read(no),
             Some(_) => read(yes),
@@ -275,25 +293,27 @@ pub(super) fn eval(d: &Definition, slots: &[(Type, Bits)]) -> Bits {
             let (a, b) = (read(lhs), read(rhs));
             let both = a.known & b.known;
             let full = width(lhs).mask();
+            if lhs == rhs
+                && let Some(value) = kind.same_input_result()
+            {
+                return exact(value);
+            }
             match kind {
-                Binary::Xor | Binary::Sub | Binary::Ult if lhs == rhs => exact(0),
-                Binary::Eq if lhs == rhs => exact(1),
                 Binary::And => partial(
                     a.value & b.value,
                     both | (a.known & !a.value) | (b.known & !b.value),
                 ),
                 Binary::Or => partial(a.value | b.value, both | a.value | b.value),
-                Binary::Xor => partial(a.value ^ b.value, both),
+                Binary::Xor => a.xor(b, mask),
                 Binary::Eq if (a.value ^ b.value) & both != 0 => exact(0),
                 Binary::Eq if both == full => exact(1),
-                Binary::Ult if a.value | (full & !a.known) < b.value => exact(1),
-                Binary::Ult if a.value >= (b.value | (full & !b.known)) => exact(0),
-                Binary::Eq | Binary::Ult => Bits::default(),
+                Binary::Eq => Bits::default(),
+                Binary::Ult => predicate(a.ult(b, full)),
                 Binary::Pext | Binary::Pdep => {
                     if a.concrete(ty) == Some(0) {
                         return exact(0);
                     }
-                    let possible = b.value | (full & !b.known);
+                    let possible = b.upper(full);
                     let mut known = if kind == Binary::Pext {
                         u64::MAX.checked_shl(possible.count_ones()).unwrap_or(0)
                     } else {
@@ -353,8 +373,8 @@ pub(super) fn eval(d: &Definition, slots: &[(Type, Bits)]) -> Bits {
                     // Borrow reverses the order of the minuend. Where both
                     // operand bits are fixed, agreement at the extremes proves
                     // that bit even if some lower bits are still unknown.
-                    let a_max = a.value | (full & !a.known);
-                    let b_max = b.value | (full & !b.known);
+                    let a_max = a.upper(full);
+                    let b_max = b.upper(full);
                     let (lo, hi) = if kind == Binary::Add {
                         (a.value.wrapping_add(b.value), a_max.wrapping_add(b_max))
                     } else {
@@ -930,15 +950,7 @@ impl Runner<'_, '_> {
                             Op::Store { source, .. } => Some(slots[source.0 as usize].1),
                             _ => None,
                         };
-                        let span = match range {
-                            super::RangeTag::VectorStart
-                            | super::RangeTag::StreamingVectorStart => 16u8,
-                            super::RangeTag::Vector256Start
-                            | super::RangeTag::StreamingVector256Start => 32,
-                            super::RangeTag::Vector512Start
-                            | super::RangeTag::StreamingVector512Start => 64,
-                            _ => 0,
-                        };
+                        let (span, streaming) = range.access_shape();
                         if span != 0 {
                             ensure!(
                                 address.is_multiple_of(u64::from(alignment)),
@@ -955,15 +967,8 @@ impl Runner<'_, '_> {
                                     .with_context(context)?;
                             }
                         }
-                        let stream = match range {
-                            super::RangeTag::Streaming => Some(0),
-                            super::RangeTag::StreamingVectorStart => Some(1),
-                            super::RangeTag::StreamingVector256Start => Some(2),
-                            super::RangeTag::StreamingVector512Start => Some(4),
-                            _ => None,
-                        };
-                        if let (Some(width), Some(h)) = (stream, self.trace.as_deref_mut()) {
-                            h.update([12, width]);
+                        if streaming && let Some(h) = self.trace.as_deref_mut() {
+                            h.update([12, span / 16]);
                         }
                         if let super::RangeTag::Atomic(kind) = range
                             && let Some(h) = self.trace.as_deref_mut()

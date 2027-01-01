@@ -1,8 +1,40 @@
 //! Typed expression graph. Edges always point to earlier nodes.
-use super::Field;
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Source {
+    Definitions,
+    Loads,
+    Stores,
+    Accesses,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Field {
+    Rva,
+    Block,
+    Id,
+    Bits,
+    Op,
+    Kind,
+    Expression,
+    Stack,
+    StackOffset,
+    Provenance,
+    Confidence,
+    ProvenBytes,
+    Uses,
+    UseCount,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Formula {
+    pub(crate) columns: BTreeMap<String, Id>,
+    pub(crate) nodes: Vec<Node>,
+}
 
 pub type Id = usize;
 
@@ -149,6 +181,51 @@ pub enum Expr {
     Literal(Value),
     Unary(Unary, Id),
     Binary(Binary, Id, Id),
+}
+
+impl Expr {
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = Id> {
+        match *self {
+            Self::Binary(_, a, b) => [Some(a), Some(b)],
+            Self::Unary(_, a) | Self::Cast(a) | Self::Simplify(a) => [Some(a), None],
+            _ => [None, None],
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn depth(&self, nodes: &[Node]) -> usize {
+        self.inputs().map(|a| nodes[a].depth).max().unwrap_or(0) + 1
+    }
+
+    pub(crate) fn remap(self, ids: &[Id]) -> Self {
+        match self {
+            Self::Cast(a) => Self::Cast(ids[a]),
+            Self::Simplify(a) => Self::Simplify(ids[a]),
+            Self::Unary(op, a) => Self::Unary(op, ids[a]),
+            Self::Binary(op, a, b) => Self::Binary(op, ids[a], ids[b]),
+            leaf => leaf,
+        }
+    }
+}
+
+// Children precede their users, so one reverse pass finds the entire slice.
+pub(crate) fn live<'a>(
+    terms: impl DoubleEndedIterator<Item = &'a Expr> + ExactSizeIterator,
+    roots: impl IntoIterator<Item = Id>,
+) -> Vec<bool> {
+    let mut live = vec![false; terms.len()];
+    for root in roots {
+        live[root] = true;
+    }
+    for (i, expr) in terms.enumerate().rev() {
+        if live[i] {
+            for input in expr.inputs() {
+                live[input] = true;
+            }
+        }
+    }
+    live
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

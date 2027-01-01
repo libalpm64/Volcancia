@@ -164,7 +164,7 @@ fn execution_pilot_two_callers() {
             HOME_READER,
             extra
         );
-        fs::write(dir.join("seed.s"), asm).unwrap();
+        write_assembly(dir.join("seed.s"), asm).unwrap();
         let mut args = vec![
             "-shared",
             "seed.s",

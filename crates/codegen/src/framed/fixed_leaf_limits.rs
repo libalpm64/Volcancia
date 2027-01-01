@@ -45,26 +45,10 @@ fn returns(code: &[u8], base: u32) -> Option<(Span, u32)> {
                     }
                     match (i.mnemonic, args) {
                         ("cmp" | "test" | "bt", [_, _]) | ("nop", []) => {}
-                        (
-                            "mov",
-                            [
-                                Register {
-                                    name: "eax",
-                                    bits: 32,
-                                },
-                                src @ Immediate { .. },
-                            ],
-                        ) => value = Some(Span::one(u64::from(u32::try_from(imm(*src)?).ok()?))),
-                        (
-                            "xor",
-                            [
-                                dst @ Register {
-                                    name: "eax",
-                                    bits: 32,
-                                },
-                                src,
-                            ],
-                        ) if dst == src => value = Some(Span::one(0)),
+                        ("mov", [gpr::EAX, src @ Immediate { .. }]) => {
+                            value = Some(Span::one(u64::from(u32::try_from(imm(*src)?).ok()?)))
+                        }
+                        ("xor", [dst @ gpr::EAX, src]) if dst == src => value = Some(Span::one(0)),
                         ("mov" | "movzx", [dst @ Register { .. }, _]) if reg_num(*dst)? != 0 => {}
                         _ => return None,
                     }

@@ -217,7 +217,7 @@ pub(super) fn chained_setup(
     Some((frame, start))
 }
 
-fn allocation_end(root: u32, u: &UnwindInfo) -> Option<u32> {
+pub(super) fn allocation_end(root: u32, u: &UnwindInfo) -> Option<u32> {
     let code = u
         .codes
         .iter()

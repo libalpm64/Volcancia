@@ -258,7 +258,7 @@ pub(super) fn solve(
             .saturating_mul(region.back_edges.len())
             .saturating_mul(8),
     )?;
-    let mut queue = crate::ir::dataflow::Worklist::default();
+    let mut queue = crate::ir::dataflow::Worklist::coalesced();
     queue.schedule(header);
     let mut reached = BTreeSet::from([header]);
     for (&loc, &parameter) in &f.blocks[&header].params {

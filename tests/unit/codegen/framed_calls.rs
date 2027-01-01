@@ -1,13 +1,11 @@
 use super::*;
+use crate::fixtures::unwind_code;
 use volcanica_x64::decode_typed;
 
 #[test]
 fn cross_range_requires_exact_transfer_evidence() {
     use cfg::{EdgeKind::*, Resolution::*};
-    let mut last = cfg::Located {
-        rva: 100,
-        instruction: decode_typed(&[0x75, 8], 100).unwrap(),
-    };
+    let mut last = crate::fixtures::located(100, &[0x75, 8]);
     let mut edge = cfg::Edge {
         from_rva: 100,
         kind: Taken,
@@ -32,13 +30,7 @@ fn cross_range_requires_exact_transfer_evidence() {
 
 #[test]
 fn private_bytes_require_all_paths_and_stop_at_calls() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 128,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(128);
     let mut state = [Origin::Other; 16];
     state[1] = Origin::Stack(-68);
     let read = decode_typed(&[0x48, 0x8b, 0x01], 0).unwrap().operands[1];
@@ -85,17 +77,8 @@ fn callee_operands_include_implicit_registers_and_index() {
 
 #[test]
 fn incoming_homes_need_exact_stores_and_exclude_unwind_slots() {
-    let mut frame = Frame {
-        saved: vec![],
-        allocation: 56,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
-    let loc = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: decode_typed(bytes, rva).unwrap(),
-    };
+    let mut frame = crate::fixtures::frame(56);
+    let loc = crate::fixtures::located;
     let mut state = [Origin::Other; 16];
     state[1] = Origin::Stack(8);
     let read = decode_typed(&[0x48, 0x8b, 0x01], 0).unwrap().operands[1];
@@ -117,13 +100,7 @@ fn incoming_homes_need_exact_stores_and_exclude_unwind_slots() {
     assert!(facts.intersect(&Inputs::from_prefix(&frame, &prefix)));
     assert!(!facts.covers(&state, read));
     for end_offset in [0, 4] {
-        frame.prologue = vec![Code {
-            end_offset,
-            op: Operation::Save {
-                register: 3,
-                offset: 64,
-            },
-        }];
+        frame.prologue = vec![unwind_code::save(end_offset, 3, 64)];
         let mut blocked = Inputs::from_prefix(&frame, &prefix);
         blocked.observe(&frame, &store);
         assert!(!blocked.covers(&state, half));
@@ -155,13 +132,7 @@ fn vector_conversion_checks_pointer_inputs_even_when_destination_is_xmm() {
 
 #[test]
 fn arithmetic_sources_require_exact_private_bytes() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 104,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(104);
     let mut state = [Origin::Other; 16];
     state[1] = Origin::Stack(-64);
     let mut inputs = Inputs::default();
@@ -178,13 +149,7 @@ fn arithmetic_sources_require_exact_private_bytes() {
 
 #[test]
 fn nested_call_keeps_only_checked_ancestor_initialization() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 128,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(128);
     let mut state = [Origin::Other; 16];
     state[1] = Origin::Stack(-72);
     let read = decode_typed(&[0x48, 0x8b, 0x01], 0).unwrap().operands[1];
@@ -207,13 +172,7 @@ fn nested_call_keeps_only_checked_ancestor_initialization() {
 
 #[test]
 fn closed_stack_footprint_keeps_only_disjoint_initialized_bytes() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 216,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(216);
     let read = decode_typed(&[0x48, 0x8b, 0x01], 0).unwrap().operands[1];
     let tracked = |at| {
         let mut state = [Origin::Other; 16];
@@ -357,13 +316,7 @@ fn borrowed_bytes_are_intersected_without_exporting_literals_or_writes() {
 
 #[test]
 fn checked_arguments_invalidate_the_exposed_region() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 216,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(216);
     for (reg, origin, local, home) in [
         (1, Origin::Stack(-88), false, true),
         (2, Origin::Stack(8), true, false),
@@ -440,13 +393,7 @@ fn callee_update_needs_all_bytes_and_an_independent_source() {
 
 #[test]
 fn aggregate_tail_requires_an_initialized_anchor_and_no_gap() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 216,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(216);
     let mut facts = Inputs::default();
     facts.write(&frame, -88, -64);
     facts.write(&frame, -63, -56);
@@ -517,13 +464,7 @@ fn image_word_proof_is_local_to_the_exact_address_and_live_register() {
 
 #[test]
 fn closed_call_boundary_preserves_only_exact_private_bytes() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 216,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(216);
     let mut facts = Inputs::default();
     facts.write(&frame, -92, -84);
     facts.write(&frame, -67, -61);
@@ -571,10 +512,7 @@ fn nested_write_summary_does_not_export_inputs_or_lost_bytes() {
 
 #[test]
 fn uncertain_registers_require_overwrite_before_dereference() {
-    let at = |bytes: &[u8]| cfg::Located {
-        rva: 0x1000,
-        instruction: decode_typed(bytes, 0x1000).unwrap(),
-    };
+    let at = |bytes: &[u8]| crate::fixtures::located(0x1000, bytes);
     let mut state = [Origin::Other; 16];
     state[0] = Origin::Stack(-40);
     assert!(super::origins::opaque_registers(
@@ -595,13 +533,7 @@ fn uncertain_registers_require_overwrite_before_dereference() {
 #[test]
 fn private_pointer_spill_excludes_outgoing_arguments() {
     use super::super::origins::private_slot;
-    let frame = Frame {
-        saved: vec![],
-        allocation: 104,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(104);
     assert!(private_slot(&frame, -56, 48));
     for slot in [-80, -64, -55, 0, 8, i32::MAX] {
         assert!(!private_slot(&frame, slot, 48));
@@ -613,15 +545,8 @@ fn precise_inputs_distinguish_overwrite_from_pointer_escape() {
     let mut state = [Origin::Other; 16];
     state[1] = Origin::Stack(-40);
     state[2] = Origin::Stack(-48);
-    let check = |bytes: &[u8], s: &mut State| {
-        independent_pattern(
-            &cfg::Located {
-                rva: 100,
-                instruction: decode_typed(bytes, 100).unwrap(),
-            },
-            s,
-        )
-    };
+    let check =
+        |bytes: &[u8], s: &mut State| independent_pattern(&crate::fixtures::located(100, bytes), s);
     assert!(!check(&[0x0f, 0x10, 1], &mut state)); // movups xmm0,[rcx]
     assert!(!check(&[0x66, 0x48, 0x0f, 0x6e, 0xca], &mut state)); // movq xmm1,rdx
     assert!(!check(&[0x48, 0x89, 0x10], &mut state)); // mov [rax],rdx
@@ -666,22 +591,10 @@ fn memory_versions_intersect_paths_and_kill_only_written_bytes() {
 #[test]
 fn interleaved_saves_preserve_only_the_explicit_argument_bytes() {
     let frame = Frame {
-        saved: vec![],
-        allocation: 56,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![Code {
-            end_offset: 5,
-            op: Operation::Save {
-                register: 3,
-                offset: 64,
-            },
-        }],
+        prologue: vec![unwind_code::save(5, 3, 64)],
+        ..crate::fixtures::frame(56)
     };
-    let loc = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: decode_typed(bytes, rva).unwrap(),
-    };
+    let loc = crate::fixtures::located;
     let saved = loc(0, &[0x48, 0x89, 0x5c, 0x24, 8]); // mov [rsp+8],rbx
     let arg = loc(5, &[0x89, 0x54, 0x24, 16]); // mov [rsp+16],edx
     let facts = Inputs::from_prefix(&frame, &[saved.clone(), arg.clone()]);
@@ -745,14 +658,8 @@ fn counted_local_words_require_exact_initialized_bytes() {
     known.0.insert(-1, 0x3f << 8);
     let read = decode_typed(&[0x45, 0x0f, 0xb7, 0x06], 0).unwrap();
     state[15] = Origin::Stack(-50);
-    let cmp = cfg::Located {
-        rva: 0,
-        instruction: decode_typed(&[0x4d, 0x3b, 0xf7], 0).unwrap(),
-    };
-    let jne = cfg::Located {
-        rva: 3,
-        instruction: decode_typed(&[0x75, 0], 3).unwrap(),
-    };
+    let cmp = crate::fixtures::located(0, &[0x4d, 0x3b, 0xf7]);
+    let jne = crate::fixtures::located(3, &[0x75, 0]);
     let guard = [cmp, jne];
     for at in [-56, -54, -52, -50] {
         state[14] = Origin::Stack(at);

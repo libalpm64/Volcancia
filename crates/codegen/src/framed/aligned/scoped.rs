@@ -8,10 +8,7 @@ fn call_space(i: &Decoded, op: &str) -> Option<i64> {
         return None;
     }
     let [
-        Register {
-            name: "rsp",
-            bits: 64,
-        },
+        gpr::RSP,
         Immediate {
             raw,
             encoded_bits: 8,
@@ -36,31 +33,35 @@ fn allocation(
     let [load, round, mask, call, sub, arg] = seq else {
         bail!("incomplete FH3 allocation")
     };
-    let rax = Register {
-        name: "rax",
-        bits: 64,
-    };
-    let rsp = Register {
-        name: "rsp",
-        bits: 64,
-    };
     let imm = |l: &cfg::Located, op: &str, value: u64| {
         let i = &l.instruction;
         i.mnemonic == op
-            && matches!(i.operands.as_slice(),[r,Immediate{raw,encoded_bits:8,sign_extended:true}]if *r==rax && *raw==value)
+            && matches!(i.operands.as_slice(),[gpr::RAX,Immediate{raw,encoded_bits:8,sign_extended:true}] if *raw==value)
     };
     ensure!(
         seq.iter().all(|l| l.instruction.modifier.is_none())
             && load.instruction.mnemonic == "movsxd"
-            && matches!(load.instruction.operands.as_slice(),[r,base_mem!("rip",_,32)] if *r==rax)
+            && matches!(
+                load.instruction.operands.as_slice(),
+                [gpr::RAX, base_mem!("rip", _, 32)]
+            )
             && imm(round, "add", 15)
             && imm(mask, "and", 240)
             && call.instruction.flow == Flow::Call
             && call.instruction.len == 5
             && sub.instruction.mnemonic == "sub"
-            && sub.instruction.operands == [rsp, rax]
+            && sub.instruction.operands == [gpr::RSP, gpr::RAX]
             && arg.instruction.mnemonic == "mov"
-            && matches!(arg.instruction.operands.as_slice(),[Register{name:"rcx"|"rdx"|"r8"|"r9",bits:64},s]if *s==rsp),
+            && matches!(
+                arg.instruction.operands.as_slice(),
+                [
+                    Register {
+                        name: "rcx" | "rdx" | "r8" | "r9",
+                        bits: 64
+                    },
+                    gpr::RSP
+                ]
+            ),
         "invalid FH3 dynamic allocation"
     );
     let at = u32::try_from(

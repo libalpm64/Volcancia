@@ -159,20 +159,14 @@ impl PinnedReturn {
                     let next = &block.instructions.get(n + 1)?.instruction;
                     if i.modifier.is_some()
                         || !matches!(i.operands.as_slice(), [
-                            Operand::Register { name: "rax", bits: 64 },
+                            gpr::RAX,
                             base_mem!("rsp", displacement, 0)
                         ] if *displacement == frame.size())
                         || next.mnemonic != "add"
                         || next.modifier.is_some()
                         || !matches!(
                             next.operands.as_slice(),
-                            [
-                                Operand::Register {
-                                    name: "rax",
-                                    bits: 64
-                                },
-                                Operand::Immediate { raw: 8, .. }
-                            ]
+                            [gpr::RAX, Operand::Immediate { raw: 8, .. }]
                         )
                     {
                         return None;
@@ -185,19 +179,13 @@ impl PinnedReturn {
                 if i.mnemonic == "mov"
                     && i.modifier.is_none()
                     && matches!(i.operands.as_slice(),
-                        [Operand::Register { name: "rax", bits: 64 }, base_mem!("rsp", d, 64)]
+                        [gpr::RAX, base_mem!("rsp", d, 64)]
                         if *d == frame.size())
                     && store.mnemonic == "mov"
                     && store.modifier.is_none()
                     && matches!(
                         store.operands.as_slice(),
-                        [
-                            base_mem!("rip", _, 64),
-                            Operand::Register {
-                                name: "rax",
-                                bits: 64
-                            }
-                        ]
+                        [base_mem!("rip", _, 64), gpr::RAX]
                     )
                 {
                     let pc = pair[0].rva;

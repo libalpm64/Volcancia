@@ -325,50 +325,10 @@ impl Inputs {
             return false;
         }
         let eligible = if *bits == 128 {
-            slots::vector_compute(i.mnemonic)
-                || matches!(
-                    i.mnemonic,
-                    "addss"
-                        | "subss"
-                        | "mulss"
-                        | "divss"
-                        | "addsd"
-                        | "subsd"
-                        | "mulsd"
-                        | "divsd"
-                        | "minss"
-                        | "maxss"
-                        | "minsd"
-                        | "maxsd"
-                        | "comiss"
-                        | "comisd"
-                        | "ucomiss"
-                        | "ucomisd"
-                        | "cvtss2sd"
-                        | "cvtsd2ss"
-                        | "cvtsi2ss"
-                        | "cvtsi2sd"
-                        | "shufps"
-                        | "shufpd"
-                )
+            slots::vector_compute(i.mnemonic) || ops::Home::VectorRead.allows(i.mnemonic)
         } else {
             reg(*dst).is_some_and(|r| r != 4 && state[r] == Origin::Other)
-                && matches!(
-                    i.mnemonic,
-                    "add"
-                        | "sub"
-                        | "and"
-                        | "or"
-                        | "xor"
-                        | "adc"
-                        | "sbb"
-                        | "imul"
-                        | "popcnt"
-                        | "lzcnt"
-                        | "tzcnt"
-                        | "bsf"
-                        | "bsr"
-                )
+                && ops::Home::IntegerRead.allows(i.mnemonic)
         };
         eligible && self.covers(state, *src)
     }
@@ -520,10 +480,7 @@ fn copy_width(prefix: &[cfg::Located]) -> Option<i32> {
             (
                 "mov",
                 [
-                    Register {
-                        name: "r8d",
-                        bits: 32,
-                    },
+                    gpr::R8D,
                     Operand::Immediate {
                         raw: n @ (1 | 2 | 4 | 8),
                         encoded_bits: 32,
@@ -677,8 +634,7 @@ impl<'a, 'b, 'data> Footprints<'a, 'b, 'data> {
             || !g.issues.is_empty()
             || !g.unvisited.is_empty()
             || g.blocks.len() > 128
-            || g.edges()
-                .any(|e| e.kind == cfg::EdgeKind::Call || e.resolution != cfg::Resolution::Block)
+            || g.edges().any(|e| !e.is_local_successor())
         {
             return None;
         }
@@ -1233,18 +1189,8 @@ fn scan_object(
             ensure!(
                 i.flow != Flow::Next
                     || cfg::preserves_frame(i)
-                    || matches!(
-                        i.mnemonic,
-                        "mov"
-                            | "lea"
-                            | "movzx"
-                            | "movsx"
-                            | "movsxd"
-                            | "movaps"
-                            | "movups"
-                            | "movdqa"
-                            | "movdqu"
-                    ) && i.operands.len() == 2
+                    || ops::Home::ArgumentAccess.allows(i.mnemonic)
+                        && i.operands.len() == 2
                         && i.modifier.is_none()
                     || (i.modifier.is_none()
                         && i.repeat_width().is_none()
@@ -1738,16 +1684,7 @@ fn word_endpoint(
             return None;
         }
         match (d.mnemonic, d.operands.as_slice()) {
-            (
-                "movsxd",
-                [
-                    v @ Register { bits: 64, .. },
-                    Register {
-                        name: "r8d",
-                        bits: 32,
-                    },
-                ],
-            ) if reg(*v) == Some(temp) => {
+            ("movsxd", [v @ Register { bits: 64, .. }, gpr::R8D]) if reg(*v) == Some(temp) => {
                 let end = at.checked_add(2 * i32::from(n))?;
                 return (end <= 0).then_some((out, Origin::Stack(end)));
             }
@@ -1780,24 +1717,10 @@ fn byte_endpoint(
     {
         return None;
     }
-    let [
-        dst @ Register { bits: 64, .. },
-        Register {
-            name: "r8d",
-            bits: 32,
-        },
-    ] = a.operands.as_slice()
-    else {
+    let [dst @ Register { bits: 64, .. }, gpr::R8D] = a.operands.as_slice() else {
         return None;
     };
-    let [
-        out @ Register { bits: 64, .. },
-        Register {
-            name: "rdx",
-            bits: 64,
-        },
-    ] = b.operands.as_slice()
-    else {
+    let [out @ Register { bits: 64, .. }, gpr::RDX] = b.operands.as_slice() else {
         return None;
     };
     let r = reg(*dst)?;
@@ -2017,13 +1940,7 @@ fn follow(
     let count = depth.count.filter(|_| {
         g.instructions().any(|l| {
             l.instruction.mnemonic == "movsxd"
-                && matches!(
-                    l.instruction.operands.get(1),
-                    Some(Register {
-                        name: "r8d",
-                        bits: 32
-                    })
-                )
+                && matches!(l.instruction.operands.get(1), Some(&gpr::R8D))
         })
     });
     let copy = count.and_then(|cap| short_copy::prove(a, &g, cap, initial[2], budget));
@@ -2084,7 +2001,7 @@ fn follow(
     // ownership verdict is shared between paths, never a stored origin.
     let mut private_slots = BTreeMap::new();
     let mut scan_budget = 4096usize;
-    let mut flow = Worklist::new(
+    let mut flow = Worklist::coalesced(
         (
             target,
             initial,
@@ -2097,8 +2014,7 @@ fn follow(
         |(old, previous), (incoming, generated)| {
             old.intersect(incoming) | previous.intersect(generated)
         },
-    )
-    .coalesced();
+    );
     if let Some(max) = count {
         // Include every count in the hull, even zero. States can merge once
         // the incoming size is dead and all remaining bindings agree.
@@ -2114,11 +2030,7 @@ fn follow(
         let (pc, mut state, mut word, mut guard, mut private, mut size) = key;
         let mut tested = None;
         let (mut known, mut writes) = flow.state(key);
-        let b = &g.blocks[g
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .ok()
-            .context("unknown callee block")?];
+        let b = g.block_at(pc).context("unknown callee block")?;
         *budget = budget
             .checked_sub(1 + b.instructions.len())
             .context("callee provenance budget")?;
@@ -2280,19 +2192,7 @@ fn follow(
             // It does not consume a pointer or initialize caller memory.
             if i.modifier == Some("lock")
                 && matches!(i.operands.first(), Some(Memory { .. }))
-                && matches!(
-                    i.mnemonic,
-                    "add"
-                        | "sub"
-                        | "and"
-                        | "or"
-                        | "xor"
-                        | "inc"
-                        | "dec"
-                        | "xadd"
-                        | "xchg"
-                        | "cmpxchg"
-                )
+                && ops::Proof::Locked.allows(i.mnemonic)
                 && independent_operands(i, &state)
             {
                 if !slots::identity_barrier(i) && !image_exchange(before_word, i) {
@@ -2315,9 +2215,7 @@ fn follow(
                 && i.len == 1
                 && b.edges.is_empty()
                 && loc.rva.checked_add(1) == Some(b.end_rva)
-                && g.blocks
-                    .binary_search_by_key(&b.end_rva, |block| block.begin_rva)
-                    .is_ok()
+                && g.block_index(b.end_rva).is_some()
             {
                 flow.send(
                     (b.end_rva, state, None, None, private, None),
@@ -2487,10 +2385,8 @@ fn follow(
                 // Prove the nested call's pointer accesses first. A trailing
                 // breakpoint by itself never rules out a normal return.
                 if state.iter().any(|v| *v != Origin::Other)
-                    && g.blocks
-                        .binary_search_by_key(&b.end_rva, |next| next.begin_rva)
-                        .ok()
-                        .and_then(|n| g.blocks[n].instructions.first())
+                    && g.block_at(b.end_rva)
+                        .and_then(|block| block.instructions.first())
                         .is_some_and(|l| l.instruction.mnemonic == "int3")
                     && let Some(target) = i.direct_target().and_then(|t| u32::try_from(t).ok())
                     && structural::no_normal_return(a, target, budget)
@@ -2512,21 +2408,7 @@ fn follow(
                 continue;
             }
             if let [dst @ Register { bits, .. }, src @ Memory { .. }] = i.operands.as_slice()
-                && matches!(
-                    i.mnemonic,
-                    "mov"
-                        | "movzx"
-                        | "movsx"
-                        | "movsxd"
-                        | "movss"
-                        | "movsd"
-                        | "movd"
-                        | "movq"
-                        | "movups"
-                        | "movaps"
-                        | "movdqu"
-                        | "movdqa"
-                )
+                && ops::Home::Reload.allows(i.mnemonic)
                 && known.covers(&state, *src)
             {
                 known.access_version(frame, &state, *src, false);
@@ -3029,43 +2911,7 @@ fn independent_operands(i: &Decoded, state: &State) -> bool {
                 i.mnemonic,
                 "add" | "sub" | "and" | "or" | "xor" | "inc" | "dec"
             ))
-        || matches!(
-            i.mnemonic,
-            "btr"
-                | "btc"
-                | "bts"
-                | "unpckhpd"
-                | "unpcklpd"
-                | "psrldq"
-                | "shufps"
-                | "xorps"
-                | "xorpd"
-                | "pxor"
-                | "movaps"
-                | "movups"
-                | "movdqa"
-                | "movdqu"
-                | "movd"
-                | "movq"
-                | "shl"
-                | "shr"
-                | "sar"
-                | "rol"
-                | "ror"
-                | "shrd"
-                | "shld"
-                | "bsf"
-                | "bsr"
-                | "popcnt"
-                | "lzcnt"
-                | "tzcnt"
-                | "adc"
-                | "sbb"
-                | "xchg"
-                | "prefetchw"
-                | "prefetcht0"
-                | "prefetcht1"
-        )
+        || ops::Home::Independent.allows(i.mnemonic)
         || i.mnemonic.starts_with("cmov")
         || i.mnemonic.starts_with("set")
         || (i.mnemonic == "imul" && i.operands.len() > 1)
@@ -3075,51 +2921,8 @@ fn independent_operands(i: &Decoded, state: &State) -> bool {
             && state[2] == Origin::Other)
         || (i.mnemonic == "cmpxchg" && state[0] == Origin::Other)
         || (i.operands.len() >= 2
-            && matches!(
-                i.mnemonic,
-                "movss"
-                    | "movsd"
-                    | "movapd"
-                    | "movupd"
-                    | "movlps"
-                    | "movhps"
-                    | "movlhps"
-                    | "movhlps"
-                    | "movlpd"
-                    | "movhpd"
-                    | "addss"
-                    | "addsd"
-                    | "subss"
-                    | "subsd"
-                    | "mulss"
-                    | "mulsd"
-                    | "divss"
-                    | "divsd"
-                    | "comiss"
-                    | "comisd"
-                    | "ucomiss"
-                    | "ucomisd"
-                    | "cvtss2sd"
-                    | "cvtsd2ss"
-                    | "cvtsi2ss"
-                    | "cvtsi2sd"
-                    | "cvttss2si"
-                    | "cvttsd2si"
-                    | "andps"
-                    | "andpd"
-                    | "orps"
-                    | "orpd"
-                    | "addps"
-                    | "addpd"
-                    | "subps"
-                    | "subpd"
-                    | "mulps"
-                    | "mulpd"
-                    | "divps"
-                    | "divpd"
-                    | "shufpd"
-                    | "xadd"
-            ));
+            && (i.mnemonic == "xadd"
+                || volcanica_ir::simd_rules::explicit_home_operands(i.mnemonic)));
     explicit
         && i.operands.iter().all(|&op| match op {
             Memory { .. } => independent_address(op, state),
@@ -3130,7 +2933,7 @@ fn independent_operands(i: &Decoded, state: &State) -> bool {
 fn boundary(last: &cfg::Located, edge: &cfg::Edge, end: u32) -> Option<u32> {
     use cfg::{EdgeKind::*, Resolution::*};
     let i = &last.instruction;
-    let target = u32::try_from(edge.target_rva?).ok()?;
+    let target = edge.target_u32()?;
     if last.rva != edge.from_rva {
         return None;
     }

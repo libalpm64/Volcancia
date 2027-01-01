@@ -81,13 +81,14 @@ impl Graph {
                         part,
                         offset: n,
                     } => {
-                        let hi = n + self.slot(part).0.bits();
-                        if offset >= n && end <= hi {
-                            return slice(part, offset - n);
-                        }
-                        if end <= n || offset >= hi {
-                            return slice(base, offset);
-                        }
+                        let (v, at) = crate::ir::inserted_slice(
+                            base,
+                            part,
+                            n,
+                            self.slot(part).0,
+                            offset..end,
+                        )?;
+                        return slice(v, at);
                     }
                     binary_op!(LShr, lhs, rhs) => {
                         let n = self.literal(rhs)?;

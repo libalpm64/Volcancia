@@ -120,11 +120,7 @@ fn closure_with_tails(
         // frame. The separate callee walker still rejects these events.
         if fixed_trace
             && i.modifier == Some("lock")
-            && (i.locked_bit_update()
-                || matches!(
-                    i.mnemonic,
-                    "inc" | "dec" | "xadd" | "cmpxchg" | "add" | "sub" | "or" | "and" | "xor"
-                ))
+            && (i.locked_bit_update() || ops::Proof::PairedLocked.allows(i.mnemonic))
             && matches!(
                 i.operands.first(),
                 Some(Memory {
@@ -162,7 +158,7 @@ fn closure_with_tails(
             && i.modifier.is_none()
             && matches!(i.operands.as_slice(),[
                 Memory{base:Some(base),index:None,bits:64,segment:None,address_bits:64,..},
-                Register{name:"rax",bits:64}
+                gpr::RAX
             ] if !matches!(*base,"rsp"|"rbp"|"rax"))
         {
             continue;
@@ -281,7 +277,7 @@ pub(super) fn callee(a: &Analyzer<'_>, g: &cfg::Graph) -> Option<FrameProof> {
     let mut pending = vec![root];
     let mut depths = BTreeMap::from([(root, 0i64)]);
     while let Some(pc) = pending.pop() {
-        let b = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+        let b = g.block_at(pc)?;
         let mut d = depths[&pc];
         for loc in &b.instructions {
             let i = &loc.instruction;
@@ -350,9 +346,7 @@ pub(super) fn callee(a: &Analyzer<'_>, g: &cfg::Graph) -> Option<FrameProof> {
             _ => None,
         };
         if b.instructions.last()?.instruction.mnemonic == "int3"
-            && g.blocks
-                .binary_search_by_key(&b.end_rva, |x| x.begin_rva)
-                .is_ok()
+            && g.block_index(b.end_rva).is_some()
         {
             send(b.end_rva)?;
         }
@@ -363,7 +357,7 @@ pub(super) fn callee(a: &Analyzer<'_>, g: &cfg::Graph) -> Option<FrameProof> {
             if edge.resolution != cfg::Resolution::Block {
                 return None;
             }
-            let next = u32::try_from(edge.target_rva?).ok()?;
+            let next = edge.target_u32()?;
             send(next)?;
         }
     }
@@ -693,7 +687,7 @@ fn first_argument_slot(i: &Decoded, frame: &Frame, slot: i32) -> bool {
     i.mnemonic == "lea"
         && i.modifier.is_none()
         && i.flow == Flow::Next
-        && matches!(i.operands.as_slice(),[Register{name:"rcx",bits:64},base_mem!(base,disp,0)]
+        && matches!(i.operands.as_slice(),[gpr::RCX,base_mem!(base,disp,0)]
        if frame.entry_base(base).and_then(|start| start.checked_add(*disp))==Some(slot))
         && slot
             .checked_add(8)
@@ -752,11 +746,7 @@ fn replay(
         if !visited.insert(pc) {
             continue;
         }
-        let b = &g.blocks[g
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .ok()
-            .context("missing opaque block")?];
+        let b = g.block_at(pc).context("missing opaque block")?;
         let body = f.blocks.get(&pc).context("missing opaque SSA")?;
         let begin = if pc == g.range.begin_rva {
             frame.body_start(b)

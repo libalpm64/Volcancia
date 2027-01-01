@@ -327,21 +327,7 @@ fn empty_frame(a: &Analyzer<'_>, g: &cfg::Graph, local: bool) -> bool {
 fn frameless_instruction(i: &Decoded) -> bool {
     i.modifier.is_none()
         && i.mnemonic != "xchg"
-        && !i.operands.iter().any(|op| {
-            matches!(
-                op,
-                Operand::Register {
-                    name: "rsp" | "esp" | "sp" | "spl",
-                    ..
-                } | Operand::Memory {
-                    base: Some("rsp" | "esp"),
-                    ..
-                } | Operand::Memory {
-                    index: Some("rsp" | "esp"),
-                    ..
-                }
-            )
-        })
+        && !slots::references_rsp(i)
         && match i.flow {
             Flow::Next => cfg::preserves_frame(i) || cfg::region_step(i),
             Flow::Jump | Flow::Conditional => true,

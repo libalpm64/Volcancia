@@ -118,26 +118,8 @@ impl Cursor {
 
     fn explicit(i: &Decoded) -> bool {
         i.modifier.is_none()
-            && (matches!(
-                i.mnemonic,
-                "mov"
-                    | "lea"
-                    | "movzx"
-                    | "movsx"
-                    | "movsxd"
-                    | "add"
-                    | "sub"
-                    | "and"
-                    | "or"
-                    | "xor"
-                    | "shl"
-                    | "shr"
-                    | "cmp"
-                    | "test"
-                    | "nop"
-                    | "inc"
-                    | "dec"
-            ) || (i.mnemonic == "imul" && i.operands.len() > 1)
+            && (ops::Proof::LocalCursor.allows(i.mnemonic)
+                || (i.mnemonic == "imul" && i.operands.len() > 1)
                 || (matches!(i.flow, Flow::Conditional | Flow::Jump)
                     && i.mnemonic.starts_with('j')))
     }
@@ -309,7 +291,7 @@ impl Cursor {
                 if e.resolution != Resolution::Block {
                     continue;
                 }
-                let target = u32::try_from(e.target_rva?).ok()?;
+                let target = e.target_u32()?;
                 if target == head {
                     if b.begin_rva == pre.begin_rva && e.kind == EdgeKind::Fallthrough {
                         entry = true;
@@ -560,9 +542,9 @@ pub(super) fn prove(
         for e in &b.edges {
             if e.kind == EdgeKind::Taken
                 && e.resolution == Resolution::Block
-                && let Some(head) = e.target_rva.and_then(|v| u32::try_from(v).ok())
+                && let Some(head) = e.target_u32()
                 && let Some(cursor) = Cursor::parse(b, head).or_else(|| Cursor::increment(b, head))
-                && let Ok(pos) = g.blocks.binary_search_by_key(&head, |b| b.begin_rva)
+                && let Some(pos) = g.block_index(head)
                 && pos > 0
                 && g.range.begin_rva < head
             {

@@ -1,6 +1,9 @@
 //! Legacy 0F opcode maps.
 use super::{CMOV, Flow, JCC, Operand, Reader, SET};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+
+pub(super) const BIT_TESTS: [&str; 4] = ["bt", "bts", "btr", "btc"];
+pub(super) const PREFETCH: [&str; 4] = ["prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2"];
 
 impl Reader<'_> {
     pub(super) fn escaped(&mut self) -> Result<(&'static str, Vec<Operand>, Flow)> {
@@ -28,12 +31,10 @@ impl Reader<'_> {
                 self.byte()?;
             }
             let m = self.byte()?;
-            ensure!(
-                m < 0xc0 || !form.memory_only,
-                "expected memory source for {}",
-                form.name
-            );
-            let src = self.rm(m, if m >= 0xc0 { 128 } else { form.mem_bits })?;
+            let bits = form
+                .source_bits(m >= 0xc0)
+                .with_context(|| format!("expected memory source for {}", form.name))?;
+            let src = self.rm(m, bits)?;
             let mut args = vec![self.reg_field(m, 128), src];
             if form.immediate {
                 args.push(self.immediate(8, false)?);
@@ -62,16 +63,6 @@ impl Reader<'_> {
             let width = if self.rex & 8 != 0 { 64 } else { 32 };
             let name = if prefix == 0x66 { "adcx" } else { "adox" };
             return Ok((name, self.two_operands(width, width, true)?, next));
-        }
-        if op == 0x70 && prefix != 0 {
-            let name = match prefix {
-                0x66 => "pshufd",
-                0xf3 => "pshufhw",
-                _ => "pshuflw",
-            };
-            let mut args = self.two_operands(128, 128, true)?;
-            args.push(self.immediate(8, false)?);
-            return Ok((name, args, next));
         }
         if prefix == 0xf3 && matches!(op, 0xb8 | 0xbc | 0xbd) {
             let width = if self.count16 && width != 64 {
@@ -109,13 +100,9 @@ impl Reader<'_> {
                 0x18 if prefix == 0 => {
                     let m = self.byte()?;
                     ensure!(m < 0xc0, "prefetch requires a memory operand");
-                    let name = match (m >> 3) & 7 {
-                        0 => "prefetchnta",
-                        1 => "prefetcht0",
-                        2 => "prefetcht1",
-                        3 => "prefetcht2",
-                        _ => bail!("unsupported 0f 18 group"),
-                    };
+                    let &name = PREFETCH
+                        .get(usize::from((m >> 3) & 7))
+                        .context("unsupported 0f 18 group")?;
                     return Ok((name, vec![self.rm(m, 8)?], next));
                 }
                 // Recognize the boundary only. EMMS changes the x87 tag
@@ -144,7 +131,6 @@ impl Reader<'_> {
                 }
                 0x38 => {
                     let name = match (prefix, self.byte()?) {
-                        (0x66, 0x00) => "pshufb",
                         (0, 0xcb) => "sha256rnds2",
                         (0, 0xcc) => "sha256msg1",
                         (0, 0xcd) => "sha256msg2",
@@ -184,7 +170,6 @@ impl Reader<'_> {
                         return Ok((name, args, next));
                     }
                     let name = match code {
-                        0x0e => "pblendw",
                         0x63 if self.slot_effects => "pcmpistri",
                         n => bail!("unsupported 0f 3a {n:02x}"),
                     };
@@ -284,11 +269,6 @@ impl Reader<'_> {
                         next,
                     ));
                 }
-                0xc6 => {
-                    let mut args = self.two_operands(128, 128, true)?;
-                    args.push(self.immediate(8, false)?);
-                    return Ok((if prefix == 0 { "shufps" } else { "shufpd" }, args, next));
-                }
                 0xd7 if prefix == 0x66 => {
                     let m = self.byte()?;
                     ensure!(m >= 0xc0, "expected XMM source for pmovmskb");
@@ -333,14 +313,14 @@ impl Reader<'_> {
                     ));
                 }
                 0xa3 | 0xab | 0xb3 | 0xbb => {
-                    let name = ["bt", "bts", "btr", "btc"][((op >> 3) & 3) as usize];
+                    let name = BIT_TESTS[((op >> 3) & 3) as usize];
                     return Ok((name, self.two_operands(width, width, false)?, next));
                 }
                 0xba => {
                     let m = self.byte()?;
                     let group = (m >> 3) & 7;
                     ensure!(group >= 4, "unsupported 0f ba group");
-                    let name = ["bt", "bts", "btr", "btc"][(group - 4) as usize];
+                    let name = BIT_TESTS[(group - 4) as usize];
                     return Ok((
                         name,
                         vec![self.rm(m, width)?, self.immediate(8, false)?],
@@ -402,19 +382,11 @@ impl Reader<'_> {
                 0x71..=0x73 if prefix == 0x66 => {
                     let m = self.byte()?;
                     ensure!(m >= 0xc0, "expected XMM shift register");
-                    let name = match (op, (m >> 3) & 7) {
-                        (0x71, 2) => "psrlw",
-                        (0x71, 4) => "psraw",
-                        (0x71, 6) => "psllw",
-                        (0x72, 2) => "psrld",
-                        (0x72, 4) => "psrad",
-                        (0x72, 6) => "pslld",
-                        (0x73, 2) => "psrlq",
-                        (0x73, 3) => "psrldq",
-                        (0x73, 6) => "psllq",
-                        (0x73, 7) => "pslldq",
-                        _ => bail!("unsupported packed shift"),
-                    };
+                    let group = (m >> 3) & 7;
+                    let &(_, _, name) = super::sse::SHIFTS
+                        .iter()
+                        .find(|&&(code, field, _)| (code, field) == (op, group))
+                        .context("unsupported packed shift")?;
                     return Ok((
                         name,
                         vec![self.rm(m, 128)?, self.immediate(8, false)?],
@@ -472,7 +444,6 @@ impl Reader<'_> {
                 (0xf3, 0x2d) => Some(("cvtss2si", width, 32)),
                 (0xf2, 0x2c) => Some(("cvttsd2si", width, 64)),
                 (0xf3, 0x2c) => Some(("cvttss2si", width, 32)),
-                (0xf3, 0xe6) => Some(("cvtdq2pd", 128, 64)),
                 _ => None,
             };
             if let Some((name, dest, bits)) = scalar {
@@ -481,26 +452,23 @@ impl Reader<'_> {
                 return Ok((name, vec![self.reg_field(m, dest), src], next));
             }
         }
-        let (plain, mem_bits) = match (prefix, op) {
-            (0xf3, 0x7e) | (0x66, 0xd6) => ("movq", 64),
-            (0, 0x10 | 0x11) => ("movups", 128),
-            (0, 0x28 | 0x29) => ("movaps", 128),
-            (0x66, 0x10 | 0x11) => ("movupd", 128),
-            (0x66, 0x28 | 0x29) => ("movapd", 128),
-            (0x66, 0x6f | 0x7f) => ("movdqa", 128),
-            (0xf3, 0x6f | 0x7f) => ("movdqu", 128),
-            (0xf2, 0x10 | 0x11) => ("movsd", 64),
-            (0xf3, 0x10 | 0x11) => ("movss", 32),
-            _ => bail!("unsupported opcode 0f {op:02x} (prefix {prefix:02x})"),
+        let (plain, mem_bits, load) = match (prefix, op) {
+            (0xf3, 0x7e) => ("movq", 64, true),
+            (0x66, 0xd6) => ("movq", 64, false),
+            _ => {
+                let &(_, read, _, name, bits) = super::sse::MOVES
+                    .iter()
+                    .find(|&&(p, load, store, ..)| p == prefix && (op == load || op == store))
+                    .with_context(|| {
+                        format!("unsupported opcode 0f {op:02x} (prefix {prefix:02x})")
+                    })?;
+                (name, bits, op == read)
+            }
         };
         let m = self.byte()?;
         let reg = self.reg_field(m, 128);
         let rm = self.rm(m, if m >= 0xc0 { 128 } else { mem_bits })?;
-        let operands = if matches!(op, 0x10 | 0x28 | 0x6f | 0x7e) {
-            vec![reg, rm]
-        } else {
-            vec![rm, reg]
-        };
+        let operands = if load { vec![reg, rm] } else { vec![rm, reg] };
         Ok((plain, operands, next))
     }
 }

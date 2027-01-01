@@ -1,8 +1,8 @@
 //! Must facts for image-relative addresses. Missing map entries are
 //! unreachable, while None in a reached state means an unknown value.
-use super::{Analyzer, EdgeKind, Graph, Located, Resolution};
+use super::{Analyzer, ForwardFlow, Graph, Located};
 use crate::x64::{Flow, Operand, integer_view};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Value {
@@ -223,16 +223,23 @@ pub fn propagate(
     entry: bool,
 ) -> Option<BTreeMap<u32, State>> {
     let root = g.range.begin_rva;
-    let mut incoming = BTreeMap::from([(root, [None; 16])]);
-    let mut queue = VecDeque::from([root]);
+    let mut flow = ForwardFlow::new(root, [None; 16], |old: &mut State, new| {
+        let mut changed = false;
+        for (slot, value) in old.iter_mut().zip(new) {
+            if slot.is_some() && slot != value {
+                *slot = None;
+                changed = true;
+            }
+        }
+        changed
+    });
     for &pc in detached {
-        incoming.insert(pc, [None; 16]);
-        queue.push_back(pc);
+        flow.seed(pc, [None; 16]);
     }
     let mut budget = 1_000_000usize;
-    while let Some(at) = queue.pop_front() {
-        let b = &g.blocks[g.blocks.binary_search_by_key(&at, |b| b.begin_rva).ok()?];
-        let mut state = incoming[&at];
+    while let Some(at) = flow.pop() {
+        let b = g.block_at(at)?;
+        let mut state = flow.state(at);
         budget = budget.checked_sub(b.instructions.len())?;
         for l in &b.instructions {
             if entry {
@@ -241,11 +248,7 @@ pub fn propagate(
                 transfer(&mut state, l)
             }
         }
-        let local = b
-            .edges
-            .iter()
-            .filter(|e| e.kind != EdgeKind::Call && e.resolution == Resolution::Block)
-            .filter_map(|e| u32::try_from(e.target_rva?).ok());
+        let local = b.local_edges().filter_map(|e| e.target_u32());
         for dest in local.chain(
             cases
                 .get(&b.instructions.last()?.rva)
@@ -254,24 +257,10 @@ pub fn propagate(
                 .copied(),
         ) {
             budget = budget.checked_sub(1)?;
-            if let Some(old) = incoming.get_mut(&dest) {
-                let mut changed = false;
-                for (v, new) in old.iter_mut().zip(state) {
-                    if v.is_some() && *v != new {
-                        *v = None;
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    continue;
-                }
-            } else {
-                incoming.insert(dest, state);
-            }
-            queue.push_back(dest)
+            flow.send(dest, &state);
         }
     }
-    Some(incoming)
+    Some(flow.into_states())
 }
 
 impl Analyzer<'_> {

@@ -1,26 +1,16 @@
 use super::*;
+use crate::fixtures::unwind_code;
 
 fn helper(flag: bool) -> UnwindInfo {
-    let code = |end_offset, op| Code { end_offset, op };
     UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: if flag { 6 } else { 4 },
-        frame_register: None,
-        frame_offset: 0,
         codes: if flag {
-            vec![
-                code(6, Operation::Allocate { bytes: 32 }),
-                code(2, Operation::Push { register: 3 }),
-            ]
+            vec![unwind_code::allocate(6, 32), unwind_code::push(2, 3)]
         } else {
-            vec![code(4, Operation::Allocate { bytes: 40 })]
+            vec![unwind_code::allocate(4, 40)]
         },
         stack_bytes: 40,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     }
 }
 

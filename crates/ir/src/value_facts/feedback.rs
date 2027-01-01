@@ -545,7 +545,7 @@ pub(super) fn solve(
         bytes: vec![Byte::default(); memory.phis.len()],
         versions: BTreeMap::new(),
         readers: BTreeMap::new(),
-        queue: Worklist::default(),
+        queue: Worklist::coalesced(),
         guards: true,
         changed: false,
     };

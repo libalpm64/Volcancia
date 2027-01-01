@@ -85,7 +85,7 @@ pub(super) fn classify_adapters(index: &RangeCompiler<'_, '_>, graph: &mut cfg::
     for edge in graph.blocks.iter_mut().flat_map(|b| &mut b.edges) {
         if matches!(edge.kind, EdgeKind::Jump | EdgeKind::Taken)
             && edge.resolution == Resolution::ExecutableGap
-            && let Some(pc) = edge.target_rva.and_then(|t| u32::try_from(t).ok())
+            && let Some(pc) = edge.target_u32()
             && index.declared_adapter(pc).is_some()
         {
             edge.resolution = Resolution::InferredEntry;
@@ -166,7 +166,7 @@ fn leaf_callback(g: &cfg::Graph, b: &cfg::Block, name: &str) -> bool {
         if seen.len() > 128 {
             return false;
         }
-        let Ok(n) = g.blocks.binary_search_by_key(&at, |x| x.begin_rva) else {
+        let Some(n) = g.block_index(at) else {
             return false;
         };
         for loc in g.blocks[n].instructions.iter().rev() {
@@ -923,8 +923,7 @@ fn guarded_home_leaf(g: &cfg::Graph, u: &UnwindInfo) -> Option<i32> {
         }
         if b.edges.is_empty()
             || b.edges.iter().any(|e| {
-                e.resolution != Resolution::Block
-                    || e.kind == EdgeKind::Call
+                !e.is_local_successor()
                     || (e.target_rva == Some(i64::from(split.leaf))
                         && b.begin_rva != start
                         && (b.begin_rva != exit.begin_rva || e.kind != EdgeKind::Fallthrough))
@@ -944,21 +943,7 @@ fn guarded_home_leaf(g: &cfg::Graph, u: &UnwindInfo) -> Option<i32> {
                 || (i.flow == Flow::Next
                     && !cfg::preserves_frame(i)
                     && arguments::explicit_transfer(&frame, i, 0).is_none())
-                || i.operands.iter().any(|op| {
-                    matches!(
-                        op,
-                        Operand::Register {
-                            name: "rsp" | "esp" | "sp" | "spl",
-                            ..
-                        } | Operand::Memory {
-                            base: Some("rsp" | "esp"),
-                            ..
-                        } | Operand::Memory {
-                            index: Some("rsp" | "esp"),
-                            ..
-                        }
-                    )
-                })
+                || slots::references_rsp(i)
             {
                 return None;
             }
@@ -1022,22 +1007,7 @@ pub(super) fn guarded_private(a: &Analyzer<'_>, target: u32, budget: &mut usize)
                 continue;
             }
             let i = &loc.instruction;
-            let touches_stack = i.operands.iter().any(|op| {
-                matches!(
-                    op,
-                    Operand::Register {
-                        name: "rsp" | "esp" | "sp" | "spl",
-                        ..
-                    } | Operand::Memory {
-                        base: Some("rsp" | "esp"),
-                        ..
-                    } | Operand::Memory {
-                        index: Some("rsp" | "esp"),
-                        ..
-                    }
-                )
-            });
-            if touches_stack
+            if slots::references_rsp(i)
                 || (i.flow == Flow::Next
                     && arguments::explicit_transfer(&f, i, 0).is_none()
                     && !cfg::preserves_frame(i))
@@ -1493,7 +1463,7 @@ fn walk_footprint_relocated(
                     && shared.is_none()
                     && is_direct(edge)
                     && let Some(personality) = handler
-                    && let Some(dst) = edge.target_rva.and_then(|t| u32::try_from(t).ok())
+                    && let Some(dst) = edge.target_u32()
                     && let Some(record) = a.map().lookup(dst).filter(|r| r.range.begin_rva == dst)
                     && let Some(info) = record.unwind.as_ref()
                     && continuation::matching_frame(a, dst, &frame, Some(personality)).is_ok()
@@ -1534,7 +1504,7 @@ fn walk_footprint_relocated(
                     && shared.is_none()
                     && edge.resolution == Resolution::OtherRange
                     && (conditional(edge) || is_direct(edge))
-                    && let Some(dst) = edge.target_rva.and_then(|t| u32::try_from(t).ok())
+                    && let Some(dst) = edge.target_u32()
                     && continuation::inherits(a, dst, &frame).is_ok()
                     && let Some(info) = a.map().lookup(dst).and_then(|r| r.unwind.as_ref())
                 {
@@ -1847,51 +1817,15 @@ fn independent_filter(a: &Analyzer<'_>, entry: u32) -> Option<()> {
         || ![base, record, context, status]
             .iter()
             .all(|i| i.mnemonic == "mov" && i.modifier.is_none())
-        || !matches!(
-            base.operands.as_slice(),
-            [
-                Operand::Register {
-                    name: "rbp",
-                    bits: 64
-                },
-                Operand::Register {
-                    name: "rdx",
-                    bits: 64
-                }
-            ]
-        )
+        || !matches!(base.operands.as_slice(), [gpr::RBP, gpr::RDX])
         || !matches!(
             record.operands.as_slice(),
-            [
-                Operand::Register {
-                    name: "rax",
-                    bits: 64
-                },
-                base_mem!("rcx", 0, 64)
-            ]
+            [gpr::RAX, base_mem!("rcx", 0, 64)]
         )
-        || !matches!(
-            context.operands.as_slice(),
-            [
-                Operand::Register {
-                    name: "rdx",
-                    bits: 64
-                },
-                Operand::Register {
-                    name: "rcx",
-                    bits: 64
-                }
-            ]
-        )
+        || !matches!(context.operands.as_slice(), [gpr::RDX, gpr::RCX])
         || !matches!(
             status.operands.as_slice(),
-            [
-                Operand::Register {
-                    name: "ecx",
-                    bits: 32
-                },
-                base_mem!("rax", 0, 32)
-            ]
+            [gpr::ECX, base_mem!("rax", 0, 32)]
         )
         || call.flow != Flow::Call
         || call.modifier.is_some()
@@ -1921,11 +1855,8 @@ fn working_rbp_target(g: &cfg::Graph, f: &Frame, u: &UnwindInfo, start: u32) -> 
         || f.check_fixed_record(u, None).is_err()
         || homes::captures_entry(g)
         || !g.unvisited.is_empty()
-        || g.edges().any(|e| {
-            e.kind != EdgeKind::Call
-                && e.resolution == Resolution::Block
-                && e.target_rva.is_none_or(|to| to < i64::from(start))
-        })
+        || g.edges()
+            .any(|e| e.is_local_successor() && e.target_rva.is_none_or(|to| to < i64::from(start)))
     {
         return false;
     }

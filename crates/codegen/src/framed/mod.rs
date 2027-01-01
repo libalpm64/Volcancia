@@ -11,6 +11,32 @@ use volcanica_core::{
 use volcanica_ir as ir;
 use volcanica_x64::integer_view;
 
+// Exact register views used in frame proofs. Checking the name alone would
+// also admit malformed operands with an inconsistent width.
+mod gpr {
+    use super::Operand;
+
+    const fn reg(name: &'static str, bits: u16) -> Operand {
+        Operand::Register { name, bits }
+    }
+
+    pub(super) const R11: Operand = reg("r11", 64);
+    pub(super) const RAX: Operand = reg("rax", 64);
+    pub(super) const RBP: Operand = reg("rbp", 64);
+    pub(super) const RBX: Operand = reg("rbx", 64);
+    pub(super) const RCX: Operand = reg("rcx", 64);
+    pub(super) const RDI: Operand = reg("rdi", 64);
+    pub(super) const RDX: Operand = reg("rdx", 64);
+    pub(super) const RSI: Operand = reg("rsi", 64);
+    pub(super) const RSP: Operand = reg("rsp", 64);
+    pub(super) const EAX: Operand = reg("eax", 32);
+    pub(super) const ECX: Operand = reg("ecx", 32);
+    pub(super) const ESI: Operand = reg("esi", 32);
+    pub(super) const R8D: Operand = reg("r8d", 32);
+    pub(super) const AL: Operand = reg("al", 8);
+    pub(super) const CL: Operand = reg("cl", 8);
+}
+
 mod aligned;
 mod c_unwind;
 mod dynamic;
@@ -188,11 +214,9 @@ fn compile(
                     .edges()
                     .filter(|edge| edge.kind == cfg::EdgeKind::Call)
                     .all(|edge| {
-                        edge.target_rva
-                            .and_then(|t| u32::try_from(t).ok())
-                            .is_some_and(|rva| {
-                                bodies.contains_key(&rva) || imports.contains_key(&rva)
-                            })
+                        edge.target_u32().is_some_and(|rva| {
+                            bodies.contains_key(&rva) || imports.contains_key(&rva)
+                        })
                     })
             })
             .context("missing or recursive callee")?;

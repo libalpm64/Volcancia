@@ -41,9 +41,7 @@ impl<'data> Image<'_, 'data> {
             ensure!(
                 next.issues.is_empty()
                     && next.range.end_rva == g.range.end_rva
-                    && roots
-                        .iter()
-                        .all(|r| next.blocks.binary_search_by_key(r, |b| b.begin_rva).is_ok()),
+                    && roots.iter().all(|r| next.block_index(*r).is_some()),
                 "invalid C continuation"
             );
             if let Some(scopes) = scopes {

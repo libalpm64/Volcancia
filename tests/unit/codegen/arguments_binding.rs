@@ -1,23 +1,10 @@
 #[test]
 fn register_target_requires_an_unbroken_full_width_definition() {
-    use volcanica_x64::decode_typed;
     let check = |extra: &[u8]| {
         let mut bytes = vec![0x48, 0x8d, 0x05, 0xf9, 0x0f, 0, 0, 0x49, 0x89, 0xc2];
         bytes.extend(extra);
         bytes.extend([0x41, 0xff, 0xd2]);
-        let mut block = cfg::Block {
-            begin_rva: 0x1000,
-            end_rva: 0x1000 + bytes.len() as u32,
-            instructions: vec![],
-            edges: vec![],
-        };
-        let mut pos = 0;
-        while pos < bytes.len() {
-            let rva = 0x1000 + pos as u32;
-            let instruction = decode_typed(&bytes[pos..], rva).unwrap();
-            pos += instruction.len as usize;
-            block.instructions.push(cfg::Located { rva, instruction });
-        }
+        let block = crate::fixtures::block(0x1000, &bytes);
         register_call(&block)
     };
     assert_eq!(check(&[]), Some((0x2000, 0x100a, 0x1000)));
@@ -28,10 +15,7 @@ fn register_target_requires_an_unbroken_full_width_definition() {
 
 #[test]
 fn switch_case_witness_requires_matching_local_field_store() {
-    let loc = |rva, code: &[u8]| cfg::Located {
-        rva,
-        instruction: volcanica_x64::decode_typed(code, rva).unwrap(),
-    };
+    let loc = crate::fixtures::located;
     let arm = cfg::Block {
         begin_rva: 0x1000,
         end_rva: 0x1009,
@@ -39,26 +23,18 @@ fn switch_case_witness_requires_matching_local_field_store() {
             loc(0x1000, &[0x48, 0x8d, 5, 0xf9, 0x0f, 0, 0]),
             loc(0x1007, &[0xeb, 7]),
         ],
-        edges: vec![cfg::Edge {
-            from_rva: 0x1007,
-            kind: EdgeKind::Jump,
-            target_rva: Some(0x1010),
-            resolution: Resolution::Block,
-            target_owner_rva: None,
-            slot_rva: None,
-        }],
+        edges: vec![crate::fixtures::edge(
+            0x1007,
+            EdgeKind::Jump,
+            Some(0x1010),
+            Resolution::Block,
+        )],
     };
-    let mut g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x1014,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-        blocks: vec![
+    let mut g = crate::fixtures::graph(
+        0x1000,
+        0x1014,
+        None,
+        vec![
             arm,
             cfg::Block {
                 begin_rva: 0x1010,
@@ -67,7 +43,7 @@ fn switch_case_witness_requires_matching_local_field_store() {
                 edges: vec![],
             },
         ],
-    };
+    );
     assert_eq!(case_field(&g, &g.blocks[0]), Some(0x2000));
     g.blocks[0].edges[0].resolution = Resolution::OtherRange;
     assert_eq!(case_field(&g, &g.blocks[0]), None);

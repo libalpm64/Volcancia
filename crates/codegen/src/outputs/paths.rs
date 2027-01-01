@@ -41,6 +41,7 @@ enum Mode<'a> {
     Directed(Evidence<'a>, &'a Demand),
     Relational(Evidence<'a>),
     Local(&'a Bodies<'a>),
+    Review,
 }
 type Bodies<'a> = BTreeMap<u32, &'a [cfg::Located]>;
 use Operand::*;
@@ -619,6 +620,71 @@ struct Solver<'a, 'image> {
     budget: usize,
 }
 
+impl<'a, 'image> Solver<'a, 'image> {
+    fn new(image: &'a Analyzer<'image>, report: &'a mut ReadProof, mode: Mode<'a>) -> Self {
+        use self::Mode::*;
+        let partitioned = matches!(
+            mode,
+            Partitioned(_) | Directed(..) | Relational(_) | Local(_) | Review
+        );
+        let relational = matches!(mode, Relational(_));
+        // Each stage inherits all earlier capabilities. Local and review
+        // passes have no external evidence or callback contracts.
+        let effects = partitioned || matches!(mode, Effects(_));
+        let conditional = effects || matches!(mode, Conditional(_));
+        let sources = conditional || matches!(mode, Sources);
+        let projected = sources || matches!(mode, Projected);
+        let focused = projected || matches!(mode, Focused);
+        let origins = focused || matches!(mode, Origins);
+        Self {
+            image,
+            report,
+            refine: origins || matches!(mode, Outputs),
+            origins,
+            focused,
+            projected,
+            sources,
+            conditional,
+            effects,
+            partitioned,
+            reviewing: matches!(mode, Review),
+            relational,
+            targeted: relational,
+            bodies: match mode {
+                Local(b) => Some(b),
+                _ => None,
+            },
+            focus: match mode {
+                Directed(_, d) => Some(d),
+                _ => None,
+            },
+            verified: match mode {
+                Partitioned(c) => c.verified,
+                _ => None,
+            },
+            probe: match mode {
+                Partitioned(c) | Directed(c, _) => c.probe,
+                _ => None,
+            },
+            callbacks: match mode {
+                Conditional(c) | Effects(c) => c,
+                Partitioned(c) | Directed(c, _) | Relational(c) => c.callbacks,
+                _ => &[],
+            },
+            recursive: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            terminating: BTreeMap::new(),
+            active: BTreeSet::new(),
+            budget: match mode {
+                Directed(..) | Relational(_) => 450_000,
+                Partitioned(_) | Local(_) | Review => 180_000,
+                Focused => 125_000,
+                _ => 75_000,
+            },
+        }
+    }
+}
+
 impl Solver<'_, '_> {
     fn record_writers(&mut self, block: u32, pc: u32, local: &BTreeSet<i32>) {
         if self.active.len() != 1 || local.is_empty() {
@@ -802,7 +868,7 @@ impl Solver<'_, '_> {
             }
             let mut edges = 0;
             for e in b.edges.iter().filter(|e| e.kind != EdgeKind::Call) {
-                let dest = u32::try_from(e.target_rva?).ok()?;
+                let dest = e.target_u32()?;
                 if e.resolution != Resolution::Block || dest <= at {
                     return None;
                 }
@@ -1302,7 +1368,12 @@ impl Solver<'_, '_> {
             facts: BTreeMap::new(),
         };
         let mut incoming = BTreeMap::from([(root, vec![initial])]);
-        let mut todo = VecDeque::from([(root, 0usize)]);
+        let mut todo = if self.partitioned {
+            cfg::WorkQueue::coalesced()
+        } else {
+            cfg::WorkQueue::fifo()
+        };
+        todo.schedule((root, 0usize));
         let mut footprint = Summary::default();
         if self.refine && root_info.is_none() {
             footprint.possible = Some(Bytes::new());
@@ -1310,7 +1381,7 @@ impl Solver<'_, '_> {
         let mut returns = Cases::new();
         let mut count = 1;
         let blocks: BTreeMap<_, _> = g.blocks.iter().map(|b| (b.begin_rva, b)).collect();
-        while let Some((at, index)) = todo.pop_front() {
+        while let Some((at, index)) = todo.pop() {
             let b = blocks.get(&at).context("unknown block")?;
             let cost = 1 + b.instructions.len();
             self.budget = self.budget.checked_sub(cost).context("visit budget")?;
@@ -1876,9 +1947,7 @@ impl Solver<'_, '_> {
                     };
                     // A queued slot is read at its latest meet. Requeueing
                     // it again before consumption cannot add information.
-                    if !self.partitioned || !todo.contains(&(dest, slot)) {
-                        todo.push_back((dest, slot));
-                    }
+                    todo.schedule((dest, slot));
                 }
             }
         }
@@ -1908,50 +1977,14 @@ pub(in crate::framed) fn prove(
     site: u32,
     evidence: Evidence<'_>,
 ) -> ReadProof {
-    let prior = prove_standard(a, g, frame, events, argc, site, evidence);
-    if evidence.demand
-        || evidence.verified.is_some()
-        || evidence.probe.is_some()
-        || prior.complete && prior.unresolved.is_empty()
-    {
-        return prior;
-    }
-    let next = attempt(a, g, frame, events, argc, site, Mode::Relational(evidence));
-    if next.complete
-        && (!prior.complete
-            || next.unresolved.is_subset(&prior.unresolved)
-                && next.unresolved.len() < prior.unresolved.len())
-    {
-        next
-    } else {
-        prior
-    }
-}
-
-fn prove_standard(
-    a: &Analyzer<'_>,
-    g: &cfg::Graph,
-    frame: &Frame,
-    events: &BTreeMap<u32, Vec<Access>>,
-    argc: u8,
-    site: u32,
-    evidence: Evidence<'_>,
-) -> ReadProof {
-    let callbacks = evidence.callbacks;
+    let run = |mode| attempt(a, g, frame, events, argc, site, mode);
+    let partitioned = Mode::Partitioned(evidence);
     if evidence.demand {
-        let mut seed = attempt(a, g, frame, events, argc, site, Mode::Partitioned(evidence));
+        let mut seed = run(partitioned);
         let mut plan = seed.demand.take().unwrap_or_default();
         plan.trace(g, events, &seed);
         if !plan.missing.is_empty() {
-            let mut retry = attempt(
-                a,
-                g,
-                frame,
-                events,
-                argc,
-                site,
-                Mode::Directed(evidence, &plan),
-            );
+            let mut retry = run(Mode::Directed(evidence, &plan));
             if retry.complete && (!seed.complete || retry.unresolved.is_subset(&seed.unresolved)) {
                 retry.demand = Some(plan);
                 return retry;
@@ -1966,58 +1999,44 @@ fn prove_standard(
         return seed;
     }
     if evidence.verified.is_some() {
-        return attempt(a, g, frame, events, argc, site, Mode::Partitioned(evidence));
+        return run(partitioned);
     }
-    if !callbacks.is_empty() {
-        let old = attempt(
-            a,
-            g,
-            frame,
-            events,
-            argc,
-            site,
-            Mode::Conditional(callbacks),
-        );
-        if old.complete && old.unresolved.is_empty() {
-            return old;
-        }
-        let new = attempt(a, g, frame, events, argc, site, Mode::Effects(callbacks));
-        let best = if new.complete && (!old.complete || new.unresolved.is_subset(&old.unresolved)) {
-            new
-        } else {
-            old
-        };
-        if best.complete && best.unresolved.is_empty() {
-            return best;
-        }
-        let next = attempt(a, g, frame, events, argc, site, Mode::Partitioned(evidence));
-        return if next.complete && (!best.complete || next.unresolved.is_subset(&best.unresolved)) {
-            next
-        } else {
-            best
-        };
-    }
-    let baseline = attempt(a, g, frame, events, argc, site, Mode::Basic);
-    if baseline.complete && baseline.unresolved.is_empty() {
-        return baseline;
-    }
-    let mut best = baseline;
-    for mode in [
+
+    // Callback contracts start at Conditional. Earlier modes have no way
+    // to represent them. Keep the original ordering and stop at full proof.
+    let callbacks = evidence.callbacks;
+    let general = [
+        Mode::Basic,
         Mode::Outputs,
         Mode::Origins,
         Mode::Focused,
         Mode::Projected,
         Mode::Sources,
-        Mode::Conditional(&[]),
-        Mode::Effects(&[]),
-        Mode::Partitioned(evidence),
-    ] {
-        let next = attempt(a, g, frame, events, argc, site, mode);
+    ];
+    let mut modes = general.into_iter().filter(|_| callbacks.is_empty()).chain([
+        Mode::Conditional(callbacks),
+        Mode::Effects(callbacks),
+        partitioned,
+    ]);
+    let mut best = run(modes.next().expect("at least the conditional pass"));
+    for mode in modes {
+        if best.complete && best.unresolved.is_empty() {
+            return best;
+        }
+        let next = run(mode);
         if next.complete && (!best.complete || next.unresolved.is_subset(&best.unresolved)) {
             best = next;
-            if best.unresolved.is_empty() {
-                break;
-            }
+        }
+    }
+    // The relational retry must strictly improve any completed proof.
+    if evidence.probe.is_none() && !(best.complete && best.unresolved.is_empty()) {
+        let next = run(Mode::Relational(evidence));
+        if next.complete
+            && (!best.complete
+                || next.unresolved.len() < best.unresolved.len()
+                    && next.unresolved.is_subset(&best.unresolved))
+        {
+            return next;
         }
     }
     best
@@ -2034,17 +2053,7 @@ fn attempt(
 ) -> ReadProof {
     let mut report = ReadProof {
         demand: matches!(mode,Mode::Partitioned(c) if c.demand).then(Demand::default),
-        reviewed_calls: BTreeSet::new(),
-        demand_writes: BTreeSet::new(),
         original_site: site,
-        opaque_tail_returns: BTreeSet::new(),
-        recursive_outputs: BTreeSet::new(),
-        nonnull_stack_arguments: BTreeSet::new(),
-        callback_outputs: BTreeSet::new(),
-        opaque_helpers: BTreeSet::new(),
-        import_outputs: BTreeSet::new(),
-        entry_writes: BTreeSet::new(),
-        stack_bindings: BTreeSet::new(),
         strategy: match mode {
             Mode::Sources => Some("sources"),
             Mode::Conditional(_) => Some("conditional"),
@@ -2057,117 +2066,17 @@ fn attempt(
             Mode::Focused => Some("focused"),
             _ => None,
         },
-        frame_probes: BTreeSet::new(),
-        helper_dispatches: BTreeSet::new(),
-        opaque_cpu_results: BTreeSet::new(),
-        preserved_slots: BTreeSet::new(),
-        disjoint_stores: BTreeSet::new(),
-        private_arguments: BTreeSet::new(),
-        generic_helpers: BTreeSet::new(),
-        outputs: BTreeSet::new(),
-        terminating_calls: BTreeMap::new(),
         required: events
             .values()
             .flatten()
             .filter(|a| a.read && !a.preserves_bytes && a.source_rva == site)
             .flat_map(|a| a.entry_offset..a.entry_offset + i32::from(a.bytes))
             .collect(),
-        seen_defined: BTreeSet::new(),
-        missing: BTreeSet::new(),
-        complete: false,
-        checked: BTreeSet::new(),
-        unresolved: BTreeSet::new(),
-        skipped: BTreeSet::new(),
-        branches: BTreeSet::new(),
-        back_edges: BTreeSet::new(),
-        writes: BTreeSet::new(),
-        callees: BTreeSet::new(),
         max_depth: 1,
-        merged: 0,
-        visits: 0,
-        stop: None,
+        ..ReadProof::default()
     };
-    let focus = if let Mode::Directed(_, d) = mode {
-        Some(d)
-    } else {
-        None
-    };
-    let bodies = if let Mode::Local(b) = mode {
-        Some(b)
-    } else {
-        None
-    };
-    let relational = matches!(mode, Mode::Relational(_));
-    let partitioned = matches!(
-        mode,
-        Mode::Partitioned(_) | Mode::Directed(..) | Mode::Relational(_) | Mode::Local(_)
-    );
-    let probe = match mode {
-        Mode::Partitioned(c) | Mode::Directed(c, _) => c.probe,
-        _ => None,
-    };
-    let verified = if let Mode::Partitioned(c) = mode {
-        c.verified
-    } else {
-        None
-    };
-    let mode = if bodies.is_some() {
-        Mode::Effects(&[])
-    } else if let Mode::Directed(c, _) | Mode::Partitioned(c) | Mode::Relational(c) = mode {
-        Mode::Effects(c.callbacks)
-    } else {
-        mode
-    };
-    let mut solver = Solver {
-        bodies,
-        image: a,
-        reviewing: false,
-        relational,
-        focus,
-        targeted: relational,
-        refine: !matches!(mode, Mode::Basic),
-        origins: !matches!(mode, Mode::Basic | Mode::Outputs),
-        focused: matches!(
-            mode,
-            Mode::Focused
-                | Mode::Projected
-                | Mode::Sources
-                | Mode::Conditional(_)
-                | Mode::Effects(_)
-        ),
-        projected: matches!(
-            mode,
-            Mode::Projected | Mode::Sources | Mode::Conditional(_) | Mode::Effects(_)
-        ),
-        sources: matches!(
-            mode,
-            Mode::Sources | Mode::Conditional(_) | Mode::Effects(_)
-        ),
-        conditional: matches!(mode, Mode::Conditional(_) | Mode::Effects(_)),
-        effects: matches!(mode, Mode::Effects(_)),
-        partitioned,
-        verified,
-        probe,
-        recursive: BTreeMap::new(),
-        callbacks: if let Mode::Conditional(c) | Mode::Effects(c) = mode {
-            c
-        } else {
-            &[]
-        },
-        report: &mut report,
-        cache: BTreeMap::new(),
-        terminating: BTreeMap::new(),
-        active: BTreeSet::from([g.range.begin_rva]),
-        budget: if focus.is_some() || relational {
-            450000
-        } else if partitioned {
-            180000
-        } else if matches!(mode, Mode::Focused) {
-            125000
-        } else {
-            75000
-        },
-    };
+    let mut solver = Solver::new(a, &mut report, mode);
+    solver.active.insert(g.range.begin_rva);
     match solver.run(g, frame, Inputs::default(), Some((events, argc))) {
         Err(e) => report.stop = Some(e.to_string()),
         Ok(_) => {

@@ -5,14 +5,7 @@ use super::*;
 use Operand::Register;
 
 fn local_store(frame: &Frame, i: &Decoded) -> Option<i32> {
-    let [
-        base_mem!(base, d, 64),
-        Register {
-            name: "rax",
-            bits: 64,
-        },
-    ] = i.operands.as_slice()
-    else {
+    let [base_mem!(base, d, 64), gpr::RAX] = i.operands.as_slice() else {
         return None;
     };
     let at = frame.entry_base(base)?.checked_add(*d)?;
@@ -37,13 +30,7 @@ fn advanced_address(frame: &Frame, rest: &[cfg::Located]) -> Option<i32> {
     if plain(&next.instruction, "mov")
         && matches!(
             next.instruction.operands.as_slice(),
-            [
-                Register {
-                    name: "r8d",
-                    bits: 32
-                },
-                Operand::Immediate { .. }
-            ]
+            [gpr::R8D, Operand::Immediate { .. }]
         )
     {
         (next, tail) = tail.split_first()?;
@@ -52,13 +39,7 @@ fn advanced_address(frame: &Frame, rest: &[cfg::Located]) -> Option<i32> {
     if !plain(add, "add")
         || !matches!(
             add.operands.as_slice(),
-            [
-                Register {
-                    name: "rax",
-                    bits: 64
-                },
-                Operand::Immediate { raw: 8, .. }
-            ]
+            [gpr::RAX, Operand::Immediate { raw: 8, .. }]
         )
     {
         return None;
@@ -108,13 +89,7 @@ pub(super) fn reads(graph: &cfg::Graph, ssa: &ir::Function, frame: &Frame) -> Op
                 }
                 if at == 0 {
                     if advanced
-                        || !matches!(
-                            dst,
-                            Register {
-                                name: "rax",
-                                bits: 64
-                            }
-                        )
+                        || *dst != gpr::RAX
                         || !destinations.insert(advanced_address(frame, rest)?)
                     {
                         return None;
@@ -129,7 +104,7 @@ pub(super) fn reads(graph: &cfg::Graph, ssa: &ir::Function, frame: &Frame) -> Op
             if !plain(i, "mov")
                 || !matches!(
                     i.operands.as_slice(),
-                    [Register { name: "rax", bits: 64 }, base_mem!(base, d, 64)]
+                    [gpr::RAX, base_mem!(base, d, 64)]
                         if *base == base_reg && bias.checked_add(*d) == Some(0)
                 )
             {
@@ -141,7 +116,7 @@ pub(super) fn reads(graph: &cfg::Graph, ssa: &ir::Function, frame: &Frame) -> Op
             let store = if plain(&next.instruction, "lea")
                 && matches!(
                     next.instruction.operands.as_slice(),
-                    [Register { name: "rcx", bits: 64 }, base_mem!("rsp", d, 0)]
+                    [gpr::RCX, base_mem!("rsp", d, 0)]
                         if d.checked_sub(frame.size()).is_some_and(|at| frame.owns_local(at, at + 1))
                 ) {
                 tail.first()?
@@ -206,14 +181,7 @@ pub(in crate::framed) fn snapshot(
     let [_, addr, rip, zero, ptr, size, _, save, call] = &block.instructions[start..] else {
         return None;
     };
-    let [
-        Register {
-            name: "rcx",
-            bits: 64,
-        },
-        base_mem!("rsp", d, 0),
-    ] = addr.instruction.operands.as_slice()
-    else {
+    let [gpr::RCX, base_mem!("rsp", d, 0)] = addr.instruction.operands.as_slice() else {
         return None;
     };
     let record = d.checked_sub(frame.size())?;
@@ -228,7 +196,7 @@ pub(in crate::framed) fn snapshot(
         )
         || !plain(&ptr.instruction, "lea")
         || !matches!(ptr.instruction.operands.as_slice(),
-            [Register { name: "rax", bits: 64 }, base_mem!(base, disp, 0)]
+            [gpr::RAX, base_mem!(base, disp, 0)]
                 if frame.entry_base(base).and_then(|at| at.checked_add(*disp)) == Some(0))
         || advanced_address(frame, &block.instructions[start + 5..])? != slot
         || !plain(&size.instruction, "mov")

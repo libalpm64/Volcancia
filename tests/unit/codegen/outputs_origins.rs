@@ -3,13 +3,7 @@ use volcanica_x64::decode_typed;
 
 #[test]
 fn vector_origins_require_an_xmm_destination() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 56,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(56);
     let mut state = State::entry(&frame);
     state.saved.insert(-24, (0, 0));
     let mut summary = Summary::default();
@@ -36,13 +30,7 @@ fn vector_origins_require_an_xmm_destination() {
 
 #[test]
 fn local_output_tracking_preserves_private_writes_without_exporting_argument_stores() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 56,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(56);
     for local_only in [false, true] {
         let mut state = State::entry(&frame);
         state.local_only = local_only;

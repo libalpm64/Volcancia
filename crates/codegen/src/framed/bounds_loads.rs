@@ -145,26 +145,7 @@ fn reg(
     None
 }
 fn simple(i: &Decoded) -> bool {
-    i.modifier.is_none()
-        && i.flow == Flow::Next
-        && matches!(
-            i.mnemonic,
-            "mov"
-                | "lea"
-                | "movzx"
-                | "movsx"
-                | "movsxd"
-                | "test"
-                | "cmp"
-                | "nop"
-                | "add"
-                | "sub"
-                | "xor"
-                | "and"
-                | "or"
-                | "inc"
-                | "dec"
-        )
+    i.modifier.is_none() && i.flow == Flow::Next && ops::Proof::BoundsLoad.allows(i.mnemonic)
 }
 
 fn load(

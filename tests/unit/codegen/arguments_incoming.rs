@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixtures::unwind_code;
 
 #[path = "../core/split_fixture.rs"]
 mod split_fixture;
@@ -81,14 +82,7 @@ fn home_wrapper_copies_only_full_width_volatile_registers() {
 
 #[test]
 fn secondary_caller_requires_exact_internal_branch() {
-    let edge = cfg::Edge {
-        from_rva: 30,
-        kind: EdgeKind::Taken,
-        target_rva: Some(50),
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
-    };
+    let edge = crate::fixtures::edge(30, EdgeKind::Taken, Some(50), Resolution::Block);
     assert!(replayed_branch(&edge, 30, EdgeKind::Taken, 50));
     assert!(!replayed_branch(&edge, 31, EdgeKind::Taken, 50));
     assert!(!replayed_branch(&edge, 30, EdgeKind::Taken, 51));
@@ -156,12 +150,8 @@ fn cookie_boundary_limits_the_call_site_even_after_a_full_write() {
 
 #[test]
 fn materialization_requires_full_rip_lea() {
-    let target = |bytes: &[u8]| {
-        binding::materialized_entry(&cfg::Located {
-            rva: 0x1000,
-            instruction: volcanica_x64::decode_typed(bytes, 0x1000).unwrap(),
-        })
-    };
+    let target =
+        |bytes: &[u8]| binding::materialized_entry(&crate::fixtures::located(0x1000, bytes));
     assert_eq!(target(&[0x48, 0x8d, 5, 0xf9, 0, 0, 0]), Some(0x1100));
     assert_eq!(target(&[0x48, 0x8b, 5, 0xf9, 0, 0, 0]), None);
     assert_eq!(target(&[0x8d, 5, 0xfa, 0, 0, 0]), None);
@@ -286,37 +276,23 @@ fn rbp_caller_requires_exact_physical_saves_and_cookie() {
         slot: 72,
     };
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 28,
         frame_register: Some(5),
         frame_offset: 32,
         codes: vec![
-            Code {
-                end_offset: 14,
-                op: Operation::Save {
-                    register: 3,
-                    offset: 96,
-                },
-            },
+            unwind_code::save(14, 3, 96),
             Code {
                 end_offset: 10,
                 op: Operation::SetFrame,
             },
-            Code {
-                end_offset: 5,
-                op: Operation::Allocate { bytes: 80 },
-            },
-            Code {
-                end_offset: 1,
-                op: Operation::Push { register: 5 },
-            },
+            unwind_code::allocate(5, 80),
+            unwind_code::push(1, 5),
         ],
         stack_bytes: 88,
         exception_handler: true,
         termination_handler: true,
         handler_rva: Some(0x3000),
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let raw = [
         0x55, 0x48, 0x83, 0xec, 0x50, 0x48, 0x8d, 0x6c, 0x24, 0x20, 0x48, 0x89, 0x5d, 0x40, 0x48,

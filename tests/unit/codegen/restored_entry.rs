@@ -1,21 +1,8 @@
 use super::*;
+use crate::fixtures::unwind_code;
 
-fn block(mut bytes: &[u8], begin_rva: u32) -> cfg::Block {
-    let mut instructions = Vec::new();
-    let mut end_rva = begin_rva;
-    while !bytes.is_empty() {
-        let instruction = volcanica_x64::decode_typed(bytes, end_rva).unwrap();
-        bytes = &bytes[usize::from(instruction.len)..];
-        let rva = end_rva;
-        end_rva += u32::from(instruction.len);
-        instructions.push(cfg::Located { rva, instruction });
-    }
-    cfg::Block {
-        begin_rva,
-        end_rva,
-        instructions,
-        edges: vec![],
-    }
+fn block(bytes: &[u8], begin_rva: u32) -> cfg::Block {
+    crate::fixtures::block(begin_rva, bytes)
 }
 
 #[test]
@@ -26,30 +13,12 @@ fn recursive_jump_requires_matching_frame_and_restores() {
     );
     let frame = Frame::decode(setup.instructions.iter().map(|l| &l.instruction), 3).unwrap();
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 10,
-        frame_register: None,
-        frame_offset: 0,
         codes: frame.prologue.into_iter().rev().collect(),
         stack_bytes: 56,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
-    let g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x1016,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        exception: None,
-        blocks: vec![setup],
-        issues: vec![],
-        unvisited: vec![],
-    };
+    let g = crate::fixtures::graph(0x1000, 0x1016, None, vec![setup]);
     let tail = [
         0x0f, 0x28, 0x74, 0x24, 0x20, 0x48, 0x83, 0xc4, 0x30, 0x5b, 0xeb, 0xea,
     ];
@@ -66,20 +35,10 @@ fn recursive_jump_requires_matching_frame_and_restores() {
 
 fn repeat_fixture() -> (UnwindInfo, [RuntimeFunction; 2], [Saves; 2]) {
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 1,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![volcanica_core::unwind::Code {
-            end_offset: 1,
-            op: Operation::Push { register: 6 },
-        }],
+        codes: vec![unwind_code::push(1, 6)],
         stack_bytes: 8,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let rows = [
         RuntimeFunction {
@@ -130,27 +89,18 @@ fn repeat_copy_needs_both_registers() {
 #[test]
 fn repeat_group_checks_other_widths_and_prologue() {
     let (mut u, rows, states) = repeat_fixture();
-    let mut g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x1020,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        exception: None,
-        blocks: vec![block(&[0x66, 0xf3, 0xab, 0xf3, 0xa4], 0x1015)],
-        issues: vec![],
-        unvisited: vec![],
-    };
+    let mut g = crate::fixtures::graph(
+        0x1000,
+        0x1020,
+        None,
+        vec![block(&[0x66, 0xf3, 0xab, 0xf3, 0xa4], 0x1015)],
+    );
     assert!(verified_word_repeats(&g, &u, &rows, &states));
     u.codes.clear();
     assert!(!verified_word_repeats(&g, &u, &rows, &states));
     g.blocks[0] = block(&[0xf3, 0xab], 0x1015);
     assert!(!verified_word_repeats(&g, &u, &rows, &states));
-    u.codes.push(volcanica_core::unwind::Code {
-        end_offset: 1,
-        op: Operation::Push { register: 7 },
-    });
+    u.codes.push(unwind_code::push(1, 7));
     g.blocks[0] = block(&[0x66, 0xf3, 0xab], 0x1000);
     assert!(!verified_word_repeats(&g, &u, &rows, &states));
 }
@@ -158,14 +108,8 @@ fn repeat_group_checks_other_widths_and_prologue() {
 #[test]
 fn return_only_row_requires_matching_live_save_and_complete_restore() {
     use cfg::EdgeKind::*;
-    use volcanica_core::unwind::Code;
-    let edge = |kind, from_rva, to| cfg::Edge {
-        kind,
-        from_rva,
-        target_rva: Some(to),
-        resolution: cfg::Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
+    let edge = |kind, from_rva, to| {
+        crate::fixtures::edge(from_rva, kind, Some(to), cfg::Resolution::Block)
     };
     let row = |begin_rva, end_rva| RuntimeFunction {
         begin_rva,
@@ -188,39 +132,17 @@ fn return_only_row_requires_matching_live_save_and_complete_restore() {
         0x100a,
     );
     body.edges = vec![edge(Fallthrough, 0x1018, 0x1019)];
-    let mut g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x101a,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        exception: None,
-        blocks: vec![gate, setup, body, block(&[0xc3], 0x1019)],
-        issues: vec![],
-        unvisited: vec![],
-    };
+    let mut g = crate::fixtures::graph(
+        0x1000,
+        0x101a,
+        None,
+        vec![gate, setup, body, block(&[0xc3], 0x1019)],
+    );
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 10,
-        frame_register: None,
-        frame_offset: 0,
         stack_bytes: 56,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
-        codes: vec![
-            Code {
-                end_offset: 10,
-                op: Operation::Allocate { bytes: 48 },
-            },
-            Code {
-                end_offset: 6,
-                op: Operation::Push { register: 3 },
-            },
-        ],
+        codes: vec![unwind_code::allocate(10, 48), unwind_code::push(6, 3)],
+        ..crate::fixtures::unwind()
     };
     let rows = [
         row(0x1000, 0x100a),

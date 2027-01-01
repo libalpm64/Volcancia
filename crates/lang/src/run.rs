@@ -91,27 +91,15 @@ impl<'a> Index<'a> {
         let mut needs_uses = false;
         // Walk only dependencies of the filter and projected columns. An
         // unused binding should never request a memory or consumer index.
-        let mut needed = vec![false; program.nodes.len()];
-        for id in program.columns.values().copied().chain(program.filter) {
-            needed[id] = true;
-        }
-        for (id, node) in program.nodes.iter().enumerate().rev() {
-            if !needed[id] {
+        let roots = program.columns.values().copied().chain(program.filter);
+        let needed = expr::live(program.nodes.iter().map(|n| &n.expr), roots);
+        for (node, live) in program.nodes.iter().zip(needed).rev() {
+            let Expr::Read(field) = node.expr else {
+                continue;
+            };
+            if !live {
                 continue;
             }
-            let field = match node.expr {
-                Expr::Simplify(a) | Expr::Cast(a) | Expr::Unary(_, a) => {
-                    needed[a] = true;
-                    continue;
-                }
-                Expr::Binary(_, a, b) => {
-                    needed[a] = true;
-                    needed[b] = true;
-                    continue;
-                }
-                Expr::Literal(_) | Expr::Param(_) | Expr::Symbol(_) => continue,
-                Expr::Read(field) => field,
-            };
             match field {
                 Field::Expression => {
                     index

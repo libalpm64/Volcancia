@@ -612,9 +612,7 @@ pub fn program(source: &str) -> Result<Module> {
 }
 pub(super) fn formula(source: &str) -> Result<crate::Formula> {
     let (text, _, _) = lower(source, true)?;
-    let mut p = parser(&text);
-    p.formula()
-        .map_err(|e| anyhow::anyhow!("{}: {e}", p.location()))
+    parse_formula(&text, |_, _| {})
 }
 
 // A plan has one immutable image and one chain of derived function values.

@@ -1,8 +1,19 @@
 //! Encoder for the selected AMD64 forms. No source bytes are inputs.
 //! Relative operands already contain a layout-specific displacement.
+use super::extended::{BIT_TESTS, PREFETCH};
 use super::{ALU, CMOV, Decoded, GPR32, GPR64, JCC, Operand, SET, XMM, integer_view};
 use Operand::*;
 use anyhow::{Context, Result, bail, ensure};
+
+macro_rules! unsigned_imm8 {
+    () => {
+        Immediate {
+            encoded_bits: 8,
+            sign_extended: false,
+            ..
+        }
+    };
+}
 
 #[derive(Default)]
 struct Encoding {
@@ -409,20 +420,10 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
     }
     let name = i.mnemonic;
     match (name, i.operands.as_slice()) {
-        (
-            "rorx",
-            [
-                dst,
-                data,
-                imm @ Immediate {
-                    encoded_bits: 8,
-                    sign_extended: false,
-                    ..
-                },
-            ],
-        ) if i.modifier.is_none()
-            && matches!(width(*dst), 32 | 64)
-            && width(*dst) == width(*data) =>
+        ("rorx", [dst, data, imm @ unsigned_imm8!()])
+            if i.modifier.is_none()
+                && matches!(width(*dst), 32 | 64)
+                && width(*dst) == width(*data) =>
         {
             e.pair(&[0xf0], *dst, *data)?;
             e.prefix.extend([
@@ -436,15 +437,7 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
         (
             "pextrd" | "pextrq" | "pextrb" | "pextrw" | "extractps" | "pinsrb" | "pinsrd"
             | "pinsrq",
-            [
-                dst,
-                src,
-                imm @ Immediate {
-                    encoded_bits: 8,
-                    sign_extended: false,
-                    ..
-                },
-            ],
+            [dst, src, imm @ unsigned_imm8!()],
         ) if i.modifier.is_none() && (name != "pextrw" || matches!(dst, Memory { .. })) => {
             // PEXTRW m16 uses 0F 3A 15 with the XMM source in ModRM.reg.
             // Keep using the shorter 0F C5 encoding for GPR destinations.
@@ -479,30 +472,20 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             e.pair(&[0x0f, 0x3a, op], reg, rm)?;
             e.imm(*imm)?;
         }
-        (
-            "pinsrw" | "pextrw",
-            [
-                dst,
-                src,
-                imm @ Immediate {
-                    encoded_bits: 8,
-                    sign_extended: false,
-                    ..
-                },
-            ],
-        ) if i.modifier.is_none()
-            && matches!(
-                (name, dst, src),
-                (
-                    "pinsrw",
-                    Register { bits: 128, .. },
-                    Register { bits: 32, .. } | Memory { bits: 16, .. }
-                ) | (
-                    "pextrw",
-                    Register { bits: 32, .. },
-                    Register { bits: 128, .. }
-                )
-            ) =>
+        ("pinsrw" | "pextrw", [dst, src, imm @ unsigned_imm8!()])
+            if i.modifier.is_none()
+                && matches!(
+                    (name, dst, src),
+                    (
+                        "pinsrw",
+                        Register { bits: 128, .. },
+                        Register { bits: 32, .. } | Memory { bits: 16, .. }
+                    ) | (
+                        "pextrw",
+                        Register { bits: 32, .. },
+                        Register { bits: 128, .. }
+                    )
+                ) =>
         {
             e.prefix.push(0x66);
             e.pair(
@@ -596,20 +579,11 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             let n = e.reg(*dst, 1)?;
             e.body.extend([0x0f, 0xc8 + n]);
         }
-        (
-            "movdqu" | "movdqa" | "movaps" | "movups" | "movapd" | "movupd" | "movss" | "movsd",
-            [dst, src],
-        ) => {
-            let (prefix, base, bits) = match name {
-                "movdqu" => (0xf3, 0x6f, 128),
-                "movdqa" => (0x66, 0x6f, 128),
-                "movaps" => (0, 0x28, 128),
-                "movups" => (0, 0x10, 128),
-                "movapd" => (0x66, 0x28, 128),
-                "movupd" => (0x66, 0x10, 128),
-                "movss" => (0xf3, 0x10, 32),
-                _ => (0xf2, 0x10, 64),
-            };
+        (_, [dst, src])
+            if name.starts_with("mov")
+                && let Some(&(prefix, load, store_op, _, bits)) =
+                    super::sse::MOVES.iter().find(|&&(_, _, _, n, _)| n == name) =>
+        {
             if prefix != 0 {
                 e.prefix.push(prefix)
             }
@@ -621,11 +595,7 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
                         || matches!(operand,Memory{bits:w,..} if w==bits)),
                 "invalid vector move"
             );
-            let opcode = if store {
-                base + if base == 0x6f { 16 } else { 1 }
-            } else {
-                base
-            };
+            let opcode = if store { store_op } else { load };
             e.pair(&[0x0f, opcode], xmm, operand)?;
         }
         ("movd" | "movq", [dst, src]) => {
@@ -707,20 +677,6 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             }
         }
         (
-            "pslldq",
-            [
-                dst @ Register { bits: 128, .. },
-                imm @ Immediate {
-                    encoded_bits: 8, ..
-                },
-            ],
-        ) if selected && i.modifier.is_none() => {
-            e.prefix.push(0x66);
-            e.body.extend([0x0f, 0x73]);
-            e.rm(7, *dst)?;
-            e.imm(*imm)?;
-        }
-        (
             "movlpd" | "movhpd",
             [
                 mem @ Memory { bits: 64, .. },
@@ -745,27 +701,18 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             e.pair(&[0x0f, 0x12], *reg, *mem)?;
         }
         (
-            "psllw" | "psrlw" | "psraw" | "pslld" | "psrld" | "psrad" | "psrldq" | "psrlq"
-            | "psllq",
+            _,
             [
                 dst @ Register { bits: 128, .. },
                 imm @ Immediate {
                     encoded_bits: 8, ..
                 },
             ],
-        ) if i.modifier.is_none() => {
-            let (op, field) = match name {
-                "psllw" => (0x71, 6),
-                "psrlw" => (0x71, 2),
-                "psraw" => (0x71, 4),
-                "pslld" => (0x72, 6),
-                "psrld" => (0x72, 2),
-                "psrad" => (0x72, 4),
-                "psllq" => (0x73, 6),
-                "psrlq" => (0x73, 2),
-                "psrldq" => (0x73, 3),
-                _ => unreachable!(),
-            };
+        ) if i.modifier.is_none()
+            && (selected || name != "pslldq")
+            && let Some(&(op, field, _)) =
+                super::sse::SHIFTS.iter().find(|&&(_, _, n)| n == name) =>
+        {
             e.prefix.push(0x66);
             e.body.extend([0x0f, op]);
             e.rm(field, *dst)?;
@@ -810,39 +757,6 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             *src,
             *dst,
         )?,
-        (
-            "pshufd" | "pshufhw" | "pshuflw" | "shufpd" | "shufps",
-            [
-                dst @ Register { bits: 128, .. },
-                src,
-                imm @ Immediate {
-                    encoded_bits: 8,
-                    sign_extended: false,
-                    ..
-                },
-            ],
-        ) if width(*src) == 128 && i.modifier.is_none() && (selected || name != "pshufhw") => {
-            if name != "shufps" {
-                e.prefix.push(match name {
-                    "pshuflw" => 0xf2,
-                    "pshufhw" => 0xf3,
-                    _ => 0x66,
-                });
-            }
-            e.pair(
-                &[
-                    0x0f,
-                    if matches!(name, "shufpd" | "shufps") {
-                        0xc6
-                    } else {
-                        0x70
-                    },
-                ],
-                *dst,
-                *src,
-            )?;
-            e.imm(*imm)?;
-        }
         // Preserve the indirect operand for both calls and terminal jumps.
         // The independent compiler checks the transfer and frame separately.
         ("call" | "jmp", [operand @ (Register { bits: 64, .. } | Memory { bits: 64, .. })]) => {
@@ -881,7 +795,7 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
         ("pause", []) => e.body.extend([0xf3, 0x90]),
         ("endbr64", []) => e.body.extend([0xf3, 0x0f, 0x1e, 0xfa]),
         (
-            "prefetchw",
+            _,
             [
                 mem @ Memory {
                     bits: 8,
@@ -889,28 +803,14 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
                     ..
                 },
             ],
-        ) if i.modifier.is_none() => {
-            e.body.extend([0x0f, 0x0d]);
-            e.rm(1, *mem)?;
-        }
-        (
-            "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2",
-            [
-                mem @ Memory {
-                    bits: 8,
-                    address_bits: 32 | 64,
-                    ..
-                },
-            ],
-        ) if i.modifier.is_none() => {
-            e.body.extend([0x0f, 0x18]);
-            e.rm(
-                index(
-                    &["prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2"],
-                    name,
-                )?,
-                *mem,
-            )?;
+        ) if i.modifier.is_none() && (name == "prefetchw" || PREFETCH.contains(&name)) => {
+            let (opcode, field) = if name == "prefetchw" {
+                (0x0d, 1)
+            } else {
+                (0x18, index(&PREFETCH, name)?)
+            };
+            e.body.extend([0x0f, opcode]);
+            e.rm(field, *mem)?;
         }
         (
             "in",
@@ -1172,9 +1072,9 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
                 e.imm(*count)?;
             }
         }
-        ("bt" | "bts" | "btr" | "btc", [dst, src]) => {
+        (_, [dst, src]) if BIT_TESTS.contains(&name) => {
             e.size(width(*dst))?;
-            let n = index(&["bt", "bts", "btr", "btc"], name)?;
+            let n = index(&BIT_TESTS, name)?;
             if matches!(src, Immediate { .. }) {
                 e.body.extend([0x0f, 0xba]);
                 e.rm(4 + n, *dst)?;
@@ -1205,54 +1105,29 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             e.rm(0, *dst)?;
         }
         (
-            "cvtdq2pd",
-            [
-                dst @ Register { bits: 128, .. },
-                src @ (Register { bits: 128, .. } | Memory { bits: 64, .. }),
-            ],
-        ) if selected && i.modifier.is_none() => {
-            e.prefix.push(0xf3);
-            e.pair(&[0x0f, 0xe6], *dst, *src)?;
-        }
-        (
             "movlhps",
             [
                 dst @ Register { bits: 128, .. },
                 src @ Register { bits: 128, .. },
             ],
         ) if selected && i.modifier.is_none() => e.pair(&[0x0f, 0x16], *dst, *src)?,
-        ("pshufb", [dst @ Register { bits: 128, .. }, src])
-            if selected && width(*src) == 128 && i.modifier.is_none() =>
-        {
-            e.prefix.push(0x66);
-            e.pair(&[0x0f, 0x38, 0], *dst, *src)?;
-        }
         (
-            "pblendw" | "pcmpistri",
+            "pcmpistri",
             [
                 dst @ Register { bits: 128, .. },
                 src,
-                imm @ Immediate {
-                    encoded_bits: 8,
-                    sign_extended: false,
-                    ..
-                },
+                imm @ unsigned_imm8!(),
             ],
-        ) if (selected || name == "pcmpistri") && width(*src) == 128 && i.modifier.is_none() => {
+        ) if width(*src) == 128 && i.modifier.is_none() => {
             e.prefix.push(0x66);
-            let opcode = if name == "pcmpistri" { 0x63 } else { 0x0e };
-            e.pair(&[0x0f, 0x3a, opcode], *dst, *src)?;
+            e.pair(&[0x0f, 0x3a, 0x63], *dst, *src)?;
             e.imm(*imm)?;
         }
         (_, [dst @ Register { bits: 128, .. }, src, rest @ ..]) if i.modifier.is_none() => {
             let f = super::sse::encode(name, selected)
                 .with_context(|| format!("no encoder form for {i}"))?;
             ensure!(
-                match src {
-                    Register { bits: 128, .. } => !f.memory_only,
-                    Memory { bits, .. } => *bits == f.mem_bits,
-                    _ => false,
-                },
+                f.source_bits(matches!(src, Register { .. })) == Some(width(*src)),
                 "invalid SIMD source"
             );
             if f.prefix != 0 {
@@ -1264,16 +1139,7 @@ fn form(i: &Decoded, reg_destination: bool, wide_disp: bool, selected: bool) -> 
             }
             e.pair(&[f.opcode as u8], *dst, *src)?;
             match (f.immediate, rest) {
-                (
-                    true,
-                    [
-                        imm @ Immediate {
-                            encoded_bits: 8,
-                            sign_extended: false,
-                            ..
-                        },
-                    ],
-                ) => e.imm(*imm)?,
+                (true, [imm @ unsigned_imm8!()]) => e.imm(*imm)?,
                 (false, []) => (),
                 _ => bail!("invalid SIMD immediate"),
             }

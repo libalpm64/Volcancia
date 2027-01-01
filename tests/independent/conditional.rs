@@ -43,28 +43,15 @@ fn conditional_output_follows_only_a_proven_edge() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let mut asm = HELPER.to_owned();
-    for (name, body) in [
-        (
-            "unknown_code",
-            "test %rdx,%rdx\njz 1f\nmov %rdx,(%rcx)\nxor %eax,%eax\nret\n1: mov %r8d,%eax",
-        ),
-        (
-            "partial",
-            "test %rdx,%rdx\njz 1f\nmov %edx,(%rcx)\nxor %eax,%eax\nret\n1: mov $1,%eax",
-        ),
-        (
-            "stack_output",
+    for (name, body) in asm_cases! {
+        unknown_code => ("test %rdx,%rdx\njz 1f\nmov %rdx,(%rcx)\nxor %eax,%eax\nret\n1: mov %r8d,%eax"),
+        partial => ("test %rdx,%rdx\njz 1f\nmov %edx,(%rcx)\nxor %eax,%eax\nret\n1: mov $1,%eax"),
+        stack_output => (
             "test %rdx,%rdx\njz 1f\nmov 40(%rsp),%r10\nmov %rdx,(%r10)\nxor %eax,%eax\nret\n1: mov $1,%eax",
         ),
-        (
-            "wide",
-            "test %rdx,%rdx\njz 1f\nmov %rdx,(%rcx)\nmov $3,%eax\nret\n1: mov $-1,%rax",
-        ),
-        (
-            "same_low",
-            "test %rdx,%rdx\njz 1f\nmov %rdx,(%rcx)\nxor %eax,%eax\nret\n1: mov $0x100000000,%rax",
-        ),
-    ] {
+        wide => ("test %rdx,%rdx\njz 1f\nmov %rdx,(%rcx)\nmov $3,%eax\nret\n1: mov $-1,%rax"),
+        same_low => ("test %rdx,%rdx\njz 1f\nmov %rdx,(%rcx)\nxor %eax,%eax\nret\n1: mov $0x100000000,%rax"),
+    } {
         writeln!(
             asm,
             ".globl {name}\n.seh_proc {name}\n{name}:\n.seh_endprologue\n{body}\nret\n.seh_endproc"
@@ -74,60 +61,25 @@ fn conditional_output_follows_only_a_proven_edge() {
     asm.push_str(".globl relay\n.seh_proc relay\nrelay:\nsub $40,%rsp\n.seh_stackalloc 40\n.seh_endprologue\ncall local_sum\nadd $40,%rsp\nret\n.seh_endproc\n");
     asm.push_str(".globl tail_relay\n.seh_proc tail_relay\ntail_relay:\n.seh_endprologue\njmp local_sum\n.seh_endproc\n");
     let ok = "test %eax,%eax";
-    for (name, setup, check, jump) in [
-        ("via_tail", "call tail_relay", ok, "jne 4f"),
-        ("nested", "call relay", ok, "jne 4f"),
-        ("stale", "call local_sum\ncall *%r8", ok, "jne 4f"),
-        ("direct", "call local_sum", ok, "jne 4f"),
-        (
-            "spilled",
-            "call local_sum",
-            "mov %eax,48(%rsp)\ncmpl $0,48(%rsp)",
-            "je 3f\njmp 4f",
-        ),
-        (
-            "copied",
-            "call local_sum",
-            "mov %eax,%r9d\ntest %r9d,%r9d",
-            "jne 4f",
-        ),
-        (
-            "from_stack",
-            "mov %rcx,32(%rsp)\ncall stack_output",
-            ok,
-            "jne 4f",
-        ),
-        ("range_test", "call wide", "cmp $-120,%rax", "ja 4f"),
-        ("wrong_edge", "call local_sum", ok, "je 4f"),
-        (
-            "rejoin",
-            "call local_sum",
-            ok,
-            "jne 6f\njmp 3f\n6: test %edx,%edx\nje 4f",
-        ),
-        (
-            "bad_flags",
-            "call local_sum",
-            "test %eax,%eax\nadd $1,%r9d",
-            "jne 4f",
-        ),
-        (
-            "bad_status",
-            "call local_sum",
-            "mov %edx,%eax\ntest %eax,%eax",
-            "jne 4f",
-        ),
-        (
-            "bad_spill",
-            "call local_sum",
-            "mov %eax,48(%rsp)\nmovb $0,49(%rsp)\ncmpl $0,48(%rsp)",
-            "jne 4f",
-        ),
-        ("unknown", "call unknown_code", ok, "jne 4f"),
-        ("narrow", "call partial", ok, "jne 4f"),
-        ("truncated", "call same_low", ok, "jne 4f"),
-        ("indirect", "call *%r8", ok, "jne 4f"),
-    ] {
+    for (name, setup, check, jump) in asm_cases! {
+        via_tail => ("call tail_relay", ok, "jne 4f"),
+        nested => ("call relay", ok, "jne 4f"),
+        stale => ("call local_sum\ncall *%r8", ok, "jne 4f"),
+        direct => ("call local_sum", ok, "jne 4f"),
+        spilled => ("call local_sum", "mov %eax,48(%rsp)\ncmpl $0,48(%rsp)", "je 3f\njmp 4f"),
+        copied => ("call local_sum", "mov %eax,%r9d\ntest %r9d,%r9d", "jne 4f"),
+        from_stack => ("mov %rcx,32(%rsp)\ncall stack_output", ok, "jne 4f"),
+        range_test => ("call wide", "cmp $-120,%rax", "ja 4f"),
+        wrong_edge => ("call local_sum", ok, "je 4f"),
+        rejoin => ("call local_sum", ok, "jne 6f\njmp 3f\n6: test %edx,%edx\nje 4f"),
+        bad_flags => ("call local_sum", "test %eax,%eax\nadd $1,%r9d", "jne 4f"),
+        bad_status => ("call local_sum", "mov %edx,%eax\ntest %eax,%eax", "jne 4f"),
+        bad_spill => ("call local_sum", "mov %eax,48(%rsp)\nmovb $0,49(%rsp)\ncmpl $0,48(%rsp)", "jne 4f"),
+        unknown => ("call unknown_code", ok, "jne 4f"),
+        narrow => ("call partial", ok, "jne 4f"),
+        truncated => ("call same_low", ok, "jne 4f"),
+        indirect => ("call *%r8", ok, "jne 4f"),
+    } {
         asm.push_str(&wrapper(name, setup, check, jump));
     }
     fs::write(dir.join("orig.s"), asm).unwrap();
@@ -210,13 +162,9 @@ int main(void){
 #[test]
 fn correlated_stack_reads_require_every_byte_on_every_feasible_path() {
     use volcanica::codegen::framed::compile_with_boundaries;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#".text
-.seh_proc select_status
-select_status:
-.seh_endprologue
+seh_func select_status, 0, local=1
 test %r8d,%r8d
 je 1f
 mov %rdx,(%rcx)
@@ -226,62 +174,42 @@ ret
 test %eax,%eax
 mov $1,%edx
 cmove %edx,%eax
-ret
-.seh_endproc
-.seh_proc relay_status
-relay_status:
-.seh_endprologue
+seh_return
+seh_func relay_status, 0, local=1
 jmp select_status
 .seh_endproc
-.seh_proc write_either
-write_either:
-.seh_endprologue
+seh_func write_either, 0, local=1
 test %r8d,%r8d
 je 1f
 mov %r8,(%rcx)
 ret
 1: mov %r8,(%rdx)
-ret
-.seh_endproc
+seh_return
 "#,
     );
     asm.push_str(HELPER);
-    for (name, setup) in [
-        (
-            "aliased",
-            "mov %rcx,%rdx\ncall write_either\ntest %r9d,%r9d\nje 4f",
-        ),
-        (
-            "offset_alias",
-            "lea 1(%rcx),%rdx\ncall write_either\ntest %r9d,%r9d\nje 4f",
-        ),
-        (
-            "known_select",
-            "call local_sum\nmov $1,%edx\ntest %eax,%eax\ncmovne %edx,%eax\ntest %eax,%eax\njne 4f",
-        ),
-        (
-            "known_inverted",
+    for (name, setup) in asm_cases! {
+        aliased => ("mov %rcx,%rdx\ncall write_either\ntest %r9d,%r9d\nje 4f"),
+        offset_alias => ("lea 1(%rcx),%rdx\ncall write_either\ntest %r9d,%r9d\nje 4f"),
+        known_select => ("call local_sum\nmov $1,%edx\ntest %eax,%eax\ncmovne %edx,%eax\ntest %eax,%eax\njne 4f"),
+        known_inverted => (
             "call local_sum\nxor %edx,%edx\ntest %eax,%eax\ncmovne %edx,%eax\ntest %eax,%eax\njne 4f",
         ),
-        (
-            "untaken_read",
+        untaken_read => (
             "xor %eax,%eax\ntest %eax,%eax\ncmovne 40(%rsp),%rax\ntest %r8d,%r8d\nje 4f\nmov %rdx,40(%rsp)",
         ),
-        ("status_tail", "call relay_status\ntest %eax,%eax\njne 4f"),
-        ("status_wrong", "call relay_status\ntest %eax,%eax\nje 4f"),
-        (
-            "spill_equal",
+        status_tail => ("call relay_status\ntest %eax,%eax\njne 4f"),
+        status_wrong => ("call relay_status\ntest %eax,%eax\nje 4f"),
+        spill_equal => (
             "mov %edx,48(%rsp)\ntest %edx,%edx\nje 1f\nmov %rdx,40(%rsp)\n1: cmpl $0,48(%rsp)\nje 4f",
         ),
-        (
-            "spill_changed",
+        spill_changed => (
             "mov %edx,48(%rsp)\nmovb $1,49(%rsp)\ntest %edx,%edx\nje 1f\nmov %rdx,40(%rsp)\n1: cmpl $0,48(%rsp)\nje 4f",
         ),
-    ] {
+    } {
         asm.push_str(&wrapper(name, setup, "", ""));
     }
-    fs::write(dir.join("relations.s"), asm).unwrap();
-    let image = assembly_image(dir, "relations");
+    let image = assemble("relations", asm);
     let a = Analyzer::new(&image).unwrap();
     for name in ["aliased", "status_tail", "spill_equal", "known_select"] {
         let body = compile_with_boundaries(&a, entry(&a, name), 4)

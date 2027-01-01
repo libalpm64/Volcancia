@@ -306,27 +306,19 @@ impl<'a, 'image> Engine<'a, 'image> {
                 .iter()
                 .find(|b| b.instructions.iter().any(|l| l.rva == pc))?
                 .begin_rva;
-            let mut pred = BTreeMap::<u32, Vec<u32>>::new();
-            for b in &g.blocks {
-                for edge in &b.edges {
-                    if edge.kind != EdgeKind::Call && edge.resolution == Resolution::Block {
-                        pred.entry(u32::try_from(edge.target_rva?).ok()?)
-                            .or_default()
-                            .push(b.begin_rva);
-                    }
-                }
-            }
+            let pred = g.local_predecessors()?;
             let mut pending = vec![at];
             while let Some(n) = pending.pop() {
                 if needed.insert(n) {
-                    pending.extend(pred.get(&n).into_iter().flatten().copied())
+                    pending.extend(pred.get(&n).into_iter().flatten().map(|b| b.begin_rva))
                 }
             }
         }
         let mut states = BTreeMap::from([(root, Relation::ENTRY)]);
-        let mut todo = VecDeque::from([root]);
+        let mut todo = cfg::WorkQueue::coalesced();
+        todo.schedule(root);
         let mut result = Relation::default();
-        while let Some(at) = todo.pop_front() {
+        while let Some(at) = todo.pop() {
             let b = *blocks.get(&at)?;
             self.budget = self.budget.checked_sub(b.instructions.len() + 1)?;
             let mut state = states[&at];
@@ -347,9 +339,7 @@ impl<'a, 'image> Engine<'a, 'image> {
                     result.0 |= state.0;
                     if !b.edges.iter().any(|e| {
                         e.kind == EdgeKind::Continuation
-                            && e.target_rva
-                                .and_then(|x| u32::try_from(x).ok())
-                                .is_some_and(|x| needed.contains(&x))
+                            && e.target_u32().is_some_and(|x| needed.contains(&x))
                     }) {
                         break;
                     }
@@ -404,7 +394,7 @@ impl<'a, 'image> Engine<'a, 'image> {
                 if e.resolution != Resolution::Block {
                     return None;
                 }
-                let dest = u32::try_from(e.target_rva?).ok()?;
+                let dest = e.target_u32()?;
                 if site.is_some() && !needed.contains(&dest) {
                     continue;
                 }
@@ -415,9 +405,7 @@ impl<'a, 'image> Engine<'a, 'image> {
                 let old = states.entry(dest).or_default();
                 if next.0 & !old.0 != 0 {
                     old.0 |= next.0;
-                    if !todo.contains(&dest) {
-                        todo.push_back(dest)
-                    }
+                    todo.schedule(dest);
                 }
             }
         }

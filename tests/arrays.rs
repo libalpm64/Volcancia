@@ -248,9 +248,13 @@ fn array_storage_and_spills_are_disjoint() {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
+#[path = "native/oracle.rs"]
+mod oracle;
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
 #[test]
 fn native_array_programs_match_cpp() {
-    use std::{fmt::Write, fs};
+    use std::fmt::Write;
     let mut asm = String::from(".text\n");
     for (symbol, text, opt) in [
         ("hist", HIST, false),
@@ -268,38 +272,11 @@ fn native_array_programs_match_cpp() {
             writeln!(asm, ".byte {byte}").unwrap();
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("fixture.s"), asm).unwrap();
-    fs::write(
-        dir.path().join("reference.cpp"),
+    oracle::check(
+        &asm,
         include_str!("native/arrays.cpp"),
-    )
-    .unwrap();
-    let exe = dir.path().join("arrays.exe");
-    let built = Command::new("g++")
-        .current_dir(dir.path())
-        .args([
-            "-std=c++17",
-            "-O2",
-            "-static",
-            "fixture.s",
-            "reference.cpp",
-            "-o",
-        ])
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let run = Command::new(exe).current_dir(dir.path()).output().unwrap();
-    assert!(
-        run.status.success(),
-        "{:?} {}",
-        run.status,
-        String::from_utf8_lossy(&run.stderr)
+        ["fixture.s", "reference.cpp"],
+        "arrays.exe",
     );
     println!("65536 native array return checks passed");
 }

@@ -40,34 +40,23 @@ fn source() -> String {
         )
         .unwrap();
     }
-    for (name, op) in [
-        ("output_path", "call local_sum"),
-        (
-            "spill_path",
-            "mov %rcx,40(%rsp)\nmov 40(%rsp),%r10\nmov %rdx,(%r10)",
-        ),
-        (
-            "saved_path",
+    for (name, op) in asm_cases! {
+        output_path => ("call local_sum"),
+        spill_path => ("mov %rcx,40(%rsp)\nmov 40(%rsp),%r10\nmov %rdx,(%r10)"),
+        saved_path => (
             "mov %rcx,40(%rsp)\nlea 48(%rsp),%rcx\ncall local_sum\nmov 40(%rsp),%r10\nmov 48(%rsp),%rax\nmov %rax,(%r10)",
         ),
-        (
-            "may_corrupt",
+        may_corrupt => (
             "mov %rcx,40(%rsp)\nlea 40(%rsp),%rcx\ncall sometimes\nmov 40(%rsp),%r10\nmov %rax,(%r10)",
         ),
-        ("partial_path", "call partial_out"),
-        ("conditional_path", "call sometimes"),
-        ("clobbered_path", "call clobbered"),
-        ("read_path", "call read_only"),
-        ("indirect_path", "call *%r8"),
-        (
-            "joined_path",
-            "test %rdx,%rdx\njz 3f\nlea 40(%rsp),%rcx\n3: call local_sum",
-        ),
-        (
-            "corrupt_pointer",
-            "mov %rcx,40(%rsp)\nmovb $0,41(%rsp)\nmov 40(%rsp),%r10\nmov %rdx,(%r10)",
-        ),
-    ] {
+        partial_path => ("call partial_out"),
+        conditional_path => ("call sometimes"),
+        clobbered_path => ("call clobbered"),
+        read_path => ("call read_only"),
+        indirect_path => ("call *%r8"),
+        joined_path => ("test %rdx,%rdx\njz 3f\nlea 40(%rsp),%rcx\n3: call local_sum"),
+        corrupt_pointer => ("mov %rcx,40(%rsp)\nmovb $0,41(%rsp)\nmov 40(%rsp),%r10\nmov %rdx,(%r10)"),
+    } {
         writeln!(code,".globl {name}\n.seh_proc {name}\n{name}:\nsub $56,%rsp\n.seh_stackalloc 56\n.seh_endprologue\nlea 32(%rsp),%rcx\n{op}\nmov 32(%rsp),%rax\nadd $56,%rsp\nret\n.seh_endproc").unwrap();
     }
     code

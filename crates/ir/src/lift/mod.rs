@@ -294,6 +294,26 @@ impl Builder {
         self.emit(ty, Op::Binary { kind, lhs, rhs })
     }
 
+    fn extract(&mut self, ty: Type, source: Value, offset: u8) -> Value {
+        self.emit(ty, Op::Extract { source, offset })
+    }
+
+    fn insert(&mut self, ty: Type, base: Value, part: Value, offset: u8) -> Value {
+        self.emit(ty, Op::Insert { base, part, offset })
+    }
+
+    fn extend(&mut self, ty: Type, source: Value, signed: bool) -> Value {
+        self.emit(ty, Op::Extend { source, signed })
+    }
+
+    fn select(&mut self, ty: Type, condition: Value, yes: Value, no: Value) -> Value {
+        self.emit(ty, Op::Select { condition, yes, no })
+    }
+
+    fn float(&mut self, ty: Type, kind: super::ScalarFloat, lhs: Value, rhs: Value) -> Value {
+        self.emit(ty, Op::ScalarFloat { kind, lhs, rhs })
+    }
+
     fn version(&mut self, loc: Location) -> Value {
         *self.state.entry(loc).or_insert_with(|| {
             let id = fresh(&mut self.next);
@@ -315,13 +335,7 @@ impl Builder {
         if reg.ty == Type::I64 {
             source
         } else {
-            self.emit(
-                reg.ty,
-                Op::Extract {
-                    source,
-                    offset: reg.offset,
-                },
-            )
+            self.extract(reg.ty, source, reg.offset)
         }
     }
 
@@ -332,23 +346,10 @@ impl Builder {
         );
         let value = match reg.ty {
             Type::I64 => part,
-            Type::I32 => self.emit(
-                Type::I64,
-                Op::Extend {
-                    source: part,
-                    signed: false,
-                },
-            ),
+            Type::I32 => self.extend(Type::I64, part, false),
             _ => {
                 let base = self.read(reg.loc);
-                self.emit(
-                    Type::I64,
-                    Op::Insert {
-                        base,
-                        part,
-                        offset: reg.offset,
-                    },
-                )
+                self.insert(Type::I64, base, part, reg.offset)
             }
         };
         self.outputs.insert(reg.loc);
@@ -481,7 +482,7 @@ impl Builder {
         let mut base = self.binary(ty, Binary::Or, control, fixed);
         for (loc, offset) in STACK_FLAGS {
             let part = self.read(loc);
-            base = self.emit(ty, Op::Insert { base, part, offset });
+            base = self.insert(ty, base, part, offset);
         }
         self.push_word(base)
     }
@@ -521,7 +522,7 @@ impl Builder {
     }
 
     fn flag_bit(&mut self, loc: Location, source: Value, offset: u8) {
-        let v = self.emit(Type::I1, Op::Extract { source, offset });
+        let v = self.extract(Type::I1, source, offset);
         self.state.insert(loc, v);
     }
 
@@ -557,14 +558,7 @@ impl Builder {
         let stride = self.constant(Type::I64, u64::from(bytes));
         let distance = self.binary(Type::I64, Binary::Mul, used, stride);
         let reverse = self.binary(Type::I64, Binary::Sub, zero, distance);
-        let delta = self.emit(
-            Type::I64,
-            Op::Select {
-                condition: backwards,
-                yes: reverse,
-                no: distance,
-            },
-        );
+        let delta = self.select(Type::I64, backwards, reverse, distance);
         let end = self.binary(Type::I64, Binary::Add, dst, delta);
         let remaining = self.binary(Type::I64, Binary::Sub, count, used);
         self.state.insert(Rdi, end);
@@ -576,14 +570,7 @@ impl Builder {
         self.alu("cmp", element, source, last)?;
         self.demand = demand;
         for (loc, old) in before {
-            let flag = self.emit(
-                Type::I1,
-                Op::Select {
-                    condition: empty,
-                    yes: old,
-                    no: self.state[&loc],
-                },
-            );
+            let flag = self.select(Type::I1, empty, old, self.state[&loc]);
             self.state.insert(loc, flag);
         }
         Ok(())
@@ -592,13 +579,7 @@ impl Builder {
         let zero = self.constant(ty, 0);
         let zf = self.binary(Type::I1, Binary::Eq, result, zero);
         let pf = self.emit(Type::I1, Op::Parity { source: result });
-        let sf = self.emit(
-            Type::I1,
-            Op::Extract {
-                source: result,
-                offset: ty.bits() - 1,
-            },
-        );
+        let sf = self.extract(Type::I1, result, ty.bits() - 1);
         [(Zf, zf), (Pf, pf), (Sf, sf)]
     }
 
@@ -618,13 +599,7 @@ impl Builder {
         let carry_flag = if name == "adox" { Of } else { Cf };
         let result = if with_carry {
             let source = self.read(carry_flag);
-            let carry = self.emit(
-                ty,
-                Op::Extend {
-                    source,
-                    signed: false,
-                },
-            );
+            let carry = self.extend(ty, source, false);
             self.binary(ty, kind, first, carry)
         } else {
             first
@@ -765,13 +740,7 @@ impl Builder {
                 let next = self.constant(Type::I64, u64::from(self.next_rva));
                 let ip = self.binary(Type::I64, Binary::Add, base, next);
                 if ty == Type::I32 {
-                    self.emit(
-                        ty,
-                        Op::Extract {
-                            source: ip,
-                            offset: 0,
-                        },
-                    )
+                    self.extract(ty, ip, 0)
                 } else {
                     ip
                 }
@@ -789,26 +758,14 @@ impl Builder {
         }
         if let Some(extra) = extra {
             let offset = if ty == Type::I32 {
-                self.emit(
-                    ty,
-                    Op::Extract {
-                        source: extra,
-                        offset: 0,
-                    },
-                )
+                self.extract(ty, extra, 0)
             } else {
                 extra
             };
             value = self.binary(ty, Binary::Add, value, offset);
         }
         if ty == Type::I32 {
-            value = self.emit(
-                Type::I64,
-                Op::Extend {
-                    source: value,
-                    signed: false,
-                },
-            );
+            value = self.extend(Type::I64, value, false);
         }
         if load && let Some(seg) = segment {
             let base = self.read(match seg {
@@ -824,13 +781,7 @@ impl Builder {
     fn lea(&mut self, dst: Register, operand: Operand) -> Result<()> {
         let mut value = self.address(operand, false)?;
         if dst.ty != Type::I64 {
-            value = self.emit(
-                dst.ty,
-                Op::Extract {
-                    source: value,
-                    offset: 0,
-                },
-            );
+            value = self.extract(dst.ty, value, 0);
         }
         self.write(dst, value)
     }
@@ -839,19 +790,13 @@ impl Builder {
         let mut base = self.constant(Type::I16, 2);
         for (loc, offset) in STATUS_BYTE {
             let part = self.read(loc);
-            base = self.emit(Type::I16, Op::Insert { base, part, offset });
+            base = self.insert(Type::I16, base, part, offset);
         }
         base
     }
 
     fn lahf(&mut self, input: Value) -> Result<()> {
-        let part = self.emit(
-            Type::I8,
-            Op::Extract {
-                source: input,
-                offset: 0,
-            },
-        );
+        let part = self.extract(Type::I8, input, 0);
         self.write(
             Register {
                 loc: Rax,
@@ -863,10 +808,16 @@ impl Builder {
     }
 
     fn instruction(&mut self, inst: &Decoded) -> Result<()> {
+        use crate::simd_rules::{Lift, lifting};
         let name = inst.mnemonic;
         if matches!(name, "nop" | "endbr64" | "pause") {
             return Ok(());
         }
+        let simd = if self.independent {
+            lifting(name)
+        } else {
+            Lift::Other
+        };
         match (name, inst.operands.as_slice()) {
             ("cpuid" | "xgetbv", []) if self.processor => {
                 let dword = |loc| Register {
@@ -964,14 +915,7 @@ impl Builder {
             ("cmpxchg" | "xadd", [dst @ Operand::Memory { .. }, src]) => {
                 self.memory_exchange(name, *dst, register(*src)?)
             }
-            (
-                "vcvtss2si" | "vcvttsd2si" | "cvtsd2si" | "cvtss2si" | "cvtsi2sd" | "cvtsi2ss"
-                | "cvttsd2si" | "cvttss2si" | "cvtss2sd" | "cvtsd2ss" | "comisd" | "comiss"
-                | "ucomisd" | "ucomiss" | "vcomisd" | "vcomiss" | "vucomisd" | "vucomiss" | "addsd"
-                | "addss" | "subsd" | "subss" | "mulsd" | "mulss" | "divsd" | "divss" | "minsd"
-                | "minss" | "maxsd" | "maxss" | "sqrtss" | "sqrtsd" | "rcpss" | "rsqrtss",
-                [dst, src],
-            ) if self.independent => {
+            (_, [dst, src]) if simd == Lift::Scalar => {
                 self.scalar_float(name.strip_prefix('v').unwrap_or(name), *dst, *src)
             }
             ("kxnorw", [dst, a, b]) if self.independent => {
@@ -1009,13 +953,7 @@ impl Builder {
                     .context("invalid mask register")?;
                 let value = if name == "kmovw" {
                     let source = self.source(*src, Type::I16)?;
-                    self.emit(
-                        Type::I64,
-                        Op::Extend {
-                            source,
-                            signed: false,
-                        },
-                    )
+                    self.extend(Type::I64, source, false)
                 } else {
                     self.source(*src, Type::I64)?
                 };
@@ -1024,26 +962,7 @@ impl Builder {
                 Ok(())
             }
             ("vzeroupper", []) => self.zero_upper(),
-            (
-                "vmovntps" | "vmovntdq" | "vmovups" | "vmovaps" | "vmaxps" | "vcvtdq2pd" | "vxorps"
-                | "vbroadcastss" | "vfmadd132ps" | "vfmadd213ps" | "vfmadd231ps" | "vmovdqu"
-                | "vmovdqa" | "vmovd" | "vmovq" | "vpxor" | "vpand" | "vpshufb" | "vpaddd"
-                | "vpslldq" | "vpsrldq" | "vaesenc" | "vaesenclast" | "vpclmulqdq" | "vtestps"
-                | "vblendvps" | "vcmpps" | "vroundps" | "vcvtdq2ps" | "vcvttps2dq" | "vpslld"
-                | "vpsrad" | "vpbroadcastd" | "vandps" | "vorps" | "vaddps" | "vsubps" | "vmulps"
-                | "vdivps" | "vfmsub213ps" | "vfmsub231ps" | "vfnmadd213ps" | "vfnmadd231ps"
-                | "vmovss" | "vmaxss" | "vmulss" | "vdivss" | "vpmovsxdq" | "vpmovzxdq" | "vpaddq"
-                | "vmovsd" | "vmovapd" | "vpsubq" | "vpsubd" | "vxorpd" | "vandpd" | "vorpd"
-                | "vcvtps2pd" | "vcvtss2sd" | "vcvtsd2ss" | "vcvtsi2ss" | "vaddss" | "vpshufd"
-                | "vpunpckldq" | "vunpcklpd" | "vaddpd" | "vmulpd" | "vcmpsd" | "vroundsd"
-                | "vmovlhps" | "vhaddpd" | "vcvttpd2dq" | "vfmadd132pd" | "vcvtpd2dq" | "vaddsd"
-                | "vsubsd" | "vmulsd" | "vdivsd" | "vfmadd132sd" | "vfmadd213sd" | "vfmadd231sd"
-                | "vfmsub132sd" | "vfmsub213sd" | "vfmsub231sd" | "vfnmadd132sd" | "vfnmadd213sd"
-                | "vfnmadd231sd" | "vpmuludq" | "vpor" | "vpbroadcastq" | "vpsrld" | "vpsrlq"
-                | "vpsllq" | "vpsllw" | "vpcmpeqb" | "vpcmpeqw" | "vpcmpeqq" | "vextracti128"
-                | "vsubss" | "vshufps" | "vandnpd" | "vfmadd213ss" | "vfmadd231ss" | "vfmsub213ss",
-                ops,
-            ) if self.independent => self.wide_instruction(name, ops, false),
+            (_, ops) if simd == Lift::Wide => self.wide_instruction(name, ops, false),
             (
                 "prefetchw" | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2",
                 [mem @ Operand::Memory { bits: 8, .. }],
@@ -1139,13 +1058,7 @@ impl Builder {
                         (source != ProcessorSource::Timestamp).then(|| self.get(dword(Rcx)));
                     let sample = self.emit(Type::I64, Op::ProcessorRead { source, selector });
                     for (loc, offset) in [(Rax, 0), (Rdx, 32)] {
-                        let part = self.emit(
-                            Type::I32,
-                            Op::Extract {
-                                source: sample,
-                                offset,
-                            },
-                        );
+                        let part = self.extract(Type::I32, sample, offset);
                         self.write(dword(loc), part)?;
                     }
                 }
@@ -1180,29 +1093,17 @@ impl Builder {
             ("shld" | "shrd", [dst, src, count]) if self.independent => {
                 self.double_shift(name, *dst, *src, *count)
             }
-            (
-                "pshufd",
-                [
-                    dst,
-                    src,
-                    Operand::Immediate {
-                        raw,
-                        encoded_bits: 8,
-                        ..
-                    },
-                ],
-            ) => self.shuffle_dwords(*dst, *src, *raw),
             ("pinsrw", [dst, src, Operand::Immediate { raw, .. }]) if self.independent => {
                 self.insert_word(*dst, *src, *raw)
             }
             (
                 "paddsb" | "paddsw" | "paddusb" | "paddusw" | "psubsb" | "psubsw" | "psubusb"
-                | "pavgb" | "pavgw" | "pmaxsb" | "pminsb" | "pminsw" | "pmaxsw" | "pminuw"
-                | "pmaxuw" | "pminsd" | "pmaxsd" | "pminud" | "pmaxud" | "pmulld" | "pmulhw"
-                | "pmulhuw" | "pmulhrsw" | "pmuldq" | "psadbw" | "pmaddubsw" | "pabsb" | "pabsw"
-                | "pabsd",
+                | "pmaxsb" | "pminsb" | "pminsw" | "pmaxsw" | "pminuw" | "pmaxuw" | "pminsd"
+                | "pmaxsd" | "pminud" | "pmaxud" | "pcmpgtb" | "pcmpgtw" | "pcmpgtd" | "pavgb"
+                | "pavgw" | "pmulld" | "pmulhw" | "pmulhuw" | "pmulhrsw" | "pmuldq" | "pmaddubsw"
+                | "psadbw" | "pabsb" | "pabsw" | "pabsd",
                 [dst, src],
-            ) if self.independent => self.packed_math(name, *dst, *src),
+            ) if self.independent => self.packed_integer(name, *dst, *src),
             ("phminposuw", [dst, src]) if self.independent => self.min_position(*dst, *src),
             (
                 "pcmpistri",
@@ -1231,7 +1132,7 @@ impl Builder {
                     },
                 ],
             ) if self.independent => self.align_bytes(*dst, *src, *raw),
-            ("pshufb", [dst, src]) if self.independent => self.shuffle_bytes(*dst, *src),
+            ("pshufb", [dst, src]) if self.independent => self.shuffle_packed(name, *dst, *src, 0),
             (
                 "pmovsxbw" | "pmovsxbd" | "pmovsxbq" | "pmovsxwd" | "pmovsxwq" | "pmovsxdq"
                 | "pmovzxbw" | "pmovzxbd" | "pmovzxbq" | "pmovzxwd" | "pmovzxwq" | "pmovzxdq",
@@ -1252,40 +1153,15 @@ impl Builder {
             ) if self.independent => {
                 self.scalar_lane(name.strip_prefix('v').unwrap_or(name), *dst, *src, *raw)
             }
-            ("pcmpgtb" | "pcmpgtw" | "pcmpgtd", [dst, src]) if self.independent => self
-                .compare_packed(
-                    *dst,
-                    *src,
-                    if name == "pcmpgtw" {
-                        Type::I16
-                    } else if name == "pcmpgtb" {
-                        Type::I8
-                    } else {
-                        Type::I32
-                    },
-                    true,
-                ),
-            ("pcmpeqb", [dst, src]) => self.compare_packed(*dst, *src, Type::I8, false),
-            ("pcmpeqw", [dst, src]) => self.compare_packed(*dst, *src, Type::I16, false),
-            ("pcmpeqd", [dst, src]) => self.compare_packed(*dst, *src, Type::I32, false),
-            ("punpcklbw" | "punpckhbw", [dst, src]) => {
-                self.unpack(*dst, *src, Type::I8, name == "punpckhbw")
-            }
-            ("punpcklwd" | "punpckhwd", [dst, src]) => {
-                self.unpack(*dst, *src, Type::I16, name == "punpckhwd")
-            }
-            ("punpckldq" | "punpckhdq", [dst, src]) => {
-                self.unpack(*dst, *src, Type::I32, name == "punpckhdq")
-            }
-            ("punpcklqdq" | "punpckhqdq" | "unpckhpd", [dst, src]) => {
-                self.unpack(*dst, *src, Type::I64, name != "punpcklqdq")
+            ("pcmpeqb" | "pcmpeqw" | "pcmpeqd", [dst, src]) => {
+                self.packed_integer(name, *dst, *src)
             }
             (
-                "paddb" | "paddw" | "psubb" | "psubw" | "psubd" | "psubq" | "pand" | "por"
-                | "pandn" | "pmuludq" | "andpd" | "psllw" | "psrlw" | "psraw" | "pslld" | "psrld"
-                | "psrad",
+                "punpcklbw" | "punpckhbw" | "punpcklwd" | "punpckhwd" | "punpckldq" | "punpckhdq"
+                | "punpcklqdq" | "punpckhqdq" | "unpckhpd",
                 [dst, src],
-            ) if self.independent => self.packed_integer(name, *dst, *src),
+            ) => self.unpack(name, *dst, *src),
+            (_, [dst, src]) if simd == Lift::Integer => self.packed_integer(name, *dst, *src),
             (
                 "insertps" | "roundps",
                 [
@@ -1298,21 +1174,10 @@ impl Builder {
                     },
                 ],
             ) if self.independent => self.packed_lanes(name, *dst, *src, *raw),
-            ("blendvps" | "packusdw", [dst, src]) if self.independent => {
-                self.packed_lanes(name, *dst, *src, 0)
+            (_, [dst, src]) if simd == Lift::Lanes => self.packed_lanes(name, *dst, *src, 0),
+            ("unpcklpd" | "unpcklps" | "unpckhps", [dst, src]) if self.independent => {
+                self.unpack(name, *dst, *src)
             }
-            ("unpcklpd", [dst, src]) if self.independent => {
-                self.unpack(*dst, *src, Type::I64, false)
-            }
-            (
-                "cvtps2dq" | "cvtpd2dq" | "phaddd" | "phsubd" | "addsubps" | "addsubpd" | "sqrtps"
-                | "rcpps" | "rsqrtps" | "sqrtpd" | "addps" | "addpd" | "subps" | "subpd" | "mulps"
-                | "mulpd" | "divps" | "divpd" | "minps" | "minpd" | "maxps" | "maxpd" | "cvtdq2ps"
-                | "cvttpd2dq" | "cvtpd2ps" | "movshdup" | "movsldup" | "packuswb" | "packssdw"
-                | "packsswb" | "pminub" | "pmullw" | "pmaddwd" | "hsubpd" | "pmaxub" | "psubusw"
-                | "hsubps" | "haddpd" | "cvtdq2pd" | "haddps" | "cvttps2dq" | "cvtps2pd",
-                [dst, src],
-            ) if self.independent => self.packed_lanes(name, *dst, *src, 0),
             (
                 "blendps" | "blendpd" | "pblendw" | "cmpss" | "cmpsd" | "cmpps" | "cmppd",
                 [
@@ -1325,17 +1190,11 @@ impl Builder {
                     },
                 ],
             ) if self.independent => self.packed_lanes(name, *dst, *src, *raw),
-            ("unpcklps" | "unpckhps", [dst, src]) if self.independent => {
-                self.unpack(*dst, *src, Type::I32, name == "unpckhps")
-            }
-            ("andps" | "orps" | "orpd" | "andnps" | "andnpd", [dst, src]) if self.independent => {
-                self.packed_integer(name, *dst, *src)
-            }
             ("movlhps" | "movhlps", [dst, src]) if self.independent => {
                 self.shuffle_packed(name, *dst, *src, 0)
             }
             (
-                "pshuflw" | "pshufhw" | "shufpd" | "shufps",
+                "pshufd" | "pshuflw" | "pshufhw" | "shufpd" | "shufps",
                 [
                     dst,
                     src,
@@ -1345,7 +1204,9 @@ impl Builder {
                         ..
                     },
                 ],
-            ) if self.independent => self.shuffle_packed(name, *dst, *src, *raw),
+            ) if self.independent || name == "pshufd" => {
+                self.shuffle_packed(name, *dst, *src, *raw)
+            }
             ("movhpd" | "movlpd", [dst, src]) if self.independent => {
                 self.half_move(*dst, *src, u8::from(name == "movhpd"))
             }
@@ -1382,13 +1243,11 @@ impl Builder {
                 "psrlq" | "psllq",
                 [
                     dst,
-                    Operand::Immediate {
-                        raw,
-                        encoded_bits: 8,
-                        ..
+                    src @ Operand::Immediate {
+                        encoded_bits: 8, ..
                     },
                 ],
-            ) => self.quad_shift(name, *dst, *raw),
+            ) => self.packed_integer(name, *dst, *src),
             ("psrlq" | "psllq", [dst, src]) if self.independent => {
                 self.packed_integer(name, *dst, *src)
             }
@@ -1479,13 +1338,7 @@ impl Builder {
                 let from = width(*src)?;
                 ensure!(from.bits() < dst.ty.bits(), "invalid extension width");
                 let source = self.source(*src, from)?;
-                let v = self.emit(
-                    dst.ty,
-                    Op::Extend {
-                        source,
-                        signed: name != "movzx",
-                    },
-                );
+                let v = self.extend(dst.ty, source, name != "movzx");
                 self.write(dst, v)
             }
             (
@@ -1528,13 +1381,7 @@ impl Builder {
                 let dst = self.place(*dst)?;
                 ensure!(dst.ty() == Type::I8, "invalid SETcc width");
                 let source = self.condition(&name[3..])?;
-                let v = self.emit(
-                    Type::I8,
-                    Op::Extend {
-                        source,
-                        signed: false,
-                    },
-                );
+                let v = self.extend(Type::I8, source, false);
                 self.write_place(dst, v)
             }
             (name, [dst, src]) if name.starts_with("cmov") => {
@@ -1542,7 +1389,7 @@ impl Builder {
                 let condition = self.condition(&name[4..])?;
                 let yes = self.source(*src, dst.ty)?;
                 let no = self.get(dst);
-                let v = self.emit(dst.ty, Op::Select { condition, yes, no });
+                let v = self.select(dst.ty, condition, yes, no);
                 self.write(dst, v)
             }
             _ => bail!("unsupported instruction"),
@@ -1666,11 +1513,7 @@ impl Builder {
                 {
                     preferred_base = Some(base);
                     target = TargetExpr::Rva { rva };
-                    resolution = if graph
-                        .blocks
-                        .binary_search_by_key(&rva, |b| b.begin_rva)
-                        .is_ok()
-                    {
+                    resolution = if graph.block_index(rva).is_some() {
                         Resolution::Block
                     } else {
                         a.discovery()?.classify(map, rva).0
@@ -1908,14 +1751,7 @@ impl Builder {
                 let distance = self.binary(Type::I64, Binary::Mul, count, stride);
                 let zero = self.constant(Type::I64, 0);
                 let reverse = self.binary(Type::I64, Binary::Sub, zero, distance);
-                let delta = self.emit(
-                    Type::I64,
-                    Op::Select {
-                        condition: backwards,
-                        yes: reverse,
-                        no: distance,
-                    },
-                );
+                let delta = self.select(Type::I64, backwards, reverse, distance);
                 for (loc, input) in [(Rdi, dst), (Rsi, source)] {
                     if loc == Rdi || copy {
                         let next = self.binary(Type::I64, Binary::Add, input, delta);
@@ -2343,10 +2179,7 @@ pub fn graph_for_lift(a: &cfg::Analyzer<'_>, rva: u32) -> Result<Graph> {
                 if let TargetExpr::Absolute { address } = builder.register_target(*op)?
                     && let Some(dest) = map.to_rva(address, map.headers.preferred_base)
                     && (graph.range.begin_rva..graph.range.end_rva).contains(&dest)
-                    && graph
-                        .blocks
-                        .binary_search_by_key(&dest, |b| b.begin_rva)
-                        .is_err()
+                    && graph.block_index(dest).is_none()
                 {
                     starts.insert(dest);
                 }
@@ -2614,7 +2447,10 @@ fn lift_roots(
         region_fences: !roots.is_empty()
             && !graph.instructions().any(|l| {
                 l.instruction.flow == Flow::Jump
-                    && matches!(l.instruction.operands.as_slice(), [Operand::Register { .. }])
+                    && matches!(
+                        l.instruction.operands.as_slice(),
+                        [Operand::Register { .. }]
+                    )
             }),
         processor: linker.processor,
         slot_effects: linker.slot_effects,
@@ -2648,9 +2484,8 @@ fn lift_roots(
             continue;
         }
         let index = graph
-            .blocks
-            .binary_search_by_key(&at, |b| b.begin_rva)
-            .map_err(|_| anyhow::anyhow!("missing CFG target at {at:#x}"))?;
+            .block_index(at)
+            .ok_or_else(|| anyhow::anyhow!("missing CFG target at {at:#x}"))?;
         let ir = builder.block(graph, &graph.blocks[index], linker)?;
         for target in ir.exit.edges(None) {
             predecessors.entry(target.rva).or_default().push(at);

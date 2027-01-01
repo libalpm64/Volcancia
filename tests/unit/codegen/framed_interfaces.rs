@@ -1,9 +1,4 @@
-fn inst(pc: u32, bytes: &[u8]) -> cfg::Located {
-    cfg::Located {
-        rva: pc,
-        instruction: volcanica_x64::decode_typed(bytes, pc).unwrap(),
-    }
-}
+use crate::fixtures::located as inst;
 fn seeded() -> State {
     let mut s = State::default();
     block_input(&mut s, 10);

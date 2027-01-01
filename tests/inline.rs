@@ -216,9 +216,13 @@ fn cli_separates_physical_and_specialized_events() {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
+#[path = "native/oracle.rs"]
+mod oracle;
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
 #[test]
 fn native_specialized_bodies_match_cpp() {
-    use std::{fmt::Write, fs};
+    use std::fmt::Write;
     let mut asm = String::from(".text\n");
     for (symbol, src) in [
         ("dispatch", DISPATCH),
@@ -234,38 +238,11 @@ fn native_specialized_bodies_match_cpp() {
             writeln!(asm, ".byte {byte}").unwrap();
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("fixture.s"), asm).unwrap();
-    fs::write(
-        dir.path().join("reference.cpp"),
+    oracle::check(
+        &asm,
         include_str!("native/inline.cpp"),
-    )
-    .unwrap();
-    let exe = dir.path().join("inline.exe");
-    let built = Command::new("g++")
-        .current_dir(dir.path())
-        .args([
-            "-std=c++17",
-            "-O2",
-            "-static",
-            "fixture.s",
-            "reference.cpp",
-            "-o",
-        ])
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let run = Command::new(exe).current_dir(dir.path()).output().unwrap();
-    assert!(
-        run.status.success(),
-        "{:?} {}",
-        run.status,
-        String::from_utf8_lossy(&run.stderr)
+        ["fixture.s", "reference.cpp"],
+        "inline.exe",
     );
     println!("49152 native inline return checks passed");
 }

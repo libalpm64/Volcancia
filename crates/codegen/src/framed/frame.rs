@@ -221,7 +221,10 @@ impl Frame {
                 flow.send(edge.rva, &restored);
             }
         }
-        ensure!(flow.len() == f.blocks.len(), "unvisited XMM restore state");
+        ensure!(
+            flow.reached_count() == f.blocks.len(),
+            "unvisited XMM restore state"
+        );
         Ok(())
     }
 
@@ -413,18 +416,10 @@ impl Frame {
             end = end.checked_add(i.len).context("prologue too long")?;
             let op = match (i.mnemonic, i.operands.as_slice()) {
                 ("endbr64", []) if end == i.len => continue,
-                (
-                    "mov",
-                    [
-                        Register {
-                            name: "eax",
-                            bits: 32,
-                        },
-                        Immediate { raw, .. },
-                    ],
-                ) if probe.is_some_and(|n| u64::from(n) == *raw)
-                    && !loaded
-                    && frame.allocation == 0 =>
+                ("mov", [gpr::EAX, Immediate { raw, .. }])
+                    if probe.is_some_and(|n| u64::from(n) == *raw)
+                        && !loaded
+                        && frame.allocation == 0 =>
                 {
                     loaded = true;
                     continue;
@@ -433,16 +428,7 @@ impl Frame {
                     called = true;
                     continue;
                 }
-                (
-                    "sub",
-                    [
-                        Register {
-                            name: "rsp",
-                            bits: 64,
-                        },
-                        _,
-                    ],
-                ) if called && !applied && frame.allocation == 0 => {
+                ("sub", [gpr::RSP, _]) if called && !applied && frame.allocation == 0 => {
                     let bytes = probe.context("missing probe size")?;
                     ensure!(
                         // Both verified helpers touch the final page even for
@@ -469,29 +455,10 @@ impl Frame {
                     frame.saved.push(register);
                     Operation::Push { register }
                 }
-                (
-                    "mov",
-                    [
-                        Register {
-                            name: "rbp",
-                            bits: 64,
-                        },
-                        Register {
-                            name: "rsp",
-                            bits: 64,
-                        },
-                    ],
-                ) => frame.establish_rbp(0)?,
-                (
-                    "lea",
-                    [
-                        Register {
-                            name: "rbp",
-                            bits: 64,
-                        },
-                        base_mem!("rsp", displacement, 0),
-                    ],
-                ) => frame.establish_rbp(*displacement)?,
+                ("mov", [gpr::RBP, gpr::RSP]) => frame.establish_rbp(0)?,
+                ("lea", [gpr::RBP, base_mem!("rsp", displacement, 0)]) => {
+                    frame.establish_rbp(*displacement)?
+                }
                 (
                     "movaps" | "movapd" | "movdqa" | "movdqu" | "vmovdqu" | "vmovaps" | "movups",
                     [mem, src],
@@ -694,7 +661,7 @@ impl Frame {
         let mut ends = BTreeMap::new();
         let mut shared = false;
         while let Some(at) = pending.pop() {
-            let b = &g.blocks[g.blocks.binary_search_by_key(&at, |b| b.begin_rva).ok()?];
+            let b = g.block_at(at)?;
             let mut step = incoming[&at];
             let start = if let Some(split) = guard {
                 if at >= split.setup {
@@ -769,7 +736,7 @@ impl Frame {
                     }
                     shared = true;
                 }
-                let dest = u32::try_from(e.target_rva?).ok()?;
+                let dest = e.target_u32()?;
                 if dest == entry {
                     return None;
                 }
@@ -895,19 +862,7 @@ impl EntrySplit {
                         && u.version == 1
                         && !allocated
                         && bytes > 0
-                        && matches!(
-                            i.operands.as_slice(),
-                            [
-                                Operand::Register {
-                                    name: "rsp",
-                                    bits: 64
-                                },
-                                Operand::Register {
-                                    name: "r11",
-                                    bits: 64
-                                }
-                            ]
-                        )
+                        && matches!(i.operands.as_slice(), [gpr::RSP, gpr::R11])
                     {
                         let Ok(bias) = i32::try_from(bytes) else {
                             return false;
@@ -946,7 +901,7 @@ impl EntrySplit {
             if i.mnemonic == "lea"
                 && matches!(
                     i.operands.as_slice(),
-                    [Operand::Register { name: "r11", bits: 64 }, base_mem!("rsp", off, 0)]
+                    [gpr::R11, base_mem!("rsp", off, 0)]
                         if Some(*off) == r11
                 )
             {
@@ -1116,7 +1071,7 @@ impl EntrySplit {
                 return None;
             }
         }
-        let dest = &g.blocks[g.blocks.binary_search_by_key(&leaf, |b| b.begin_rva).ok()?];
+        let dest = g.block_at(leaf)?;
         let [ret] = dest.instructions.as_slice() else {
             return None;
         };

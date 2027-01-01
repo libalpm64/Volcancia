@@ -19,35 +19,22 @@ fn implicit_strings_require_slot_replay_and_complete_operands() {
             assert!(decode_slot(&bytes[..end], 0).is_err());
         }
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    fs::write(
-        d.join("strings.s"),
+    let bytes = assemble(
+        "strings",
         r#"
 .text
 .globl compare,open_compare
-.seh_proc compare
-compare:
-.seh_endprologue
+seh_func compare, 0, local=1
 movdqu (%rcx),%xmm0
 pcmpistri $0x40,1(%rdx),%xmm0
 mov %ecx,%eax
-ret
-.seh_endproc
-.seh_proc open_compare
-open_compare:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func open_compare, 40, local=1
 pcmpistri $0x40,1(%rdx),%xmm0
 call compare
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#,
-    )
-    .unwrap();
-    let bytes = assembly_image(d, "strings");
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let pc = entry(&a, "compare");
@@ -190,8 +177,6 @@ fn scan_slots_require_exact_prefixes_and_saved_destination() {
                 .is_none()
         );
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
     let mut asm = String::from(".text\n");
     for (name, save, init) in [
         ("saved", true, "mov %rdx,%rdi"),
@@ -210,8 +195,7 @@ fn scan_slots_require_exact_prefixes_and_saved_destination() {
         }
         asm.push_str("ret\n.seh_endproc\n");
     }
-    fs::write(d.join("strings.s"), asm).unwrap();
-    let bytes = assembly_image(d, "strings");
+    let bytes = assemble("strings", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let pc = entry(&a, "saved");

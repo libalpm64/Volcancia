@@ -45,8 +45,7 @@ impl ObjectCache {
         aliases[arg] = Some(0i32);
         // Keep incompatible pointer offsets in distinct partitions. Only
         // facts about the same bindings can meet at a block entry.
-        let mut flow =
-            Worklist::new((entry, aliases), Contract::default(), Contract::meet).coalesced();
+        let mut flow = Worklist::coalesced((entry, aliases), Contract::default(), Contract::meet);
         let mut left = 2048usize;
         let mut returned: Option<Effects> = None;
         let mut reachable = Contract::default();
@@ -223,7 +222,7 @@ impl ObjectCache {
                 if edge.resolution != cfg::Resolution::Block {
                     return None;
                 }
-                let next = u32::try_from(edge.target_rva?).ok()?;
+                let next = edge.target_u32()?;
                 if matches!(kind, cfg::EdgeKind::Jump | cfg::EdgeKind::Taken) {
                     if last.direct_target() != Some(i64::from(next)) {
                         return None;
@@ -232,7 +231,7 @@ impl ObjectCache {
                     return None;
                 }
                 flow.send((next, aliases), &memory);
-                if flow.len() > 256 {
+                if flow.reached_count() > 256 {
                     return None;
                 }
             }

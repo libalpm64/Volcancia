@@ -1,11 +1,26 @@
 use super::*;
-use volcanica::codegen::framed::{CallerIndex, compile_with_boundaries};
+use volcanica::codegen::framed::{
+    CallerIndex, CompiledRange, FixedBody, RangeCompiler, compile_with_boundaries,
+};
+
+#[track_caller]
+fn fixed_case(
+    compiler: &RangeCompiler<'_, '_>,
+    pc: u32,
+    name: &str,
+    expected: bool,
+) -> Option<Box<FixedBody<ir::Function>>> {
+    if expected {
+        Some(verification::fixed(compiler, pc))
+    } else {
+        let (result, trace) = verification::traced(compiler, pc);
+        assert!(result.is_err(), "{name} at {pc:#x} {trace:?}");
+        None
+    }
+}
 
 #[test]
 fn pointer_spills_follow_reaching_paths_through_opaque_calls() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     let cases = [
         ("split_home", "jmp 2f", 64, true),
@@ -18,11 +33,9 @@ fn pointer_spills_follow_reaching_paths_through_opaque_calls() {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}, local=1
 mov %rbx,32(%rsp)
-sub $56,%rsp
-.seh_stackalloc 56
+seh_alloc 56
 .seh_savereg %rbx,88
 .seh_endprologue
 mov %edx,{load}(%rsp)
@@ -39,20 +52,16 @@ xor %eax,%eax
 mov {load}(%rsp),%eax
 2:
 mov 88(%rsp),%rbx
-add $56,%rsp
-ret
-.seh_endproc"#
+seh_return 56"#
         )
         .unwrap();
     }
-    fs::write(dir.join("spill_path.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "spill_path");
+    let bytes = assemble("spill_path", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, ok) in cases {
         let pc = entry(&a, name);
-        let mut trace = Vec::new();
-        let result = compiler.compile_traced(pc, |stage, e| trace.push((stage, format!("{e:#}"))));
+        let (result, trace) = verification::traced(&compiler, pc);
         assert_eq!(result.is_ok(), ok, "{name} {trace:?}");
         if ok {
             let CompiledRange::Fixed(body) = result.unwrap() else {
@@ -68,9 +77,6 @@ ret
 
 #[test]
 fn rsp_spill_requires_no_reload_after_possible_external_alias() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     let cases = [
         ("unread_slot", "", true),
@@ -81,11 +87,9 @@ fn rsp_spill_requires_no_reload_after_possible_external_alias() {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}, local=1
 mov %rbx,32(%rsp)
-sub $56,%rsp
-.seh_stackalloc 56
+seh_alloc 56
 .seh_savereg %rbx,88
 .seh_endprologue
 lea 40(%rsp),%rax
@@ -95,20 +99,16 @@ lea 32(%rsp),%rcx
 call *%r9
 {reload}
 mov 88(%rsp),%rbx
-add $56,%rsp
-ret
-.seh_endproc"#
+seh_return 56"#
         )
         .unwrap();
     }
-    fs::write(dir.join("aliased.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "aliased");
+    let bytes = assemble("aliased", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, ok) in cases {
         let pc = entry(&a, name);
-        let mut trace = Vec::new();
-        let result = compiler.compile_traced(pc, |stage, e| trace.push((stage, format!("{e:#}"))));
+        let (result, trace) = verification::traced(&compiler, pc);
         assert_eq!(result.is_ok(), ok, "{name} {trace:?}");
         if ok {
             let CompiledRange::Fixed(body) = result.unwrap() else {
@@ -124,121 +124,29 @@ ret
 
 #[test]
 fn anchored_aligned_calls_pair_exact_scratch_and_preserve_saved_slots() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\ncallback:\nret\n");
-    let cases = [
-        (
-            "indirect",
-            "and $-32,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            96,
-            "call *%rax",
-            "",
-            true,
+    let cases = asm_cases! {
+        indirect => ("and $-32,%rsp", "movaps %xmm0,48(%rsp)", 96, "call *%rax", "", true),
+        direct => ("and $-64,%rsp", "movaps %xmm0,48(%rsp)", 96, "call callback", "", true),
+        bad_mask => ("and $-48,%rsp", "movaps %xmm0,48(%rsp)", 96, "call *%rax", "", false),
+        short_arg => ("and $-32,%rsp", "movq %rax,48(%rsp)", 96, "call *%rax", "", false),
+        missing_arm => (
+            "and $-32,%rsp", "test %ecx,%ecx\nje 1f\nmovaps %xmm0,48(%rsp)\n1:", 96, "call *%rax", "", false,
         ),
-        (
-            "direct",
-            "and $-64,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            96,
-            "call callback",
-            "",
-            true,
-        ),
-        (
-            "bad_mask",
-            "and $-48,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            96,
-            "call *%rax",
-            "",
-            false,
-        ),
-        (
-            "short_arg",
-            "and $-32,%rsp",
-            "movq %rax,48(%rsp)",
-            96,
-            "call *%rax",
-            "",
-            false,
-        ),
-        (
-            "missing_arm",
-            "and $-32,%rsp",
-            "test %ecx,%ecx\nje 1f\nmovaps %xmm0,48(%rsp)\n1:",
-            96,
-            "call *%rax",
-            "",
-            false,
-        ),
-        (
-            "outside",
-            "and $-32,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            128,
-            "call *%rax",
-            "",
-            false,
-        ),
-        (
-            "shadow",
-            "and $-32,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            16,
-            "call *%rax",
-            "",
-            false,
-        ),
-        (
-            "stolen_target",
-            "and $-32,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            96,
-            "call *%rcx",
-            "",
-            false,
-        ),
-        (
-            "leak",
-            "and $-32,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            96,
-            "mov %rcx,(%rdx)\ncall *%rax",
-            "",
-            false,
-        ),
-        (
-            "corrupt",
-            "and $-32,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            96,
-            "call *%rax",
-            "movaps %xmm0,128(%rsp)",
-            false,
-        ),
-        (
-            "lost_anchor",
-            "and $-32,%rsp",
-            "movaps %xmm0,48(%rsp)",
-            96,
-            "call *%rax",
-            "xor %ebp,%ebp",
-            false,
-        ),
-    ];
+        outside => ("and $-32,%rsp", "movaps %xmm0,48(%rsp)", 128, "call *%rax", "", false),
+        shadow => ("and $-32,%rsp", "movaps %xmm0,48(%rsp)", 16, "call *%rax", "", false),
+        stolen_target => ("and $-32,%rsp", "movaps %xmm0,48(%rsp)", 96, "call *%rcx", "", false),
+        leak => ("and $-32,%rsp", "movaps %xmm0,48(%rsp)", 96, "mov %rcx,(%rdx)\ncall *%rax", "", false),
+        corrupt => ("and $-32,%rsp", "movaps %xmm0,48(%rsp)", 96, "call *%rax", "movaps %xmm0,128(%rsp)", false),
+        lost_anchor => ("and $-32,%rsp", "movaps %xmm0,48(%rsp)", 96, "call *%rax", "xor %ebp,%ebp", false),
+    };
     for (name, mask, init, off, call, after, _) in cases {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
-push %rbp
-.seh_pushreg %rbp
-sub $144,%rsp
-.seh_stackalloc 144
+seh_func {name}, local=1
+seh_push rbp
+seh_alloc 144
 lea 128(%rsp),%rbp
 .seh_setframe %rbp,128
 movaps %xmm6,(%rbp)
@@ -260,27 +168,17 @@ movaps 96(%rsp),%xmm0
 movaps (%rbp),%xmm6
 lea 16(%rbp),%rsp
 pop %rbp
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.join("dynamic.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "dynamic");
+    let bytes = assemble("dynamic", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, .., ok) in cases {
         let pc = entry(&a, name);
-        let mut trace = Vec::new();
-        let result = compiler.compile_traced(pc, |stage, e| trace.push((stage, format!("{e:#}"))));
-        if !ok {
-            assert!(result.is_err(), "{name}");
+        let Some(mut body) = fixed_case(&compiler, pc, name, ok) else {
             continue;
-        }
-        let CompiledRange::Fixed(mut body) =
-            result.unwrap_or_else(|e| panic!("{name}: {e:#} {trace:?}"))
-        else {
-            panic!("expected conditional slots")
         };
         let proof = body.aligned_contract.unwrap();
         assert_eq!(proof.private_end, 128);
@@ -306,85 +204,30 @@ ret
 
 #[test]
 fn cached_initializer_callbacks_remain_conditional_and_require_exact_stores() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".data\n.p2align 3\ncache:\n.quad 0\n.text\n");
-    let cases = [
-        ("exact", "%rax", "jmp *%rax", "", "mov %rax,8(%rcx)", ""),
-        (
-            "other_jump",
-            "%rax",
-            "jmp *%r11",
-            "",
-            "mov %rax,8(%rcx)",
-            "",
-        ),
-        (
-            "other_cache",
-            "%rdx",
-            "jmp *%rax",
-            "",
-            "mov %rax,8(%rcx)",
-            "",
-        ),
-        (
-            "interior",
-            "%rax",
-            "jmp *%rax",
-            "+1",
-            "mov %rax,8(%rcx)",
-            "",
-        ),
-        (
-            "redefined",
-            "%rax",
-            "jmp *%rax",
-            "",
-            "xor %eax,%eax\nmov %rax,8(%rcx)",
-            "",
-        ),
-        ("partial", "%rax", "jmp *%rax", "", "mov %eax,8(%rcx)", ""),
-        (
-            "overlap",
-            "%rax",
-            "jmp *%rax",
-            "",
-            "mov %rax,8(%rcx)\nmov %rax,12(%rcx)",
-            "",
-        ),
-        (
-            "branch",
-            "%rax",
-            "jmp *%rax",
-            "",
-            "mov %rax,8(%rcx)",
-            "jmp 1f\n1:",
-        ),
-    ];
+    let cases = asm_cases! {
+        exact => ("%rax", "jmp *%rax", "", "mov %rax,8(%rcx)", ""),
+        other_jump => ("%rax", "jmp *%r11", "", "mov %rax,8(%rcx)", ""),
+        other_cache => ("%rdx", "jmp *%rax", "", "mov %rax,8(%rcx)", ""),
+        interior => ("%rax", "jmp *%rax", "+1", "mov %rax,8(%rcx)", ""),
+        redefined => ("%rax", "jmp *%rax", "", "xor %eax,%eax\nmov %rax,8(%rcx)", ""),
+        partial => ("%rax", "jmp *%rax", "", "mov %eax,8(%rcx)", ""),
+        overlap => ("%rax", "jmp *%rax", "", "mov %rax,8(%rcx)\nmov %rax,12(%rcx)", ""),
+        branch => ("%rax", "jmp *%rax", "", "mov %rax,8(%rcx)", "jmp 1f\n1:"),
+    };
     for (name, cache, jump, offset, store, after) in cases {
         writeln!(
             asm,
             r#".globl dispatch_{name}
-.seh_proc dispatch_{name}
-dispatch_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func dispatch_{name}, 40, local=1
 lea init_{name}(%rip),%rax
 mov {cache},cache(%rip)
 add $40,%rsp
 {jump}
 .seh_endproc
-.seh_proc callback_{name}
-callback_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func callback_{name}, 40, local=1
 mov 80(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 init_{name}:
 lea callback_{name}{offset}(%rip),%rax
 {store}
@@ -394,8 +237,7 @@ ret
         )
         .unwrap();
     }
-    fs::write(dir.join("callbacks.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "callbacks");
+    let bytes = assemble("callbacks", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
@@ -403,15 +245,8 @@ ret
         let at = a.map().lookup(dispatch).unwrap().range.end_rva;
         assert_eq!(a.map().lookup(at).unwrap().range.begin_rva, at);
         assert!(!a.is_indirect_entry(at));
-        let mut trace = Vec::new();
-        let result = compiler.compile_traced(at, |stage, e| trace.push((stage, format!("{e:#}"))));
-        if name != "exact" {
-            assert!(result.is_err(), "{name}");
+        let Some(body) = fixed_case(&compiler, at, name, name == "exact") else {
             continue;
-        }
-        let CompiledRange::Fixed(body) = result.unwrap_or_else(|e| panic!("{e:#} {trace:?}"))
-        else {
-            panic!("expected conditional ABI result");
         };
         let contract = body.input_contract.unwrap();
         assert!(contract.callers.is_empty() && contract.tail_callers.is_empty());
@@ -424,9 +259,6 @@ ret
 
 #[test]
 fn private_vector_spills_and_image_broadcasts_keep_exact_bounds() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".section .rdata\n.p2align 2\nscalar:\n.long 0x3f800000\n.text\n");
     let cases = [
         (
@@ -443,10 +275,8 @@ fn private_vector_spills_and_image_broadcasts_keep_exact_bounds() {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
-sub $56,%rsp
-.seh_stackalloc 56
+seh_func {name}, local=1
+seh_alloc 56
 vmovaps %xmm6,32(%rsp)
 .seh_savexmm xmm6,32
 .seh_endprologue
@@ -456,28 +286,17 @@ vmovaps 32(%rsp),%xmm6
 vtestps %ymm0,%ymm6
 vmovmskps %ymm0,%eax
 vzeroupper
-add $56,%rsp
-ret
-.seh_endproc"#
+seh_return 56"#
         )
         .unwrap();
     }
-    fs::write(dir.join("spill.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "spill");
+    let bytes = assemble("spill", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _) in cases {
         let at = entry(&a, name);
-        let mut trace = Vec::new();
-        let result = compiler.compile_traced(at, |stage, e| trace.push((stage, format!("{e:#}"))));
-        if name != "local_spill" {
-            assert!(result.is_err(), "{name}");
+        let Some(body) = fixed_case(&compiler, at, name, name == "local_spill") else {
             continue;
-        }
-        let CompiledRange::Fixed(body) =
-            result.unwrap_or_else(|e| panic!("{name}: {e:#} {trace:?}"))
-        else {
-            panic!("expected fixed image-relative vector code");
         };
         body.ssa.verify().unwrap();
         compiler
@@ -488,50 +307,26 @@ ret
 
 #[test]
 fn wide_writes_require_low_xmm_restoration_on_every_exit() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    let cases = [
-        ("preserved", 32, "vmovaps 32(%rsp),%xmm6"),
-        (
-            "ordinary_rbp",
-            32,
-            "mov %rdx,%rbp\nvmovups (%rbp,%rcx),%zmm6\nvmovaps 32(%rsp),%xmm6",
-        ),
-        (
-            "aliased_rbp",
-            32,
-            "lea 32(%rsp),%rbp\nvmovups %zmm6,(%rbp)\nvmovaps 32(%rsp),%xmm6",
-        ),
-        ("mismatch", 16, "vmovaps 32(%rsp),%xmm6"),
-        ("wrong_slot", 32, "vmovaps 16(%rsp),%xmm6"),
-        (
-            "late_zmm",
-            32,
-            "vmovaps 32(%rsp),%xmm6\nvxorps %zmm6,%zmm6,%zmm6",
-        ),
-        (
-            "late_ymm",
-            32,
-            "vmovaps 32(%rsp),%xmm6\nvxorps %ymm6,%ymm6,%ymm6",
-        ),
-        (
-            "lost_path",
-            32,
-            "test %ecx,%ecx\nje 1f\nvmovaps 32(%rsp),%xmm6\n1: nop",
-        ),
-    ];
+    let cases = asm_cases! {
+        preserved => (32, "vmovaps 32(%rsp),%xmm6"),
+        ordinary_rbp => (32, "mov %rdx,%rbp\nvmovups (%rbp,%rcx),%zmm6\nvmovaps 32(%rsp),%xmm6"),
+        aliased_rbp => (32, "lea 32(%rsp),%rbp\nvmovups %zmm6,(%rbp)\nvmovaps 32(%rsp),%xmm6"),
+        mismatch => (16, "vmovaps 32(%rsp),%xmm6"),
+        wrong_slot => (32, "vmovaps 16(%rsp),%xmm6"),
+        late_zmm => (32, "vmovaps 32(%rsp),%xmm6\nvxorps %zmm6,%zmm6,%zmm6"),
+        late_ymm => (32, "vmovaps 32(%rsp),%xmm6\nvxorps %ymm6,%ymm6,%ymm6"),
+        lost_path => (32, "test %ecx,%ecx\nje 1f\nvmovaps 32(%rsp),%xmm6\n1: nop"),
+    };
     for (name, offset, restore) in cases {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
-push %rbp
-.seh_pushreg %rbp
-sub $48,%rsp
-.seh_stackalloc 48
+seh_func {name}, local=1
+seh_push rbp
+seh_alloc 48
 vmovaps %xmm6,32(%rsp)
 .seh_savexmm xmm6,{offset}
 .seh_endprologue
@@ -541,21 +336,18 @@ vfmadd231ps %zmm6,%zmm0,%zmm1
 add $48,%rsp
 pop %rbp
 vzeroupper
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.join("wide.s"), asm).unwrap();
+    write_assembly(dir.join("wide.s"), asm).unwrap();
     link_assembly(dir, &["wide.s"], "wide.dll", None);
     let bytes = fs::read(dir.join("wide.dll")).unwrap();
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
         let pc = entry(&a, name);
-        let mut trace = Vec::new();
-        let result =
-            compiler.compile_traced(pc, |stage, err| trace.push((stage, format!("{err:#}"))));
+        let (result, trace) = verification::traced(&compiler, pc);
         if !matches!(name, "preserved" | "ordinary_rbp") {
             assert!(result.is_err(), "{name}");
             continue;
@@ -574,69 +366,31 @@ ret
 
 #[test]
 fn landing_paths_must_establish_outgoing_bytes_independently() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#".text
 .globl rust_eh_personality
 .def rust_eh_personality; .scl 2; .type 32; .endef
-.seh_proc rust_eh_personality
-rust_eh_personality:
-.seh_endprologue
-ret
-.seh_endproc
+seh_func rust_eh_personality, 0, local=1
+seh_return
 "#,
     );
-    let cases = [
-        (
-            "agree",
-            "lea 32(%rsp),%r10\nmov %r10,%r11\nmov %rax,(%r11)",
-            true,
-        ),
-        ("partial", "mov %eax,32(%rsp)", false),
-        (
-            "derived",
-            "mov %rsp,%r10\nadd $40,%r10\nsub $8,%r10\nmov %rax,(%r10)",
-            true,
-        ),
-        (
-            "alias_join",
-            "lea 32(%rsp),%r10\ntest %ecx,%ecx\nje 1f\nlea 24(%rsp),%r10\n1: mov %rax,(%r10)",
-            false,
-        ),
-        (
-            "atomic_kill",
-            "mov %rax,32(%rsp)\nlock addq $1,(%rdx)",
-            false,
-        ),
-        (
-            "atomic_rewrite",
-            "lock addq $1,(%rdx)\nmov %rax,32(%rsp)",
-            true,
-        ),
-        ("missing", "nop", false),
-        ("killed", "mov %rax,32(%rsp)\nmov %rax,(%rdx)", false),
-        (
-            "clobbered",
-            "lea 32(%rsp),%r11\nmov %ecx,%r11d\nmov %rax,(%r11)",
-            false,
-        ),
-        (
-            "barrier",
-            "mov %rax,32(%rsp)\ncall rust_eh_personality",
-            false,
-        ),
-    ];
+    let cases = asm_cases! {
+        agree => ("lea 32(%rsp),%r10\nmov %r10,%r11\nmov %rax,(%r11)", true),
+        partial => ("mov %eax,32(%rsp)", false),
+        derived => ("mov %rsp,%r10\nadd $40,%r10\nsub $8,%r10\nmov %rax,(%r10)", true),
+        alias_join => ("lea 32(%rsp),%r10\ntest %ecx,%ecx\nje 1f\nlea 24(%rsp),%r10\n1: mov %rax,(%r10)", false),
+        atomic_kill => ("mov %rax,32(%rsp)\nlock addq $1,(%rdx)", false),
+        atomic_rewrite => ("lock addq $1,(%rdx)\nmov %rax,32(%rsp)", true),
+        missing => ("nop", false),
+        killed => ("mov %rax,32(%rsp)\nmov %rax,(%rdx)", false),
+        clobbered => ("lea 32(%rsp),%r11\nmov %ecx,%r11d\nmov %rax,(%r11)", false),
+        barrier => ("mov %rax,32(%rsp)\ncall rust_eh_personality", false),
+    };
     for (name, pad, _) in cases {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40
 .seh_handler rust_eh_personality, @unwind, @except
 call rust_eh_personality
 mov %rdx,32(%rsp)
@@ -651,17 +405,13 @@ ret
 .byte 0xff,0xff,1,4,4,5,pad_{name}-{name},0
 .text
 .seh_endproc
-.seh_proc private_{name}
-private_{name}:
-.seh_endprologue
+seh_func private_{name}, 0, local=1
 mov 40(%rsp),%rax
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.join("landing.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "landing");
+    let bytes = assemble("landing", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = CallerIndex::build(&a).unwrap();
     for (name, _, ok) in cases {
@@ -698,41 +448,19 @@ fn source() -> String {
     ] {
         writeln!(code,".globl {name}\n.seh_proc {name}\n{name}:\nsub $56,%rsp\n.seh_stackalloc 56\nmovaps %xmm6,32(%rsp)\n.seh_savexmm xmm6,32\n.seh_endprologue\n{op}\nadd $56,%rsp\nret\n.seh_endproc").unwrap();
     }
-    for (name, op) in [
-        (
-            "fenced",
-            "lock orq $0,(%rsp)\njmp 1f\n1: xor %eax,%eax\nlea 3(%rcx),%rax",
-        ),
-        (
-            "fenced_scale",
+    for (name, op) in asm_cases! {
+        fenced => ("lock orq $0,(%rsp)\njmp 1f\n1: xor %eax,%eax\nlea 3(%rcx),%rax"),
+        fenced_scale => (
             "lock orq $0,(%rsp)\njmp 1f\n1: mov %ecx,%eax\ncdqe\nshl $3,%rax\nimul $7,%rax,%rax\nadd $1,%rax",
         ),
-        (
-            "zero_shift_flags",
-            "lock orq $0,(%rsp)\nshl %cl,%rax\nsetz %al",
-        ),
-        (
-            "reads_after_scale",
-            "lock orq $0,(%rsp)\nshl $2,%rax\nxor %eax,%eax\nmov (%rsp),%rax",
-        ),
-        (
-            "reads_old",
-            "lock orq $0,(%rsp)\nxor %eax,%eax\nmov (%rsp),%rax",
-        ),
-        ("uses_flags", "lock orq $0,(%rsp)\nsetz %al"),
-        (
-            "fill_stack",
-            "lea 32(%rsp),%rcx\nmov $42,%edx\nmov $16,%r8d\ncall memset\nmov 40(%rsp),%rax",
-        ),
-        (
-            "small_fill",
-            "lea 32(%rsp),%rcx\nmov $42,%edx\nmov $15,%r8d\ncall memset\nmov 40(%rsp),%rax",
-        ),
-        (
-            "unknown_fill",
-            "lea 32(%rsp),%rcx\nmov $42,%edx\ncall memset\nmov 40(%rsp),%rax",
-        ),
-    ] {
+        zero_shift_flags => ("lock orq $0,(%rsp)\nshl %cl,%rax\nsetz %al"),
+        reads_after_scale => ("lock orq $0,(%rsp)\nshl $2,%rax\nxor %eax,%eax\nmov (%rsp),%rax"),
+        reads_old => ("lock orq $0,(%rsp)\nxor %eax,%eax\nmov (%rsp),%rax"),
+        uses_flags => ("lock orq $0,(%rsp)\nsetz %al"),
+        fill_stack => ("lea 32(%rsp),%rcx\nmov $42,%edx\nmov $16,%r8d\ncall memset\nmov 40(%rsp),%rax"),
+        small_fill => ("lea 32(%rsp),%rcx\nmov $42,%edx\nmov $15,%r8d\ncall memset\nmov 40(%rsp),%rax"),
+        unknown_fill => ("lea 32(%rsp),%rcx\nmov $42,%edx\ncall memset\nmov 40(%rsp),%rax"),
+    } {
         writeln!(code,".globl {name}\n.seh_proc {name}\n{name}:\nsub $56,%rsp\n.seh_stackalloc 56\n.seh_endprologue\n{op}\nadd $56,%rsp\nret\n.seh_endproc").unwrap();
     }
     for (name, count) in [("repeat_stack", 2), ("short_repeat", 1)] {
@@ -827,9 +555,6 @@ int main(void){
 
 #[test]
 fn nested_probe_preserves_argument_origins_through_verified_setup() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#".text
 .macro probe name,field
@@ -866,9 +591,7 @@ probe changed,0x18
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 mov %rbx,8(%rsp)
 mov $56,%eax
 call checked
@@ -880,11 +603,8 @@ movq $42,48(%rsp)
 lea 48(%rsp),%rcx
 call inner_{name}
 mov 64(%rsp),%rbx
-add $56,%rsp
-ret
-.seh_endproc
-.seh_proc inner_{name}
-inner_{name}:
+seh_return 56
+seh_func inner_{name}, local=1
 1:
 {save}
 mov $40,%eax
@@ -895,28 +615,21 @@ sub %rax,%rsp
 {edge}
 {load}
 mov {offset}(%rcx),%rax
-add $40,%rsp
-ret
-.seh_endproc"#
+seh_return 40"#
         )
         .unwrap();
     }
-    fs::write(dir.join("nested_probe.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "nested_probe");
+    let bytes = assemble("nested_probe", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, _, _, ok) in cases {
-        let mut trace = vec![];
-        let result =
-            compiler.compile_traced(entry(&a, name), |s, e| trace.push((s, format!("{e:#}"))));
+        let (result, trace) = verification::traced(&compiler, entry(&a, name));
         assert_eq!(result.is_ok(), ok, "{name} {trace:?}");
     }
 }
 
 #[test]
 fn bounded_dispatch_and_probed_callers() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\nfake_probe:\nret\n");
     let mut fixtures = Vec::new();
     for (name, section, limit, write) in [
@@ -1087,8 +800,7 @@ ret
         )
         .unwrap();
     }
-    fs::write(dir.join("callers.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "callers");
+    let bytes = assemble("callers", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = CallerIndex::build(&a).unwrap();
     for (name, ok) in [("restart", true), ("partial_restart", false)] {
@@ -1154,10 +866,7 @@ fn native_rebased_dispatch_and_stack_probe() {
     let mut source = String::from(
         r#"
 .text
-.globl dispatch
-.seh_proc dispatch
-dispatch:
-.seh_endprologue
+seh_func dispatch, 0
 lea original_table(%rip),%rdx
 cmp $2,%cl
 ja 3f
@@ -1170,15 +879,12 @@ ret
 2: mov $42,%eax
 ret
 3: mov $77,%eax
-ret
-.seh_endproc
+seh_return
 .section .rdata
 .balign 4
 original_table: .long 1b-original_table,2b-original_table,1b-original_table
 .text
-.globl large
-.seh_proc large
-large:
+seh_func large
 mov $8200,%eax
 call ___chkstk_ms
 sub %rax,%rsp
@@ -1186,9 +892,7 @@ sub %rax,%rsp
 .seh_endprologue
 mov %ecx,4096(%rsp)
 mov 4096(%rsp),%eax
-add $8200,%rsp
-ret
-.seh_endproc
+seh_return 8200
 "#,
     );
     for (name, offset) in [("cold_checked", 32), ("cold_bad_save", 40)] {
@@ -1203,7 +907,7 @@ ret
     ] {
         writeln!(source,".globl {name}\n.seh_proc {name}\n{name}:\n.seh_stackalloc {size}\n.seh_endprologue\n{body}\n.seh_endproc").unwrap();
     }
-    fs::write(dir.join("input.s"), source).unwrap();
+    write_assembly(dir.join("input.s"), source).unwrap();
     let bytes = assembly_image(dir, "input");
     let a = Analyzer::new(&bytes).unwrap();
     let compile = |name| compile_with_boundaries(&a, entry(&a, name), 4);
@@ -1242,7 +946,7 @@ ret
     for offset in &table.block_offsets {
         writeln!(asm, ".long dispatch+{offset}-new_table").unwrap();
     }
-    fs::write(dir.join("generated.s"), asm).unwrap();
+    write_assembly(dir.join("generated.s"), asm).unwrap();
     fs::write(
         dir.join("main.c"),
         r#"
@@ -1264,32 +968,15 @@ int main(void) {
 
 #[test]
 fn probed_callback_requires_exact_address_and_read_only_inputs() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    let cases = [
-        ("fifth", "", 40, "mov 80(%rsp),%rax", "", true),
-        ("interior", "+1", 40, "mov 80(%rsp),%rax", "", false),
-        ("bad_size", "", 48, "mov 80(%rsp),%rax", "", false),
-        (
-            "write",
-            "",
-            40,
-            "mov 80(%rsp),%rax\nmov %rax,80(%rsp)",
-            "",
-            false,
-        ),
-        (
-            "reenter",
-            "",
-            40,
-            "mov 80(%rsp),%rax",
-            "test %edx,%edx\njnz 1b",
-            false,
-        ),
-        ("missing", "", 40, "mov 80(%rsp),%rax", "", false),
-    ];
+    let cases = asm_cases! {
+        fifth => ("", 40, "mov 80(%rsp),%rax", "", true),
+        interior => ("+1", 40, "mov 80(%rsp),%rax", "", false),
+        bad_size => ("", 48, "mov 80(%rsp),%rax", "", false),
+        write => ("", 40, "mov 80(%rsp),%rax\nmov %rax,80(%rsp)", "", false),
+        reenter => ("", 40, "mov 80(%rsp),%rax", "test %edx,%edx\njnz 1b", false),
+        missing => ("", 40, "mov 80(%rsp),%rax", "", false),
+    };
     for (name, offset, allocation, body, edge, _) in cases {
         let target = if name == "missing" {
             "xor %eax,%eax".to_string()
@@ -1299,18 +986,10 @@ fn probed_callback_requires_exact_address_and_read_only_inputs() {
         writeln!(
             asm,
             r#"
-.globl take_{name}
-.seh_proc take_{name}
-take_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func take_{name}, 40
 {target}
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc target_{name}
-target_{name}:
+seh_return 40
+seh_func target_{name}, local=1
 mov $40,%eax
 call ___chkstk_ms
 1:
@@ -1319,30 +998,19 @@ sub %rax,%rsp
 .seh_endprologue
 {body}
 {edge}
-add $40,%rsp
-ret
-.seh_endproc"#
+seh_return 40"#
         )
         .unwrap();
     }
-    fs::write(dir.join("probed_callbacks.s"), asm).unwrap();
-    let image = assembly_image(dir, "probed_callbacks");
+    let image = assemble("probed_callbacks", asm);
     let a = Analyzer::new(&image).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, _, _, ok) in cases {
         let take = entry(&a, &format!("take_{name}"));
         let at = a.map().lookup(take).unwrap().range.end_rva;
         assert_eq!(a.map().lookup(at).unwrap().range.begin_rva, at);
-        let mut trace = vec![];
-        let result = compiler.compile_traced(at, |s, e| trace.push((s, format!("{e:#}"))));
-        if !ok {
-            assert!(result.is_err(), "{name} {trace:?}");
+        let Some(body) = fixed_case(&compiler, at, name, ok) else {
             continue;
-        }
-        let CompiledRange::Fixed(body) =
-            result.unwrap_or_else(|e| panic!("{name}: {e:#} {trace:?}"))
-        else {
-            panic!("expected a conditional fixed frame");
         };
         let contract = body.input_contract.unwrap();
         assert_eq!(contract.minimum_slots, 5);
@@ -1355,102 +1023,41 @@ ret
 
 #[test]
 fn callback_counter_requires_a_higher_slot_on_every_path() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    let cases = [
-        (
-            "countdown",
-            "mov 96(%rsp),%eax",
-            "addl $-1,88(%rsp)",
-            "jne",
-            true,
-        ),
-        (
-            "lower",
-            "mov 80(%rsp),%eax",
-            "addl $-1,88(%rsp)",
-            "jne",
-            false,
-        ),
-        (
-            "bypass",
-            "test %ecx,%ecx\njz 1f\nmov 96(%rsp),%eax",
-            "addl $-1,88(%rsp)",
-            "jne",
-            false,
-        ),
-        (
-            "increment",
-            "mov 96(%rsp),%eax",
-            "addl $1,88(%rsp)",
-            "jne",
-            false,
-        ),
-        (
-            "partial",
-            "mov 96(%rsp),%eax",
-            "addw $-1,88(%rsp)",
-            "jne",
-            false,
-        ),
-        (
-            "wrong_branch",
-            "mov 96(%rsp),%eax",
-            "addl $-1,88(%rsp)",
-            "je",
-            false,
-        ),
-    ];
+    let cases = asm_cases! {
+        countdown => ("mov 96(%rsp),%eax", "addl $-1,88(%rsp)", "jne", true),
+        lower => ("mov 80(%rsp),%eax", "addl $-1,88(%rsp)", "jne", false),
+        bypass => ("test %ecx,%ecx\njz 1f\nmov 96(%rsp),%eax", "addl $-1,88(%rsp)", "jne", false),
+        increment => ("mov 96(%rsp),%eax", "addl $1,88(%rsp)", "jne", false),
+        partial => ("mov 96(%rsp),%eax", "addw $-1,88(%rsp)", "jne", false),
+        wrong_branch => ("mov 96(%rsp),%eax", "addl $-1,88(%rsp)", "je", false),
+    };
     for (name, before, update, branch, _) in cases {
         writeln!(
             asm,
             r#"
-.globl take_{name}
-.seh_proc take_{name}
-take_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func take_{name}, 40
 lea counter_{name}(%rip),%rax
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc counter_{name}
-counter_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return 40
+seh_func counter_{name}, 40, local=1
 {before}
 1:
 inc %eax
 {update}
 {branch} 1b
-add $40,%rsp
-ret
-.seh_endproc"#
+seh_return 40"#
         )
         .unwrap();
     }
-    fs::write(dir.join("countdown.s"), asm).unwrap();
-    let image = assembly_image(dir, "countdown");
+    let image = assemble("countdown", asm);
     let a = Analyzer::new(&image).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, _, ok) in cases {
         let take = entry(&a, &format!("take_{name}"));
         let at = a.map().lookup(take).unwrap().range.end_rva;
         assert_eq!(a.map().lookup(at).unwrap().range.begin_rva, at);
-        let mut trace = vec![];
-        let result = compiler.compile_traced(at, |s, e| trace.push((s, format!("{e:#}"))));
-        if !ok {
-            assert!(result.is_err(), "{name} {trace:?}");
+        let Some(body) = fixed_case(&compiler, at, name, ok) else {
             continue;
-        }
-        let CompiledRange::Fixed(body) =
-            result.unwrap_or_else(|e| panic!("{name}: {e:#} {trace:?}"))
-        else {
-            panic!("expected a conditional fixed frame");
         };
         let contract = body.input_contract.unwrap();
         assert_eq!(contract.minimum_slots, 7);
@@ -1470,9 +1077,6 @@ ret
 
 #[test]
 fn callback_subslot_requires_a_wider_read_on_every_path() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     let cases = [
         ("byte", "mov 80(%rsp),%rax", "mov %dl,80(%rsp)", true),
@@ -1491,33 +1095,19 @@ fn callback_subslot_requires_a_wider_read_on_every_path() {
         writeln!(
             asm,
             r#"
-.globl take_{name}
-.seh_proc take_{name}
-take_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func take_{name}, 40
 lea target_{name}(%rip),%rax
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc target_{name}
-target_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return 40
+seh_func target_{name}, 40, local=1
 {before}
 1:
 {store}
 movzbl 80(%rsp),%eax
-add $40,%rsp
-ret
-.seh_endproc"#
+seh_return 40"#
         )
         .unwrap();
     }
-    fs::write(dir.join("subslot.s"), asm).unwrap();
-    let image = assembly_image(dir, "subslot");
+    let image = assemble("subslot", asm);
     let a = Analyzer::new(&image).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, ok) in cases {
@@ -1527,16 +1117,8 @@ ret
             .unwrap()
             .range
             .end_rva;
-        let mut trace = vec![];
-        let result = compiler.compile_traced(at, |s, e| trace.push((s, format!("{e:#}"))));
-        if !ok {
-            assert!(result.is_err(), "{name} {trace:?}");
+        let Some(body) = fixed_case(&compiler, at, name, ok) else {
             continue;
-        }
-        let CompiledRange::Fixed(body) =
-            result.unwrap_or_else(|e| panic!("{name} {e:#} {trace:?}"))
-        else {
-            panic!("expected fixed callback")
         };
         assert!(
             body.paired_reads
@@ -1564,9 +1146,6 @@ fn check_callback_slot(offset: i32) {
     } else {
         ""
     };
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let cases = [
         ("second", "8(%rdx)", "", true),
         ("third", "16(%r8)", "", true),
@@ -1580,26 +1159,13 @@ fn check_callback_slot(offset: i32) {
         writeln!(
             asm,
             r#"
-.globl install_{name}
-.seh_proc install_{name}
-install_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func install_{name}, 40
 call init_{name}
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc method_{name}
-method_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return 40
+seh_func method_{name}, 40, local=1
 mov {displacement}(%rsp),%rax
 {fault}
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 init_{name}:
 lea method_{name}{add}(%rip),%rax
 mov %rax,{field}
@@ -1608,8 +1174,7 @@ ret
         )
         .unwrap();
     }
-    fs::write(dir.join("leafcb.s"), asm).unwrap();
-    let image = assembly_image(dir, "leafcb");
+    let image = assemble("leafcb", asm);
     let a = Analyzer::new(&image).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, ok) in cases {
@@ -1619,16 +1184,8 @@ ret
             .unwrap()
             .range
             .end_rva;
-        let mut trace = vec![];
-        let result = compiler.compile_traced(at, |s, e| trace.push((s, format!("{e:#}"))));
-        if !ok {
-            assert!(result.is_err(), "{name} {trace:?}");
+        let Some(body) = fixed_case(&compiler, at, name, ok) else {
             continue;
-        }
-        let CompiledRange::Fixed(body) =
-            result.unwrap_or_else(|e| panic!("{name} {e:#} {trace:?}"))
-        else {
-            panic!("expected paired callback")
         };
         assert!(
             body.paired_reads
@@ -1645,23 +1202,16 @@ ret
 
 #[test]
 fn probed_spills_require_completed_allocation_before_the_paired_call() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#".text
-.globl consume
-.seh_proc consume
-consume:
+seh_func consume
 mov $40,%eax
 call ___chkstk_ms
 sub.s %rax,%rsp
 .seh_stackalloc 40
 .seh_endprologue
 call *%r9
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#,
     );
     let cases = [
@@ -1674,12 +1224,9 @@ ret
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 mov %rbx,16(%rsp)
-push %rdi
-.seh_pushreg %rdi
+seh_push rdi
 mov $64,%eax
 call ___chkstk_ms
 1:
@@ -1699,19 +1246,16 @@ mov 88(%rsp),%rbx
 mov %eax,(%rdi)
 add $64,%rsp
 pop %rdi
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.join("probe_spill.s"), asm).unwrap();
-    let image = assembly_image(dir, "probe_spill");
+    let image = assemble("probe_spill", asm);
     let a = Analyzer::new(&image).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, _, ok) in cases {
         let pc = entry(&a, name);
-        let mut trace = Vec::new();
-        let result = compiler.compile_traced(pc, |stage, e| trace.push((stage, format!("{e:#}"))));
+        let (result, trace) = verification::traced(&compiler, pc);
         assert_eq!(result.is_ok(), ok, "{name} {trace:?}");
         if ok {
             let CompiledRange::Fixed(body) = result.unwrap() else {
@@ -1737,9 +1281,6 @@ ret
 
 #[test]
 fn home_relays_require_an_intact_frame() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm =
         String::from(".text\n.seh_proc helper\nhelper:\n.seh_endprologue\nret\n.seh_endproc\n");
     let cases = [
@@ -1807,8 +1348,7 @@ ret
         )
         .unwrap();
     }
-    fs::write(dir.join("relay.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "relay");
+    let bytes = assemble("relay", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, ok) in cases {
@@ -1820,16 +1360,8 @@ ret
             .map(|r| r.range.begin_rva)
             .find(|&r| r > owner)
             .unwrap();
-        let mut trace = vec![];
-        let result = compiler.compile_traced(at, |s, e| trace.push((s, format!("{e:#}"))));
-        if !ok {
-            assert!(result.is_err(), "{name} {trace:?}");
+        let Some(body) = fixed_case(&compiler, at, name, ok) else {
             continue;
-        }
-        let CompiledRange::Fixed(body) =
-            result.unwrap_or_else(|e| panic!("{name} {e:#} {trace:?}"))
-        else {
-            panic!("{name}")
         };
         assert!(body.input_contract.is_none());
         assert!(
@@ -1840,59 +1372,33 @@ ret
 
 #[test]
 fn probed_pointer_calls_need_the_completed_frame() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#".text
-.seh_proc read_local
-read_local:
-.seh_endprologue
+seh_func read_local, 0, local=1
 mov (%rcx),%eax
-ret
-.seh_endproc
-.seh_proc relay_local
-relay_local:
-.seh_endprologue
+seh_return
+seh_func relay_local, 0, local=1
 mov %rcx,(%rdx)
-ret
-.seh_endproc
+seh_return
 "#,
     );
-    let cases = [
-        ("read_after_probe", "read_local", 64, 48, "", true),
-        ("relay_after_probe", "relay_local", 64, 48, "", true),
-        ("bad_probe_extent", "read_local", 72, 48, "", false),
-        ("read_return_pc", "read_local", 64, 72, "", false),
-        ("relay_return_pc", "relay_local", 64, 72, "", false),
-        ("straddles_save", "read_local", 64, 62, "", false),
-        (
-            "late_bad_read",
-            "read_local",
-            64,
-            48,
-            "lea 62(%rsp),%rcx\ncall read_local",
-            false,
-        ),
-        (
-            "repeat_sub",
-            "read_local",
-            64,
-            48,
-            "test %eax,%eax\njnz 1b",
-            false,
-        ),
-    ];
+    let cases = asm_cases! {
+        read_after_probe => ("read_local", 64, 48, "", true),
+        relay_after_probe => ("relay_local", 64, 48, "", true),
+        bad_probe_extent => ("read_local", 72, 48, "", false),
+        read_return_pc => ("read_local", 64, 72, "", false),
+        relay_return_pc => ("relay_local", 64, 72, "", false),
+        straddles_save => ("read_local", 64, 62, "", false),
+        late_bad_read => ("read_local", 64, 48, "lea 62(%rsp),%rcx\ncall read_local", false),
+        repeat_sub => ("read_local", 64, 48, "test %eax,%eax\njnz 1b", false),
+    };
     for (name, helper, allocation, slot, edge, _) in cases {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 mov %rbx,16(%rsp)
-push %rdi
-.seh_pushreg %rdi
+seh_push rdi
 mov $64,%eax
 call ___chkstk_ms
 1:
@@ -1908,19 +1414,16 @@ mov 88(%rsp),%rbx
 mov %eax,(%rdi)
 add $64,%rsp
 pop %rdi
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.join("probe_pointer.s"), asm).unwrap();
-    let image = assembly_image(dir, "probe_pointer");
+    let image = assemble("probe_pointer", asm);
     let a = Analyzer::new(&image).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, _, _, ok) in cases {
         let pc = entry(&a, name);
-        let mut trace = Vec::new();
-        let result = compiler.compile_traced(pc, |stage, e| trace.push((stage, format!("{e:#}"))));
+        let (result, trace) = verification::traced(&compiler, pc);
         assert_eq!(result.is_ok(), ok, "{name} {trace:?}");
         if !ok {
             continue;
@@ -1949,34 +1452,23 @@ ret
 
 #[test]
 fn paired_incoming_addresses_require_whole_words_from_every_caller() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#".text
-.seh_proc observe
-observe:
-.seh_endprologue
+seh_func observe, 0, local=1
 mov %rcx,(%rdx)
-ret
-.seh_endproc
+seh_return
 "#,
     );
-    let cases = [
-        ("whole", 80, "mov %rcx,32(%rsp)", true),
-        ("partial", 80, "mov %ecx,32(%rsp)", false),
-        ("off_center", 81, "mov %rcx,32(%rsp)", false),
-        ("next_word", 88, "mov %rcx,32(%rsp)", false),
-        ("missing", 80, "nop", false),
-        ("past_mask", 176, "mov %rcx,32(%rsp)", false),
-        (
-            "spill_both",
-            80,
-            "mov %rcx,32(%rsp)\nmov %rcx,40(%rsp)",
-            true,
-        ),
-        ("spill_missing", 80, "mov %rcx,32(%rsp)", false),
-    ];
+    let cases = asm_cases! {
+        whole => (80, "mov %rcx,32(%rsp)", true),
+        partial => (80, "mov %ecx,32(%rsp)", false),
+        off_center => (81, "mov %rcx,32(%rsp)", false),
+        next_word => (88, "mov %rcx,32(%rsp)", false),
+        missing => (80, "nop", false),
+        past_mask => (176, "mov %rcx,32(%rsp)", false),
+        spill_both => (80, "mov %rcx,32(%rsp)\nmov %rcx,40(%rsp)", true),
+        spill_missing => (80, "mov %rcx,32(%rsp)", false),
+    };
     for (name, slot, write, _) in cases {
         let spill = if name.starts_with("spill_") {
             "lea 88(%rsp),%rax\nmov %rax,32(%rsp)"
@@ -1986,11 +1478,9 @@ ret
         writeln!(
             asm,
             r#"
-.seh_proc body_{name}
-body_{name}:
+seh_func body_{name}, local=1
 mov %rbx,16(%rsp)
-sub $40,%rsp
-.seh_stackalloc 40
+seh_alloc 40
 .seh_savereg %rbx,56
 .seh_endprologue
 mov %rdx,%rbx
@@ -1999,9 +1489,7 @@ lea {slot}(%rsp),%rcx
 call observe
 mov %eax,(%rbx)
 mov 56(%rsp),%rbx
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#
         )
         .unwrap();
@@ -2012,24 +1500,16 @@ ret
             writeln!(
                 asm,
                 r#"
-.globl {prefix}_{name}
-.seh_proc {prefix}_{name}
-{prefix}_{name}:
-sub $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func {prefix}_{name}, 56
 {init}
 call body_{name}
-add $56,%rsp
-ret
-.seh_endproc
+seh_return 56
 "#
             )
             .unwrap();
         }
     }
-    fs::write(dir.join("incoming_address.s"), asm).unwrap();
-    let image = assembly_image(dir, "incoming_address");
+    let image = assemble("incoming_address", asm);
     let a = Analyzer::new(&image).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, ok) in cases {
@@ -2040,8 +1520,7 @@ ret
             .instructions()
             .find_map(|l| l.instruction.direct_target())
             .unwrap() as u32;
-        let mut trace = vec![];
-        let result = compiler.compile_traced(pc, |stage, e| trace.push((stage, format!("{e:#}"))));
+        let (result, trace) = verification::traced(&compiler, pc);
         assert_eq!(result.is_ok(), ok, "{name} {trace:?}");
         if !ok {
             continue;
@@ -2068,71 +1547,42 @@ ret
 
 #[test]
 fn vex_packed_comparison_slots_preserve_nonvolatile_registers() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    let cases = [
-        (
-            "byte_mask",
+    let cases = asm_cases! {
+        byte_mask => (
             "vpxor %ymm2,%ymm2,%ymm2\nvpcmpeqb (%rdx),%ymm2,%ymm1\nvpor %ymm1,%ymm2,%ymm0\nvpand %ymm1,%ymm0,%ymm0\nvpmovmskb %ymm0,%eax",
             true,
         ),
-        (
-            "word_mask",
-            "vpcmpeqw %xmm9,%xmm1,%xmm0\nvpmovmskb %xmm0,%eax",
-            true,
-        ),
-        (
-            "saved",
-            "vpcmpeqb (%rdx),%ymm2,%ymm6\nvpmovmskb %ymm6,%eax",
-            true,
-        ),
-        ("lost_xmm", "vpcmpeqb (%rdx),%ymm2,%ymm7", false),
-        ("lost_gpr", "vpmovmskb %ymm0,%ebx", false),
-        ("clobber_rsp", "vpmovmskb %ymm0,%esp", false),
-        (
-            "stack_alias",
-            "lea 32(%rsp),%rdx\nvpcmpeqw (%rdx),%ymm2,%ymm1",
-            false,
-        ),
-    ];
+        word_mask => ("vpcmpeqw %xmm9,%xmm1,%xmm0\nvpmovmskb %xmm0,%eax", true),
+        saved => ("vpcmpeqb (%rdx),%ymm2,%ymm6\nvpmovmskb %ymm6,%eax", true),
+        lost_xmm => ("vpcmpeqb (%rdx),%ymm2,%ymm7", false),
+        lost_gpr => ("vpmovmskb %ymm0,%ebx", false),
+        clobber_rsp => ("vpmovmskb %ymm0,%esp", false),
+        stack_alias => ("lea 32(%rsp),%rdx\nvpcmpeqw (%rdx),%ymm2,%ymm1", false),
+    };
     for (name, body, _) in cases {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
-sub $56,%rsp
-.seh_stackalloc 56
+seh_func {name}, local=1
+seh_alloc 56
 vmovaps %xmm6,32(%rsp)
 .seh_savexmm xmm6,32
 .seh_endprologue
 {body}
 vmovaps 32(%rsp),%xmm6
 vzeroupper
-add $56,%rsp
-ret
-.seh_endproc"#
+seh_return 56"#
         )
         .unwrap();
     }
-    fs::write(dir.join("packed.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "packed");
+    let bytes = assemble("packed", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, ok) in cases {
         let at = entry(&a, name);
-        let mut trace = Vec::new();
-        let result = compiler.compile_traced(at, |stage, e| trace.push((stage, format!("{e:#}"))));
-        if !ok {
-            assert!(result.is_err(), "{name}");
+        let Some(body) = fixed_case(&compiler, at, name, ok) else {
             continue;
-        }
-        let CompiledRange::Fixed(body) =
-            result.unwrap_or_else(|e| panic!("{name}: {e:#} {trace:?}"))
-        else {
-            panic!("expected fixed SIMD slots");
         };
         body.ssa.verify().unwrap();
         let mut fragment = body.fragment;
@@ -2160,9 +1610,6 @@ ret
 
 #[test]
 fn frameless_packed_masks_keep_registers_and_external_reads_checked() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     for (name, body) in [
         (
@@ -2184,12 +1631,9 @@ fn frameless_packed_masks_keep_registers_and_external_reads_checked() {
     writeln!(
         asm,
         r#".globl vector_pair
-.seh_proc vector_pair
-vector_pair:
-push %rbp
-.seh_pushreg %rbp
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func vector_pair, local=1
+seh_push rbp
+seh_alloc 32
 lea 32(%rsp),%rbp
 and $-32,%rbp
 .seh_endprologue
@@ -2197,12 +1641,10 @@ vmovdqu (%rcx),%ymm0
 vpcmpeqb (%rdx),%ymm0,%ymm0
 add $32,%rsp
 pop %rbp
-ret
-.seh_endproc"#
+seh_return"#
     )
     .unwrap();
-    fs::write(dir.join("packed_leaf.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "packed_leaf");
+    let bytes = assemble("packed_leaf", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let mut trace = vec![];

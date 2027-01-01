@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixtures::local_block as block;
 use cfg::{EdgeKind, Resolution};
 use volcanica_x64::decode_typed;
 
@@ -54,49 +55,13 @@ fn scratch_and_frame_aliases_cannot_supply_output_addresses() {
     }
 }
 
-fn block(begin: u32, bytes: &[u8], edges: &[(EdgeKind, u32)]) -> cfg::Block {
-    let mut instructions = vec![];
-    let mut at = begin;
-    while at - begin < bytes.len() as u32 {
-        let instruction = decode_typed(&bytes[(at - begin) as usize..], at).unwrap();
-        let len = instruction.len;
-        instructions.push(cfg::Located {
-            rva: at,
-            instruction,
-        });
-        at += u32::from(len);
-    }
-    cfg::Block {
-        begin_rva: begin,
-        end_rva: at,
-        edges: edges
-            .iter()
-            .map(|&(kind, to)| cfg::Edge {
-                from_rva: instructions.last().unwrap().rva,
-                kind,
-                target_rva: Some(i64::from(to)),
-                resolution: Resolution::Block,
-                target_owner_rva: None,
-                slot_rva: None,
-            })
-            .collect(),
-        instructions,
-    }
-}
-
 #[test]
 fn output_walk_checks_both_paths_and_budget() {
-    let mut g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x100d,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-        blocks: vec![
+    let mut g = crate::fixtures::graph(
+        0x1000,
+        0x100d,
+        None,
+        vec![
             block(
                 0x1000,
                 &[0x48, 0x8b, 0x44, 0x24, 40, 0x74, 3],
@@ -105,7 +70,7 @@ fn output_walk_checks_both_paths_and_budget() {
             block(0x1007, &[0x89, 0x10, 0xc3], &[]),
             block(0x100a, &[0x89, 0x08, 0xc3], &[]),
         ],
-    };
+    );
     let check = |g: &cfg::Graph, mut n| bounded(g, &BTreeSet::from([40]), &mut n).is_some();
     assert!(check(&g, 9));
     assert!(!check(&g, 8));

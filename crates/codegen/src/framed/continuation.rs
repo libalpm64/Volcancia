@@ -29,11 +29,9 @@ fn active_interior(a: &Analyzer<'_>, owner: u32, target: u32, frame: &Frame) -> 
     };
     let mut predecessors = BTreeMap::<u32, Vec<u32>>::new();
     for b in &g.blocks {
-        for edge in &b.edges {
-            if edge.resolution == Resolution::Block && edge.kind != EdgeKind::Call {
-                let pc = u32::try_from(edge.target_rva.context("missing split edge")?)?;
-                predecessors.entry(pc).or_default().push(b.begin_rva);
-            }
+        for edge in b.local_edges() {
+            let pc = u32::try_from(edge.target_rva.context("missing split edge")?)?;
+            predecessors.entry(pc).or_default().push(b.begin_rva);
         }
     }
     let mut seen = BTreeSet::new();
@@ -43,9 +41,8 @@ fn active_interior(a: &Analyzer<'_>, owner: u32, target: u32, frame: &Frame) -> 
             continue;
         }
         let i = g
-            .blocks
-            .binary_search_by_key(&start, |b| b.begin_rva)
-            .map_err(|_| anyhow::anyhow!("lost split block"))?;
+            .block_index(start)
+            .ok_or_else(|| anyhow::anyhow!("lost split block"))?;
         for loc in g.blocks[i].instructions.iter().take_while(|l| l.rva < end) {
             let op = &loc.instruction;
             ensure!(

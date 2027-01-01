@@ -59,10 +59,7 @@ pub(super) fn evaluate(
             word.value |= u64::from(v) << bit;
         }
     };
-    set(
-        2,
-        (r.known & 255 == 255).then_some((r.value as u8).count_ones().is_multiple_of(2)),
-    );
+    set(2, r.parity());
     set(6, (r.value != 0 || r.known == full).then_some(r.value == 0));
     set(7, (r.known & sign != 0).then_some(r.value & sign != 0));
     if kind == FlagKind::Logic {
@@ -71,29 +68,20 @@ pub(super) fn evaluate(
         // AF is architecturally undefined for logical operations.
         return word;
     }
-    let ult = |x: Bits, y: Bits| {
-        if (x.value | (full & !x.known)) < y.value {
-            Some(true)
-        } else if x.value >= (y.value | (full & !y.known)) {
-            Some(false)
-        } else {
-            None
-        }
-    };
     let add = kind == FlagKind::Add;
     let carry = if add {
-        ult(f, a)
+        f.ult(a, full)
     } else if lhs == rhs {
         Some(false)
     } else {
-        ult(a, b)
+        a.ult(b, full)
     };
     let second = if first == result {
         Some(false)
     } else if add {
-        ult(r, f)
+        r.ult(f, full)
     } else {
-        ult(f, r)
+        f.ult(r, full)
     };
     set(
         0,
@@ -109,11 +97,7 @@ pub(super) fn evaluate(
             value: 0,
         }
     } else {
-        let known = a.known & b.known;
-        Bits {
-            value: (a.value ^ b.value) & known,
-            known,
-        }
+        a.xor(b, full)
     };
     set(
         4,

@@ -3,44 +3,23 @@
 use super::*;
 use crate::{cfg::Graph, ir::Count};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Rule {
-    OrAndSum,
-    PopcntSwap,
-    ByteSwapPair,
-    RotatePair,
-    InverseMultiply,
-    XorSelf,
-    OrSelf,
-    AndSelf,
-    AddZero,
-    MultiplyOne,
-    XorZero,
-    OrZero,
-    AndFull,
-    DoubleNot,
-    ExclusiveMoves,
+// Keep reporting order and the complete rule inventory in sync.
+macro_rules! rewrite_rules {
+    ($($name:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Rule { $($name),+ }
+        impl Rule {
+            pub const ALL: [Self; [$(Rule::$name),+].len()] = [$(Self::$name),+];
+        }
+    };
 }
-impl Rule {
-    pub const ALL: [Self; 15] = [
-        Self::OrAndSum,
-        Self::PopcntSwap,
-        Self::ByteSwapPair,
-        Self::RotatePair,
-        Self::InverseMultiply,
-        Self::XorSelf,
-        Self::OrSelf,
-        Self::AndSelf,
-        Self::AddZero,
-        Self::MultiplyOne,
-        Self::XorZero,
-        Self::OrZero,
-        Self::AndFull,
-        Self::DoubleNot,
-        Self::ExclusiveMoves,
-    ];
+rewrite_rules! {
+    OrAndSum, PopcntSwap, ByteSwapPair, RotatePair, InverseMultiply,
+    XorSelf, OrSelf, AndSelf, AddZero, MultiplyOne, XorZero, OrZero,
+    AndFull, DoubleNot, ExclusiveMoves,
 }
+
 #[derive(Debug, Default, Serialize)]
 pub struct RuleCounts {
     pub fires: usize,
@@ -372,9 +351,7 @@ impl Function {
                     let mut aliases = HashMap::new();
                     for d in &mut b.definitions {
                         let resolve = |v: Value| aliases.get(&v).copied().unwrap_or(v);
-                        let sensitive = matches!(d.op,Op::Binary{kind:Binary::Eq|Binary::Ult|Binary::Sub|Binary::Xor,lhs,rhs}
-                            if lhs!=rhs && resolve(lhs)==resolve(rhs));
-                        if !sensitive {
+                        if merged_operands(d.op, resolve).is_none() {
                             d.op.operands(|v| *v = resolve(*v));
                         }
                         if let Some((k, op)) = rule(d, &ops)

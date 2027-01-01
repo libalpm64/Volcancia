@@ -10,6 +10,21 @@ fn replayed_branch(edge: &cfg::Edge, pc: u32, kind: EdgeKind, target: u32) -> bo
         && edge.target_rva == Some(i64::from(target))
 }
 
+fn matches_row(g: &cfg::Graph, row: RuntimeFunction) -> bool {
+    g.origin == cfg::Origin::Runtime
+        && g.range.begin_rva == row.begin_rva
+        && g.range.end_rva == row.end_rva
+        && g.exception.is_none()
+        && g.issues.is_empty()
+}
+
+fn call_edges(g: &cfg::Graph) -> BTreeSet<(u32, Option<i64>)> {
+    g.edges()
+        .filter(|e| e.kind == EdgeKind::Call)
+        .map(|e| (e.from_rva, e.target_rva))
+        .collect()
+}
+
 fn direct_sites_match(
     calls: &BTreeSet<(u32, Option<i64>)>,
     owner: u32,
@@ -280,7 +295,7 @@ fn verify_adjustments(
         }
     }
     for e in g.edges() {
-        let Some(dest) = e.target_rva.and_then(|t| u32::try_from(t).ok()) else {
+        let Some(dest) = e.target_u32() else {
             continue;
         };
         // A back edge across any subtraction could accumulate allocations.
@@ -614,12 +629,7 @@ fn replay_handler(
         None
     };
     let continuation = |e: &cfg::Edge| {
-        probe.is_some_and(|p| {
-            e.kind == EdgeKind::Continuation
-                && e.from_rva == p.call
-                && e.resolution == Resolution::Block
-                && e.target_rva == Some(i64::from(p.subtract))
-        })
+        probe.is_some_and(|p| replayed_branch(e, p.call, EdgeKind::Continuation, p.subtract))
     };
     if g.origin != cfg::Origin::Runtime
         || !g.issues.is_empty()
@@ -632,7 +642,7 @@ fn replay_handler(
         || (probe.is_some() && !g.edges().any(continuation))
         || pads
             .iter()
-            .any(|pc| *pc < start || g.blocks.binary_search_by_key(pc, |b| b.begin_rva).is_err())
+            .any(|pc| *pc < start || g.block_index(*pc).is_none())
         || g.edges().any(|e| {
             (e.kind != EdgeKind::Call && e.resolution == Resolution::Indirect)
                 || (!continuation(e)
@@ -643,21 +653,31 @@ fn replay_handler(
         return None;
     }
     let entries = landings::Entries { handler, pads };
-    let (capacity, sites) = if let Some(c) = cookie {
+    let (limit, replay) = if let Some(c) = cookie {
         let frame = joined::checked_cookie_frame(a, g, u, probe, row, c).ok()?;
-        let (n, sites) = outgoing_in_frame(g, Some(&entries), frame, start).ok()?;
-        (n.min(c.slot), sites)
+        (c.slot, outgoing_in_frame(g, Some(&entries), frame, start))
     } else {
-        outgoing_sites(a, g, Some(&entries), false).ok()?
+        (u32::MAX, outgoing_sites(a, g, Some(&entries), false))
     };
-    Some(ReplayedCaller {
-        handler: Some(handler),
-        capacity,
-        sites,
-    })
+    ReplayedCaller::from_replay(Some(handler), limit, replay)
 }
 
 impl ReplayedCaller {
+    // An outgoing replay can establish fewer bytes than the physical frame.
+    // Never credit the callee with reserved slots or a child's saved registers.
+    fn from_replay(
+        handler: Option<u32>,
+        limit: u32,
+        replay: Result<(u32, CallStates)>,
+    ) -> Option<Self> {
+        let (capacity, sites) = replay.ok()?;
+        Some(Self {
+            handler,
+            capacity: capacity.min(limit),
+            sites,
+        })
+    }
+
     // Newly found calls must satisfy the complete byte mask. Never
     // satisfy them with conditional reads or publish a partial list.
     fn switch_evidence(
@@ -995,9 +1015,7 @@ impl CallerIndex<'_, '_> {
         widths: &BTreeMap<u32, &[u8]>,
         index: Option<&RangeCompiler<'_, '_>>,
     ) -> Result<(Option<Independent>, Option<StackContract>)> {
-        let compile = |a: &Analyzer<'_>, at, n| {
-            independent::compile_indexed(a, at, n, true, true, Evidence::default(), index)
-        };
+        let compile = |a: &Analyzer<'_>, at, n| compile_inputs(a, at, n, None, index);
         let (body, mut contract) = self.attempt(entry, compile)?;
         if let Some(c) = &mut contract
             && c.blocker == Some("alternate incoming transfer")
@@ -1206,30 +1224,15 @@ impl CallerIndex<'_, '_> {
             if s.blocker != Some("unverified caller frame") {
                 continue;
             }
-            let Some(frame) = frames
-                .entry(s.caller_rva)
-                .or_insert_with(|| {
-                    self.cleanup_sites(s.caller_rva)
-                        .or_else(|| self.rbp_cookie_sites(s.caller_rva, entry))
-                        .or_else(|| {
-                            self.inherited_sites(index, s.caller_rva, entry, mask, &mut extra)
-                        })
-                        .or_else(|| self.slot_sites(index, s.caller_rva, entry))
-                        .or_else(|| self.dispatch_sites(index, s.caller_rva, entry))
-                        .or_else(|| self.static_c_sites(index, s.caller_rva, entry))
-                        .or_else(|| self.handler_sites(s.caller_rva, entry))
-                        .or_else(|| {
-                            fixed_setup
-                                .then(|| {
-                                    self.fixed_setup_sites(s.caller_rva, entry)
-                                        .or_else(|| self.probed_sites(s.caller_rva, entry))
-                                })
-                                .flatten()
-                        })
-                        .or_else(|| self.delayed_sites(index, s.caller_rva, entry))
-                })
-                .as_ref()
-            else {
+            let owner = s.caller_rva;
+            let frame = frames.entry(owner).or_insert_with(|| {
+                self.cleanup_sites(owner)
+                    .or_else(|| self.rbp_cookie_sites(owner, entry))
+                    .or_else(|| self.inherited_sites(index, owner, entry, mask, &mut extra))
+                    .or_else(|| self.single_row_sites(index, owner, entry, fixed_setup))
+                    .or_else(|| self.delayed_sites(index, owner, entry))
+            });
+            let Some(frame) = frame.as_ref() else {
                 return c;
             };
             if !frame.covers_site(s.site_rva, c.minimum_slots, 0) {
@@ -1328,22 +1331,68 @@ impl CallerIndex<'_, '_> {
         })
     }
 
+    fn nonresuming_graph(&self, row: RuntimeFunction) -> Option<cfg::Graph> {
+        let (g, resumes) = self.image.runtime_graph_with_resumes(&[row]).ok()?;
+        resumes.is_empty().then_some(g)
+    }
+
+    fn child_of(&self, row: RuntimeFunction) -> Option<RuntimeFunction> {
+        let child = self.image.map().lookup(row.end_rva)?;
+        (child.unwind.as_ref()?.chain == Some(row)).then_some(child.range)
+    }
+
+    fn check_calls(&self, g: &cfg::Graph, owner: u32, callee: u32) -> Option<()> {
+        direct_sites_match(&call_edges(g), owner, callee, self.sites.get(&callee)?).then_some(())
+    }
+
+    // Only these replays require an unchained row with an external callee.
+    // A fixed setup may cover a relayed entry. All other cases require a
+    // direct target. Keep the fallback order and the child-row check local.
+    fn single_row_sites(
+        &self,
+        index: &RangeCompiler<'_, '_>,
+        owner: u32,
+        callee: u32,
+        fixed_setup: bool,
+    ) -> Option<ReplayedCaller> {
+        let caller = self.image.map().lookup(owner)?;
+        let row = caller.range;
+        let u = caller.unwind.as_ref()?;
+        if owner != row.begin_rva || u.chain.is_some() || (owner..row.end_rva).contains(&callee) {
+            return None;
+        }
+        let direct = !self.relays.contains_key(&callee);
+        if direct {
+            let replay = self
+                .slot_sites(index, row, callee, u)
+                .or_else(|| self.dispatch_sites(index, row, callee, u))
+                .or_else(|| self.static_c_sites(index, row, callee, u))
+                .or_else(|| self.handler_sites(row, callee, u));
+            if replay.is_some() {
+                return replay;
+            }
+        }
+        if !fixed_setup || u.version != 1 || self.child_of(row).is_some() {
+            return None;
+        }
+        let fixed = self.fixed_setup_sites(row, callee, u);
+        if fixed.is_some() || !direct {
+            return fixed;
+        }
+        self.probed_sites(row, callee, u)
+    }
+
     // Slot decoding may complete a different arm of the caller. Replay
     // all paths, but never use it to add an incoming edge behind the index.
     fn slot_sites(
         &self,
         index: &RangeCompiler<'_, '_>,
-        owner: u32,
+        row: RuntimeFunction,
         callee: u32,
+        u: &UnwindInfo,
     ) -> Option<ReplayedCaller> {
-        let row = self.image.map().lookup(owner)?;
-        let u = row.unwind.as_ref()?;
-        if row.range.begin_rva != owner
-            || u.chain.is_some()
-            || u.handler_rva.is_some()
-            || (owner..row.range.end_rva).contains(&callee)
-            || self.relays.contains_key(&callee)
-        {
+        let owner = row.begin_rva;
+        if u.handler_rva.is_some() {
             return None;
         }
         let old = self.image.at(owner).ok()?;
@@ -1353,7 +1402,7 @@ impl CallerIndex<'_, '_> {
         let layout = index.structural_image().slot_layout(owner).ok()?;
         let g = layout.graph();
         if g.range.begin_rva != owner
-            || g.range.end_rva != row.range.end_rva
+            || g.range.end_rva != row.end_rva
             || g.exception.is_some()
             || !g.unvisited.is_empty()
             || g.edges()
@@ -1361,25 +1410,13 @@ impl CallerIndex<'_, '_> {
         {
             return None;
         }
-        let calls = |graph: &cfg::Graph| {
-            graph
-                .edges()
-                .filter(|e| e.kind == EdgeKind::Call)
-                .map(|e| (e.from_rva, e.target_rva))
-                .collect::<BTreeSet<_>>()
-        };
-        let current = calls(g);
-        if current != calls(&old)
+        let current = call_edges(g);
+        if current != call_edges(&old)
             || !direct_sites_match(&current, owner, callee, self.sites.get(&callee)?)
         {
             return None;
         }
-        let (capacity, sites) = analyze_outgoing(self.image, g, None, false).ok()?;
-        Some(ReplayedCaller {
-            handler: None,
-            capacity,
-            sites,
-        })
+        ReplayedCaller::from_replay(None, u32::MAX, analyze_outgoing(self.image, g, None, false))
     }
 
     // A regular v1 caller can finish its saves after ordinary branches
@@ -1410,13 +1447,9 @@ impl CallerIndex<'_, '_> {
         let start = owner.checked_add(alloc.end_offset.into())?;
         let single;
         let chain;
-        let child = self.image.map().lookup(row.end_rva).filter(|r| {
-            r.unwind
-                .as_ref()
-                .is_some_and(|next| next.chain == Some(row))
-        });
+        let child = self.child_of(row);
         let (g, limit) = if let Some(child) = child {
-            let (layout, limit) = index.chained_caller(child.range).ok()?;
+            let (layout, limit) = index.chained_caller(child).ok()?;
             if layout.has_switch_roots() {
                 return None;
             }
@@ -1450,14 +1483,7 @@ impl CallerIndex<'_, '_> {
         }
         // Looking at all rows also rejects extra calls to this callee
         // in a child that would require its own independent witness.
-        let calls = g
-            .edges()
-            .filter(|e| e.kind == EdgeKind::Call)
-            .map(|e| (e.from_rva, e.target_rva))
-            .collect();
-        if !direct_sites_match(&calls, owner, callee, self.sites.get(&callee)?) {
-            return None;
-        }
+        self.check_calls(g, owner, callee)?;
         // Validate every delayed save, then replay from the physical SUB
         // so an intervening call consumes any earlier outgoing writes.
         let (frame, start) = if child.is_some() {
@@ -1467,12 +1493,7 @@ impl CallerIndex<'_, '_> {
             frame.check_fixed_record(u, None).ok()?;
             (frame, start)
         };
-        let (capacity, sites) = outgoing_in_frame(g, None, frame, start).ok()?;
-        Some(ReplayedCaller {
-            handler: None,
-            capacity: capacity.min(limit),
-            sites,
-        })
+        ReplayedCaller::from_replay(None, limit, outgoing_in_frame(g, None, frame, start))
     }
 
     fn inherited_sites(
@@ -1487,27 +1508,22 @@ impl CallerIndex<'_, '_> {
         if caller.range.begin_rva != owner {
             return None;
         }
+        let unwind = caller.unwind.as_ref()?;
         let chain;
         let single;
         let mut verified = None;
         let mut v2_layout = None;
-        let (g, limit) = if caller.unwind.as_ref()?.chain.is_some() {
+        let (g, limit) = if unwind.chain.is_some() {
             let (layout, limit) = index.chained_caller(caller.range).ok()?;
             chain = layout;
             verified = Some(&chain);
             (chain.graph(), limit)
-        } else if caller.unwind.as_ref()?.version == 2 {
-            if self
-                .image
-                .map()
-                .lookup(caller.range.end_rva)
-                .and_then(|r| r.unwind.as_ref())
-                .is_some_and(|next| next.chain == Some(caller.range))
-            {
+        } else if unwind.version == 2 {
+            if self.child_of(caller.range).is_some() {
                 return None;
             }
             let image = index.structural_image();
-            chain = if caller.unwind.as_ref()?.handler_rva.is_some() {
+            chain = if unwind.handler_rva.is_some() {
                 self.image.region_cookie_handler(caller.range).ok()?;
                 let (layout, resumes) = image.chained_layout(&[caller.range]).ok()?;
                 if !resumes.is_empty() {
@@ -1527,14 +1543,7 @@ impl CallerIndex<'_, '_> {
             (chain.graph(), u32::MAX)
         } else {
             self.image.cookie_handler(caller.range).ok()?;
-            let (graph, resumes) = self
-                .image
-                .runtime_graph_with_resumes(&[caller.range])
-                .ok()?;
-            if !resumes.is_empty() {
-                return None;
-            }
-            single = graph;
+            single = self.nonresuming_graph(caller.range)?;
             (&single, u32::MAX)
         };
         let root = g.range.begin_rva;
@@ -1593,9 +1602,7 @@ impl CallerIndex<'_, '_> {
         let u = primary.unwind.as_ref()?;
         let mut prefix = u.clone();
         let mut capacity = limit;
-        let probe = caller
-            .unwind
-            .as_ref()?
+        let probe = unwind
             .chain
             .and_then(|_| joined::region_probe(self.image, g));
         let mut cookie_frame = None;
@@ -1620,11 +1627,7 @@ impl CallerIndex<'_, '_> {
             let delayed = if cookie_frame.is_none() && g.blocks.get(1)?.end_rva < start {
                 let frame = homes::split_region(g, u, Some(probe)).ok()?;
                 frame.check_fixed_record(u, None).ok()?;
-                let alloc = u
-                    .codes
-                    .iter()
-                    .find(|op| matches!(op.op, Operation::Allocate { .. }))?;
-                let body = root.checked_add(alloc.end_offset.into())?;
+                let body = outgoing::allocation_end(root, u)?;
                 if body > g.blocks.get(1)?.end_rva || body >= start || frame.frame_pointer.is_some()
                 {
                     return None;
@@ -1637,8 +1640,7 @@ impl CallerIndex<'_, '_> {
             if start > primary.range.end_rva
                 || probe.subtract >= start
                 || g.edges().any(|e| {
-                    e.kind != EdgeKind::Call
-                        && e.resolution == Resolution::Block
+                    e.is_local_successor()
                         && e.target_rva.is_none_or(|to| {
                             to < i64::from(start)
                                 && !replayed_branch(
@@ -1673,7 +1675,7 @@ impl CallerIndex<'_, '_> {
         } else {
             // Only a validated chain has complete cross-row control flow
             // and a limit accounting for every child's nonvolatile saves.
-            caller.unwind.as_ref()?.chain?;
+            unwind.chain?;
             // New predecessors can invalidate register bindings. Check
             // the direct transfers before replaying this child.
             indexed_calls()?;
@@ -1692,12 +1694,11 @@ impl CallerIndex<'_, '_> {
                 }
             }
         }
-        let (bytes, sites) = outgoing_in_frame(g, None, frame, start).ok()?;
-        let replayed = ReplayedCaller {
-            handler: u.handler_rva,
-            capacity: bytes.min(capacity),
-            sites,
-        };
+        let replayed = ReplayedCaller::from_replay(
+            u.handler_rva,
+            capacity,
+            outgoing_in_frame(g, None, frame, start),
+        )?;
         if !added.is_empty() {
             extra.extend(replayed.switch_evidence(owner, added, required)?);
         }
@@ -1712,11 +1713,7 @@ impl CallerIndex<'_, '_> {
         let (u, c) = self.image.rbp_cookie_caller(row).ok()?;
         let g = self.image.at(owner).ok()?;
         let start = owner.checked_add(u.prologue_size.into())?;
-        if g.origin != cfg::Origin::Runtime
-            || g.range.begin_rva != owner
-            || g.range.end_rva != row.end_rva
-            || g.exception.is_some()
-            || !g.issues.is_empty()
+        if !matches_row(&g, row)
             || !g.unvisited.is_empty()
             || g.edges().any(|e| {
                 (e.kind != EdgeKind::Call && e.resolution == Resolution::Indirect)
@@ -1726,14 +1723,7 @@ impl CallerIndex<'_, '_> {
         {
             return None;
         }
-        let calls = g
-            .edges()
-            .filter(|e| e.kind == EdgeKind::Call)
-            .map(|e| (e.from_rva, e.target_rva))
-            .collect();
-        if !direct_sites_match(&calls, owner, callee, self.sites.get(&callee)?) {
-            return None;
-        }
+        self.check_calls(&g, owner, callee)?;
         let first = g.blocks.first()?;
         if first.begin_rva != owner || first.end_rva < start {
             return None;
@@ -1745,31 +1735,21 @@ impl CallerIndex<'_, '_> {
         } else {
             c.slot
         };
-        let (capacity, sites) =
-            replay_outgoing(&g, None, frame, start, adjustment.as_ref()).ok()?;
-        Some(ReplayedCaller {
-            handler: Some(c.handler_rva),
-            capacity: capacity.min(limit),
-            sites,
-        })
+        ReplayedCaller::from_replay(
+            Some(c.handler_rva),
+            limit,
+            replay_outgoing(&g, None, frame, start, adjustment.as_ref()),
+        )
     }
 
     fn dispatch_sites(
         &self,
         index: &RangeCompiler<'_, '_>,
-        owner: u32,
+        row: RuntimeFunction,
         callee: u32,
+        u: &UnwindInfo,
     ) -> Option<ReplayedCaller> {
-        let caller = self.image.map().lookup(owner)?;
-        let row = caller.range;
-        let u = caller.unwind.as_ref()?;
-        if u.chain.is_some() || !u.termination_handler || u.handler_rva.is_none() {
-            return None;
-        }
-        if row.begin_rva != owner
-            || (owner..row.end_rva).contains(&callee)
-            || self.relays.contains_key(&callee)
-        {
+        if !u.termination_handler || u.handler_rva.is_none() {
             return None;
         }
         let (g, proof) = index.structural_image().cleanup_caller_graph(row).ok()?;
@@ -1780,25 +1760,18 @@ impl CallerIndex<'_, '_> {
         {
             return None;
         }
-        let calls = g
-            .edges()
-            .filter(|e| e.kind == EdgeKind::Call)
-            .map(|e| (e.from_rva, e.target_rva))
-            .collect();
-        if !direct_sites_match(&calls, owner, callee, self.sites.get(&callee)?) {
-            return None;
-        }
+        self.check_calls(&g, row.begin_rva, callee)?;
         let handler = proof.handler_rva;
         let entries = landings::Entries {
             handler,
             pads: BTreeSet::new(),
         };
-        let (capacity, sites) = outgoing_sites(self.image, &g, Some(&entries), true).ok()?;
-        Some(ReplayedCaller {
-            handler: Some(handler),
-            capacity: capacity.min(proof.fh3.as_ref().map_or(u32::MAX, |m| m.unwind_slot())),
-            sites,
-        })
+        let limit = proof.fh3.as_ref().map_or(u32::MAX, |m| m.unwind_slot());
+        ReplayedCaller::from_replay(
+            Some(handler),
+            limit,
+            outgoing_sites(self.image, &g, Some(&entries), true),
+        )
     }
 
     // A locally linked C personality lacks an import binding. Reuse the
@@ -1807,17 +1780,12 @@ impl CallerIndex<'_, '_> {
     fn static_c_sites(
         &self,
         index: &RangeCompiler<'_, '_>,
-        owner: u32,
+        row: RuntimeFunction,
         callee: u32,
+        u: &UnwindInfo,
     ) -> Option<ReplayedCaller> {
-        let caller = self.image.map().lookup(owner)?;
-        let u = caller.unwind.as_ref()?;
-        if caller.range.begin_rva != owner
-            || u.chain.is_some()
-            || !u.termination_handler
-            || (owner..caller.range.end_rva).contains(&callee)
-            || self.relays.contains_key(&callee)
-        {
+        let owner = row.begin_rva;
+        if !u.termination_handler {
             return None;
         }
         let layout = index.structural_image().static_c_layout(owner).ok()?;
@@ -1841,48 +1809,37 @@ impl CallerIndex<'_, '_> {
         {
             return None;
         }
-        let calls = g
-            .edges()
-            .filter(|e| e.kind == EdgeKind::Call)
-            .map(|e| (e.from_rva, e.target_rva))
-            .collect();
-        if !direct_sites_match(&calls, owner, callee, self.sites.get(&callee)?) {
-            return None;
-        }
+        self.check_calls(g, owner, callee)?;
         let entries = landings::Entries {
             handler,
             pads: BTreeSet::new(),
         };
-        let (capacity, sites) = analyze_outgoing(self.image, g, Some(&entries), false).ok()?;
-        Some(ReplayedCaller {
-            handler: Some(handler),
-            capacity,
-            sites,
-        })
+        ReplayedCaller::from_replay(
+            Some(handler),
+            u32::MAX,
+            analyze_outgoing(self.image, g, Some(&entries), false),
+        )
     }
 
     // A verified probe splits the prologue. A verified FH4 catch adds
     // independent roots to the body. In either case replay only the original
     // direct sites, with an empty outgoing mask on every exceptional entry.
-    fn handler_sites(&self, owner: u32, callee: u32) -> Option<ReplayedCaller> {
-        let caller = self.image.map().lookup(owner)?;
-        let row = caller.range;
-        let u = caller.unwind.as_ref()?;
-        if owner != row.begin_rva
-            || u.version != 1
-            || u.chain.is_some()
-            || u.handler_rva.is_none()
-            || self.relays.contains_key(&callee)
-            || (owner..row.end_rva).contains(&callee)
-        {
+    fn handler_sites(
+        &self,
+        row: RuntimeFunction,
+        callee: u32,
+        u: &UnwindInfo,
+    ) -> Option<ReplayedCaller> {
+        let owner = row.begin_rva;
+        if u.version != 1 || u.handler_rva.is_none() {
             return None;
         }
-        let (g, resumes, pads, cookie) = if let Ok(c) = self.image.cookie_handler(row) {
-            let (g, resumes) = self.image.runtime_graph_with_resumes(&[row]).ok()?;
-            (g, resumes, BTreeSet::new(), Some(c))
+        let (g, pads, cookie) = if let Ok(c) = self.image.cookie_handler(row) {
+            (self.nonresuming_graph(row)?, BTreeSet::new(), Some(c))
         } else {
             let (g, resumes, proof) = self.image.relative_eh_graph(row).ok()?;
-            if proof.fh3.is_some()
+            if !resumes.is_empty()
+                || proof.fh3.is_some()
                 || proof.scopes.contributions.len() != 1
                 || proof.scopes.continuations.is_empty()
                 || proof.scopes.continuations.len() > 4096
@@ -1890,19 +1847,14 @@ impl CallerIndex<'_, '_> {
             {
                 return None;
             }
-            (g, resumes, proof.scopes.continuations, proof.cookie)
+            (g, proof.scopes.continuations, proof.cookie)
         };
-        if !resumes.is_empty() || g.range.begin_rva != owner || g.range.end_rva != row.end_rva {
+        if g.range.begin_rva != owner || g.range.end_rva != row.end_rva {
             return None;
         }
-        let calls = g
-            .edges()
-            .filter(|e| e.kind == EdgeKind::Call)
-            .map(|e| (e.from_rva, e.target_rva))
-            .collect();
-        if !direct_sites_match(&calls, owner, callee, self.sites.get(&callee)?)
-            || g.edges()
-                .any(|e| e.kind != EdgeKind::Call && e.target_rva == Some(i64::from(callee)))
+        self.check_calls(&g, owner, callee)?;
+        if g.edges()
+            .any(|e| e.kind != EdgeKind::Call && e.target_rva == Some(i64::from(callee)))
         {
             return None;
         }
@@ -1912,22 +1864,14 @@ impl CallerIndex<'_, '_> {
     // A caller remains at its original address. Reuse the fixed verifier's
     // physical setup proofs only on a closed single-row graph. No prologue
     // store is outgoing evidence, even if it aliases an argument slot.
-    fn fixed_setup_sites(&self, owner: u32, callee: u32) -> Option<ReplayedCaller> {
-        let caller = self.image.map().lookup(owner)?;
-        let row = caller.range;
-        let u = caller.unwind.as_ref()?;
-        if row.begin_rva != owner
-            || (owner..row.end_rva).contains(&callee)
-            || u.version != 1
-            || u.chain.is_some()
-            || u.frame_register.is_some()
-            || self
-                .image
-                .map()
-                .lookup(row.end_rva)
-                .and_then(|r| r.unwind.as_ref())
-                .is_some_and(|next| next.chain == Some(row))
-        {
+    fn fixed_setup_sites(
+        &self,
+        row: RuntimeFunction,
+        callee: u32,
+        u: &UnwindInfo,
+    ) -> Option<ReplayedCaller> {
+        let owner = row.begin_rva;
+        if u.frame_register.is_some() {
             return None;
         }
         let start = owner.checked_add(u.prologue_size.into())?;
@@ -1946,26 +1890,15 @@ impl CallerIndex<'_, '_> {
             (self.image.at(owner).ok()?, None)
         };
         let first = g.blocks.first()?;
-        if g.origin != cfg::Origin::Runtime
-            || g.range.begin_rva != owner
-            || g.range.end_rva != row.end_rva
+        if !matches_row(&g, row)
             || first.begin_rva != owner
-            || !g.issues.is_empty()
             || !g.unvisited.is_empty()
-            || g.exception.is_some()
             || g.edges()
                 .any(|e| e.kind != EdgeKind::Call && e.resolution != Resolution::Block)
         {
             return None;
         }
-        let calls = g
-            .edges()
-            .filter(|e| e.kind == EdgeKind::Call)
-            .map(|e| (e.from_rva, e.target_rva))
-            .collect();
-        if !direct_sites_match(&calls, owner, callee, self.sites.get(&callee)?) {
-            return None;
-        }
+        self.check_calls(&g, owner, callee)?;
         let mut reserved = u32::MAX;
         let frame = if first.end_rva < start {
             // Only a proven bare return may bypass the allocation.
@@ -2009,58 +1942,26 @@ impl CallerIndex<'_, '_> {
                 homes::scalar_setup(&g, u, None)?
             }
         };
-        let (capacity, sites) = replay_outgoing_with(
-            &g,
-            None,
-            frame,
-            start,
-            None,
-            outgoing::State::step_constants,
-        )
-        .ok()?;
-        Some(ReplayedCaller {
-            handler: u.handler_rva,
-            capacity: capacity.min(reserved),
-            sites,
-        })
+        ReplayedCaller::from_replay(u.handler_rva, reserved, replay_constants(&g, frame, start))
     }
 
     // An ordinary caller can have the same split setup as a chained
     // caller. Replay the physical frame starting just after subtraction.
     // Never carry a write through the probe or across an intervening call.
-    fn probed_sites(&self, owner: u32, callee: u32) -> Option<ReplayedCaller> {
-        let rec = self.image.map().lookup(owner)?;
-        let row = rec.range;
-        let u = rec.unwind.as_ref()?;
-        if row.begin_rva != owner
-            || u.version != 1
-            || u.chain.is_some()
-            || self.relays.contains_key(&callee)
-            || (owner..row.end_rva).contains(&callee)
-            || self
-                .image
-                .map()
-                .lookup(row.end_rva)
-                .and_then(|r| r.unwind.as_ref())
-                .is_some_and(|next| next.chain == Some(row))
-        {
-            return None;
-        }
+    fn probed_sites(
+        &self,
+        row: RuntimeFunction,
+        callee: u32,
+        u: &UnwindInfo,
+    ) -> Option<ReplayedCaller> {
+        let owner = row.begin_rva;
         let (g, cookie) = if u.handler_rva.is_some() {
             let c = self.image.region_cookie_handler(row).ok()?;
-            let (g, resumes) = self.image.runtime_graph_with_resumes(&[row]).ok()?;
-            if !resumes.is_empty() {
-                return None;
-            }
-            (g, Some(c))
+            (self.nonresuming_graph(row)?, Some(c))
         } else {
             (self.image.at(owner).ok()?, None)
         };
-        if g.origin != cfg::Origin::Runtime
-            || g.range.begin_rva != owner
-            || g.range.end_rva != row.end_rva
-            || g.exception.is_some()
-            || !g.issues.is_empty()
+        if !matches_row(&g, row)
             || (!g.unvisited.is_empty()
                 && self.image.preserved_gap_bytes(&g).ok()? != g.unvisited_bytes())
         {
@@ -2129,14 +2030,7 @@ impl CallerIndex<'_, '_> {
         {
             return None;
         }
-        let calls = g
-            .edges()
-            .filter(|e| e.kind == EdgeKind::Call)
-            .map(|e| (e.from_rva, e.target_rva))
-            .collect();
-        if !direct_sites_match(&calls, owner, callee, self.sites.get(&callee)?) {
-            return None;
-        }
+        self.check_calls(&g, owner, callee)?;
         let mut limit = u32::MAX;
         let frame = if let Some(c) = cookie {
             limit = c.slot;
@@ -2148,14 +2042,7 @@ impl CallerIndex<'_, '_> {
             f.check_fixed_record(u, None).ok()?;
             f
         };
-        let (capacity, sites) =
-            replay_outgoing_with(&g, None, frame, body, None, outgoing::State::step_constants)
-                .ok()?;
-        Some(ReplayedCaller {
-            handler: u.handler_rva,
-            capacity: capacity.min(limit),
-            sites,
-        })
+        ReplayedCaller::from_replay(u.handler_rva, limit, replay_constants(&g, frame, body))
     }
 
     fn cleanup_sites(&self, owner: u32) -> Option<ReplayedCaller> {
@@ -2165,10 +2052,7 @@ impl CallerIndex<'_, '_> {
             return None;
         }
         let (g, handler, reserved, setup) = if let Ok(cookie) = self.image.cookie_handler(row) {
-            let (g, resumes) = self.image.runtime_graph_with_resumes(&[row]).ok()?;
-            if !resumes.is_empty() {
-                return None;
-            }
+            let g = self.nonresuming_graph(row)?;
             let setup = caller.unwind.as_ref().and_then(|u| {
                 let start = owner.checked_add(u.prologue_size.into())?;
                 if u.version != 1
@@ -2238,16 +2122,12 @@ impl CallerIndex<'_, '_> {
             handler,
             pads: BTreeSet::new(),
         };
-        let (capacity, sites) = if let Some((frame, start)) = setup {
-            outgoing_in_frame(&g, Some(&entries), frame, start).ok()?
+        let replay = if let Some((frame, start)) = setup {
+            outgoing_in_frame(&g, Some(&entries), frame, start)
         } else {
-            outgoing_sites(self.image, &g, Some(&entries), false).ok()?
+            outgoing_sites(self.image, &g, Some(&entries), false)
         };
-        Some(ReplayedCaller {
-            handler: Some(handler),
-            capacity: capacity.min(reserved),
-            sites,
-        })
+        ReplayedCaller::from_replay(Some(handler), reserved, replay)
     }
 
     fn prove_incoming(

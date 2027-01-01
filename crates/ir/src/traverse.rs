@@ -80,140 +80,53 @@ impl Op {
     /// Visit operand IDs in expression order. A pass that changes IDs must
     /// preserve types and dominance and reverify the enclosing function.
     pub fn operands(&mut self, mut visit: impl FnMut(&mut Value)) {
-        match self {
-            Self::Divide {
-                high, low, divisor, ..
-            } => {
-                visit(high);
-                visit(low);
-                visit(divisor);
-            }
-            Self::FlagBundle {
-                lhs,
-                rhs,
-                first,
-                result,
-                ..
-            } => {
-                visit(lhs);
-                visit(rhs);
-                visit(first);
-                visit(result);
-            }
-            Self::MaskedBytes {
-                address,
-                data,
-                fallback,
-                mask,
-                ..
-            } => {
-                if let Some(v) = address {
-                    visit(v)
+        // Each row lists the local dependencies in visit order. Arrays and
+        // optional operands expand in place. Load.forwarded_from is evidence
+        // from another block, never an operand in the current block.
+        macro_rules! operands {
+            (@field $v:ident) => { visit($v) };
+            (@field $vs:ident: iter) => { $vs.iter_mut().for_each(&mut visit) };
+            ($($op:ident($($field:ident $(: $mode:ident)?),*)),* $(,)?) => {
+                match self {
+                    $(Self::$op { $($field,)* .. } => {
+                        $(operands!(@field $field $(: $mode)?);)*
+                    },)*
                 }
-                visit(data);
-                visit(fallback);
-                visit(mask);
-            }
-            Self::SimdLane { inputs, .. } => {
-                for v in inputs {
-                    visit(v);
-                }
-            }
-            Self::ScalarFloat { lhs, rhs, .. } => {
-                visit(lhs);
-                visit(rhs);
-            }
-            Self::ScanLast { scan } => visit(scan),
-            Self::ScanString {
-                dst,
-                source,
-                count,
-                backwards,
-                ..
-            }
-            | Self::RepeatString {
-                dst,
-                source,
-                count,
-                backwards,
-                ..
-            } => {
-                visit(dst);
-                visit(source);
-                visit(count);
-                visit(backwards);
-            }
-            Self::Load { address, .. } | Self::Prefetch { address, .. } => visit(address),
-            Self::Store {
-                address, source, ..
-            } => {
-                visit(address);
-                visit(source);
-            }
-            Self::ProcessorRead { selector, .. } => {
-                if let Some(value) = selector {
-                    visit(value);
-                }
-            }
-            Self::WriteCr8 { source } | Self::WriteMxcsr { source } => visit(source),
-            Self::ProcessorWrite {
-                selector,
-                low,
-                high,
-            } => {
-                visit(selector);
-                visit(low);
-                visit(high);
-            }
-            Self::PortIo { port, output } => {
-                visit(port);
-                if let Some(value) = output {
-                    visit(value);
-                }
-            }
-            Self::ProcessorQuery { leaf, selector, .. } => {
-                if let Some(value) = leaf {
-                    visit(value);
-                }
-                visit(selector);
-            }
-            Self::Constant { .. } | Self::Undefined | Self::LFence | Self::SystemBarrier { .. } => {
-            }
-            Self::FlagPreserve {
-                input,
-                prior,
-                saved,
-                overflow,
-                ..
-            } => {
-                visit(input);
-                if let Some(v) = prior {
-                    visit(v);
-                }
-                visit(saved);
-                visit(overflow);
-            }
-            Self::KnownPrefix { source }
-            | Self::ByteSwap { source }
-            | Self::Count { source, .. }
-            | Self::Extract { source, .. }
-            | Self::Extend { source, .. }
-            | Self::Not { source }
-            | Self::Parity { source } => visit(source),
-            Self::Binary { lhs, rhs, .. }
-            | Self::Insert {
-                base: lhs,
-                part: rhs,
-                ..
-            } => {
-                visit(lhs);
-                visit(rhs);
-            }
-            Self::Select { condition, yes, no } => {
-                visit(condition);
-                visit(yes);
-                visit(no);
-            }
+            };
+        }
+        operands! {
+            MaskedBytes(address: iter, data, fallback, mask),
+            SimdLane(inputs: iter),
+            FlagBundle(lhs, rhs, first, result),
+            ScalarFloat(lhs, rhs),
+            ScanString(dst, source, count, backwards),
+            ScanLast(scan),
+            RepeatString(dst, source, count, backwards),
+            Prefetch(address),
+            KnownPrefix(source),
+            ByteSwap(source),
+            FlagPreserve(input, prior: iter, saved, overflow),
+            ProcessorQuery(leaf: iter, selector),
+            ProcessorRead(selector: iter),
+            WriteCr8(source),
+            WriteMxcsr(source),
+            ProcessorWrite(selector, low, high),
+            PortIo(port, output: iter),
+            SystemBarrier(),
+            LFence(),
+            Divide(high, low, divisor),
+            Count(source),
+            Load(address),
+            Store(address, source),
+            Constant(),
+            Undefined(),
+            Extract(source),
+            Insert(base, part),
+            Extend(source),
+            Not(source),
+            Parity(source),
+            Binary(lhs, rhs),
+            Select(condition, yes, no),
         }
     }
 }

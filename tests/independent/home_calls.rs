@@ -49,7 +49,6 @@ ret
 
 #[test]
 fn load_fence_keeps_saved_register_caller_at_original_address() {
-    let tmp = tempfile::tempdir().unwrap();
     let source = caller(
         "ordered_caller",
         40,
@@ -61,8 +60,7 @@ add %rsi,%rax
 mov 48(%rsp),%rbx
 mov 56(%rsp),%rsi"#,
     );
-    fs::write(tmp.path().join("ordered.s"), format!("{HELPER}{source}")).unwrap();
-    let data = assembly_image(tmp.path(), "ordered");
+    let data = assemble("ordered", format!("{HELPER}{source}"));
     let a = Analyzer::new(&data).unwrap();
     let pc = entry(&a, "ordered_caller");
     let mut trace = Vec::new();
@@ -99,7 +97,7 @@ add %rsi,%rax
 mov 48(%rsp),%rbx
 mov 56(%rsp),%rsi"#,
     );
-    fs::write(dir.join("source.s"), format!("{HELPER}{source}")).unwrap();
+    write_assembly(dir.join("source.s"), format!("{HELPER}{source}")).unwrap();
     let bytes = assembly_image(dir, "source");
     let a = Analyzer::new(&bytes).unwrap();
     let check = |a: &Analyzer<'_>, pc| {
@@ -168,17 +166,11 @@ mov 56(%rsp),%rsi"#,
     // incoming home words after the selected caller returns.
     copies.push_str(
         r#"
-.globl observe
-.seh_proc observe
-observe:
-push %rbx
-.seh_pushreg %rbx
-push %rsi
-.seh_pushreg %rsi
-push %rdi
-.seh_pushreg %rdi
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func observe
+seh_push rbx
+seh_push rsi
+seh_push rdi
+seh_alloc 32
 .seh_endprologue
 mov %r8,%rdi
 mov %rcx,%rax
@@ -199,11 +191,10 @@ add $32,%rsp
 pop %rdi
 pop %rsi
 pop %rbx
-ret
-.seh_endproc
+seh_return
 "#,
     );
-    fs::write(dir.join("copies.s"), copies).unwrap();
+    write_assembly(dir.join("copies.s"), copies).unwrap();
     link_assembly(dir, &["source.s", "copies.s"], "both.dll", Some("both.a"));
     let linked = fs::read(dir.join("both.dll")).unwrap();
     let a = Analyzer::new(&linked).unwrap();
@@ -256,8 +247,6 @@ int main(void) {
 
 #[test]
 fn returning_call_requires_complete_home_proofs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(HELPER);
     let cases = [
         ("short_frame", 24, "call peer"),
@@ -296,8 +285,7 @@ fn returning_call_requires_complete_home_proofs() {
             &format!("{op}\nmov 48(%rsp),%rbx\nmov 56(%rsp),%rsi"),
         ));
     }
-    fs::write(dir.join("bad.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "bad");
+    let bytes = assemble("bad", asm);
     let a = Analyzer::new(&bytes).unwrap();
     for (name, op) in [("leaf_bit", "bt"), ("leaf_fence", "lfence")] {
         let err = compile_independent(&a, entry(&a, name), 4).expect_err(name);
@@ -477,50 +465,23 @@ int main(void) {
 
 #[test]
 fn saved_register_call_rejects_unsafe_aliases_and_releases() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
     let mut asm = TRIPLE.to_owned();
-    let cases = [
-        (
-            "bad_release",
-            SPILL,
-            "lea 8(%rbp),%r11\nmov 8(%r11),%rbx\nmov %r11,%rsp",
-        ),
-        (
-            "lost_release",
-            SPILL,
-            "lea (%rbp),%r11\ninc %r11\nmov 16(%r11),%rbx\nmov %r11,%rsp",
-        ),
-        (
-            "bad_slot",
-            SPILL,
-            "lea (%rbp),%r11\nmov 24(%r11),%rbx\nmov %r11,%rsp",
-        ),
-        (
-            "short_store",
-            "mov %ecx,-16(%r11)\nmov -8(%rbp),%rbx",
-            NORMAL,
-        ),
-        ("alias_return", "mov %rcx,(%r11)\nmov %rcx,%rbx", NORMAL),
-        ("alias_saved", "mov %ecx,9(%r11)\nmov %rcx,%rbx", NORMAL),
-        (
-            "indexed_frame",
-            "mov %rcx,-8(%rbp,%rdx)\nmov %rcx,%rbx",
-            NORMAL,
-        ),
-        ("lost_base", "xor %ebp,%ebp\nmov %rcx,%rbx", NORMAL),
-        ("derived_saved", "lea 16(%rbp),%r10\nmov %rcx,%rbx", NORMAL),
-        (
-            "missing_path",
-            "test %rcx,%rcx\njz 1f\nmov %rcx,-16(%r11)\n1: mov -8(%rbp),%rbx",
-            NORMAL,
-        ),
-    ];
+    let cases = asm_cases! {
+        bad_release => (SPILL, "lea 8(%rbp),%r11\nmov 8(%r11),%rbx\nmov %r11,%rsp"),
+        lost_release => (SPILL, "lea (%rbp),%r11\ninc %r11\nmov 16(%r11),%rbx\nmov %r11,%rsp"),
+        bad_slot => (SPILL, "lea (%rbp),%r11\nmov 24(%r11),%rbx\nmov %r11,%rsp"),
+        short_store => ("mov %ecx,-16(%r11)\nmov -8(%rbp),%rbx", NORMAL),
+        alias_return => ("mov %rcx,(%r11)\nmov %rcx,%rbx", NORMAL),
+        alias_saved => ("mov %ecx,9(%r11)\nmov %rcx,%rbx", NORMAL),
+        indexed_frame => ("mov %rcx,-8(%rbp,%rdx)\nmov %rcx,%rbx", NORMAL),
+        lost_base => ("xor %ebp,%ebp\nmov %rcx,%rbx", NORMAL),
+        derived_saved => ("lea 16(%rbp),%r10\nmov %rcx,%rbx", NORMAL),
+        missing_path => ("test %rcx,%rcx\njz 1f\nmov %rcx,-16(%r11)\n1: mov -8(%rbp),%rbx", NORMAL),
+    };
     for (name, spill, release) in cases {
         asm.push_str(&based_caller(name, "mov %rsp,%rbp", spill, release));
     }
-    fs::write(d.join("unsafe_bases.s"), asm).unwrap();
-    let bytes = assembly_image(d, "unsafe_bases");
+    let bytes = assemble("unsafe_bases", asm);
     let a = Analyzer::new(&bytes).unwrap();
     for (name, _, _) in cases {
         let err = compile_independent(&a, entry(&a, name), 4).expect_err(name);
@@ -578,7 +539,7 @@ fn captured_rax_byte_result_preserves_every_return_bit() {
     for (name, body) in invalid {
         asm.push_str(&partial(name, body));
     }
-    fs::write(d.join("byte.s"), asm).unwrap();
+    write_assembly(d.join("byte.s"), asm).unwrap();
     let bytes = assembly_image(d, "byte");
     let a = Analyzer::new(&bytes).unwrap();
     for (name, _) in invalid {
@@ -604,13 +565,9 @@ fn captured_rax_byte_result_preserves_every_return_bit() {
     // Capture the actual entry address for each invocation independently.
     copy.push_str(
         r#"
-.globl measure
-.seh_proc measure
-measure:
-push %rdi
-.seh_pushreg %rdi
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func measure
+seh_push rdi
+seh_alloc 32
 .seh_endprologue
 mov %r8,%rdi
 lea -8(%rsp),%rax
@@ -620,11 +577,10 @@ mov %rdx,%rcx
 call *%rax
 add $32,%rsp
 pop %rdi
-ret
-.seh_endproc
+seh_return
 "#,
     );
-    fs::write(d.join("copy.s"), copy).unwrap();
+    write_assembly(d.join("copy.s"), copy).unwrap();
     link_assembly(d, &["byte.s", "copy.s"], "low.dll", Some("low.a"));
     fs::write(
         d.join("low.c"),
@@ -830,8 +786,6 @@ int main(void) {
 
 #[test]
 fn paired_frame_calls_reject_ambiguous_addresses() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
     let bad = [
         ("short_index", CLEARED.replace("%r9d", "%r9w")),
         ("other_index", CLEARED.replace("%r9d", "%r8d")),
@@ -853,8 +807,7 @@ fn paired_frame_calls_reject_ambiguous_addresses() {
         .iter()
         .map(|(name, body)| paired_caller(name, body))
         .collect::<String>();
-    fs::write(d.join("negative.s"), source).unwrap();
-    let bytes = assembly_image(d, "negative");
+    let bytes = assemble("negative", source);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _) in bad {
@@ -1021,8 +974,6 @@ int main(void) {
 
 #[test]
 fn paired_buffers_reject_reloads_and_gaps() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
     let bad = [
         (
             "reload",
@@ -1070,8 +1021,7 @@ fn paired_buffers_reject_reloads_and_gaps() {
         .iter()
         .map(|(name, body, public)| buffer_caller(name, body, *public))
         .collect::<String>();
-    fs::write(d.join("unsupported.s"), src).unwrap();
-    let bytes = assembly_image(d, "unsupported");
+    let bytes = assemble("unsupported", src);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _) in bad {
@@ -1185,8 +1135,6 @@ int main(void) {
 
 #[test]
 fn paired_partial_values_cannot_escape_or_reload() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
     let cases = [
         (
             "bad_reload",
@@ -1206,8 +1154,7 @@ fn paired_partial_values_cannot_escape_or_reload() {
         .iter()
         .map(|(name, body)| buffer_caller(name, body, true))
         .collect::<String>();
-    fs::write(d.join("reject.s"), src).unwrap();
-    let bytes = assembly_image(d, "reject");
+    let bytes = assemble("reject", src);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, _) in cases {

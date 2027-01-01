@@ -10,6 +10,57 @@ pub(super) struct Form {
     pub immediate: bool,
 }
 
+impl Form {
+    pub(super) fn source_bits(&self, register: bool) -> Option<u16> {
+        if register {
+            (!self.memory_only).then_some(128)
+        } else {
+            Some(self.mem_bits)
+        }
+    }
+}
+
+// The two directions share a prefix and memory width. Register-to-register
+// moves encode with the load opcode, even when decoded from the store form.
+// (prefix, load opcode, store opcode, mnemonic, memory bits)
+pub(super) const MOVES: &[(u8, u8, u8, &str, u16)] = &[
+    (0, 0x10, 0x11, "movups", 128),
+    (0, 0x28, 0x29, "movaps", 128),
+    (0x66, 0x10, 0x11, "movupd", 128),
+    (0x66, 0x28, 0x29, "movapd", 128),
+    (0x66, 0x6f, 0x7f, "movdqa", 128),
+    (0xf3, 0x6f, 0x7f, "movdqu", 128),
+    (0xf2, 0x10, 0x11, "movsd", 64),
+    (0xf3, 0x10, 0x11, "movss", 32),
+];
+
+// One group digit per packed immediate shift. All rows decode in SSE and
+// VEX. The last two columns give VEX selection and optional EVEX pp + W.
+// Register counts have separate entries in forms! below.
+macro_rules! shifts {
+    ($($op:literal $digit:literal $name:literal $selected:literal $($pp:literal)?;)*) => {
+        pub(super) const SHIFTS: &[(u8, u8, &str)] = &[$(($op, $digit, $name)),*];
+        pub(super) const VEX_SHIFTS: &[(u8, u8, &str, bool)] = &[
+            $(($op, $digit, concat!("v", $name), $selected)),*
+        ];
+        pub(super) const EVEX_SHIFTS: &[(&str, u8, u8, u8)] = &[
+            $($( (concat!("v", $name), $pp, $op, $digit), )?)*
+        ];
+    };
+}
+shifts! {
+    0x71 2 "psrlw"  false;
+    0x71 4 "psraw"  false;
+    0x71 6 "psllw"  true 1;
+    0x72 2 "psrld"  true 1;
+    0x72 4 "psrad"  true;
+    0x72 6 "pslld"  true 1;
+    0x73 2 "psrlq"  true 129;
+    0x73 3 "psrldq" true 1;
+    0x73 6 "psllq"  true 129;
+    0x73 7 "pslldq" true 1;
+}
+
 macro_rules! forms {
     ($($prefix:literal $op:literal $name:literal $bits:literal $src:ident $imm:literal $($mode:ident)?;)*) => {
         pub(super) fn decode(prefix:u8, opcode:u16) -> Option<Form> {
@@ -50,6 +101,9 @@ forms! {
     0x66 0x6b "packssdw" 128 rm false selected;
     0x66 0x6c "punpcklqdq" 128 rm false;
     0x66 0x6d "punpckhqdq" 128 rm false;
+    0x66 0x70 "pshufd" 128 rm true;
+    0xf2 0x70 "pshuflw" 128 rm true;
+    0xf3 0x70 "pshufhw" 128 rm true selected;
     0x66 0x74 "pcmpeqb" 128 rm false;
     0x66 0x75 "pcmpeqw" 128 rm false;
     0x66 0x76 "pcmpeqd" 128 rm false;
@@ -143,10 +197,13 @@ forms! {
     0x66 0x5a "cvtpd2ps" 128 rm false;
     0x66 0xe6 "cvttpd2dq" 128 rm false;
     0xf2 0xe6 "cvtpd2dq" 128 rm false;
+    0xf3 0xe6 "cvtdq2pd" 64 rm false selected;
     0xf3 0x12 "movsldup" 128 rm false;
     0xf3 0x16 "movshdup" 128 rm false;
     0x66 0x16 "movhpd" 64 mem false;
     0xf2 0xf0 "lddqu" 128 mem false;
+    0x00 0xc6 "shufps" 128 rm true;
+    0x66 0xc6 "shufpd" 128 rm true;
     0x00 0xc2 "cmpps" 128 rm true;
     0x66 0xc2 "cmppd" 128 rm true;
     0xf3 0xc2 "cmpss" 32 rm true;
@@ -189,6 +246,7 @@ forms! {
     0x66 0x3841 "phminposuw" 128 rm false;
     0xf2 0xd0 "addsubps" 128 rm false;
     0x66 0xd0 "addsubpd" 128 rm false;
+    0x66 0x3800 "pshufb" 128 rm false selected;
     0x66 0x3801 "phaddw" 128 rm false;
     0x66 0x3802 "phaddd" 128 rm false;
     0x66 0x3803 "phaddsw" 128 rm false;
@@ -209,6 +267,7 @@ forms! {
     0x66 0x3a0b "roundsd" 64 rm true;
     0x66 0x3a0c "blendps" 128 rm true;
     0x66 0x3a0d "blendpd" 128 rm true;
+    0x66 0x3a0e "pblendw" 128 rm true selected;
     0x66 0x3a0f "palignr" 128 rm true selected;
     0x66 0x3a21 "insertps" 32 rm true;
 }

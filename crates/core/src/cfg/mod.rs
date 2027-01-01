@@ -12,7 +12,9 @@ pub use fh4::{Catch, ScopeMap, TryRegion};
 mod discovery;
 mod exception;
 mod forwarding;
+mod work_queue;
 pub use cookie::{CookieHandler, SourceHandler};
+pub use work_queue::{ForwardFlow, WorkQueue};
 
 /// Re-decode the same owner with proposed case leaders. This does not prove edges.
 pub type CaseWalk<'a> = dyn Fn(&BTreeSet<u32>) -> Result<(Graph, BTreeSet<u32>)> + 'a;
@@ -166,6 +168,27 @@ pub struct Edge {
     pub slot_rva: Option<u32>,
 }
 
+impl Edge {
+    /// A continuation is a local successor when it resolves to a block.
+    /// A call itself transfers to another invocation, even within this graph.
+    pub fn is_local_successor(&self) -> bool {
+        self.resolution == Resolution::Block && self.kind != EdgeKind::Call
+    }
+
+    /// Convert the recorded target without assuming it resolved to a block.
+    pub fn target_u32(&self) -> Option<u32> {
+        u32::try_from(self.target_rva?).ok()
+    }
+}
+
+impl Block {
+    /// Preserve edge order and multiplicity. Clients must still validate
+    /// targets and handle any exits they cannot ignore.
+    pub fn local_edges(&self) -> impl Iterator<Item = &Edge> {
+        self.edges.iter().filter(|e| e.is_local_successor())
+    }
+}
+
 impl Resolution {
     /// Only ordinary transfers to independently reached boundaries count as resolved.
     pub fn is_resolved(self) -> bool {
@@ -176,7 +199,75 @@ impl Resolution {
     }
 }
 
+// Proposed switch leaders must stay inside the supplied runtime rows.
+// The caller still validates table ownership and incoming edges.
+fn valid_cases(rows: &[RuntimeFunction], cases: &BTreeSet<u32>) -> bool {
+    cases.len() <= 65_536
+        && cases
+            .iter()
+            .all(|pc| rows.iter().any(|r| (r.begin_rva..r.end_rva).contains(pc)))
+}
+
 impl Graph {
+    fn empty(range: CodeRange, origin: Origin) -> Self {
+        Self {
+            range,
+            origin,
+            exception: None,
+            blocks: vec![],
+            issues: vec![],
+            unvisited: vec![],
+        }
+    }
+
+    /// Return the block index and its terminating trap for a short gap.
+    fn trap_before(&self, gap: &Span) -> Option<(usize, &Decoded)> {
+        if !(1..=255).contains(&gap.end_rva.saturating_sub(gap.begin_rva)) {
+            return None;
+        }
+        let n = self
+            .blocks
+            .binary_search_by_key(&gap.begin_rva, |b| b.end_rva)
+            .ok()?;
+        let trap = &self.blocks[n].instructions.last()?.instruction;
+        (trap.flow == Flow::Trap).then_some((n, trap))
+    }
+
+    /// Chain resumes require a one-byte INT3 and continuation in the same row.
+    /// Each walk still validates references and its own rejoin conditions.
+    fn breakpoint_gaps(&self, rows: &[RuntimeFunction]) -> impl Iterator<Item = (usize, u32, u32)> {
+        self.unvisited.iter().filter_map(|gap| {
+            let (n, trap) = self.trap_before(gap)?;
+            let (lo, hi) = (gap.begin_rva, gap.end_rva);
+            (trap.mnemonic == "int3"
+                && trap.len == 1
+                && rows.iter().any(|r| r.begin_rva < lo && hi <= r.end_rva))
+            .then_some((n, lo, hi))
+        })
+    }
+
+    /// Exact block starts in the sorted CFG. An interior instruction
+    /// address must never resolve to the preceding block.
+    pub fn block_index(&self, rva: u32) -> Option<usize> {
+        self.blocks.binary_search_by_key(&rva, |b| b.begin_rva).ok()
+    }
+
+    pub fn block_at(&self, rva: u32) -> Option<&Block> {
+        self.block_index(rva).map(|i| &self.blocks[i])
+    }
+
+    /// Local predecessors in block and edge order, including parallel
+    /// edges. Reject an invalid local address instead of losing a path.
+    pub fn local_predecessors(&self) -> Option<BTreeMap<u32, Vec<&Block>>> {
+        let mut incoming = BTreeMap::<_, Vec<_>>::new();
+        for block in &self.blocks {
+            for edge in block.local_edges() {
+                incoming.entry(edge.target_u32()?).or_default().push(block);
+            }
+        }
+        Some(incoming)
+    }
+
     pub fn call_ending_at(&self, return_rva: u32) -> Option<&Edge> {
         self.blocks
             .iter()
@@ -558,20 +649,12 @@ impl<'a> Analyzer<'a> {
         let mut roots = BTreeSet::new();
         for span in &graph.unvisited {
             let (lo, hi) = (span.begin_rva, span.end_rva);
-            if !(1..=255).contains(&hi.saturating_sub(lo))
-                || lo <= graph.range.begin_rva
+            let Some((_, trap)) = graph.trap_before(span) else {
+                continue;
+            };
+            if lo <= graph.range.begin_rva
                 || hi > graph.range.end_rva
-            {
-                continue;
-            }
-            let Ok(n) = graph.blocks.binary_search_by_key(&lo, |b| b.end_rva) else {
-                continue;
-            };
-            let Some(last) = graph.blocks[n].instructions.last() else {
-                continue;
-            };
-            if last.instruction.flow != Flow::Trap
-                || !matches!(last.instruction.mnemonic, "int3" | "ud1" | "ud2")
+                || !matches!(trap.mnemonic, "int3" | "ud1" | "ud2")
                 || self.referenced_span(lo, hi)?
             {
                 continue;
@@ -579,8 +662,8 @@ impl<'a> Analyzer<'a> {
             let bytes = self.pe.code(lo, hi)?;
             if let Some(sequence) = trap_sequence(bytes, lo) {
                 roots.extend(sequence);
-            } else if last.instruction.mnemonic == "int3"
-                && last.instruction.len == 1
+            } else if trap.mnemonic == "int3"
+                && trap.len == 1
                 && rejoins_decoded_block(graph, bytes, lo)
             {
                 roots.insert(lo);
@@ -638,12 +721,7 @@ impl<'a> Analyzer<'a> {
         for site in &table.ranges {
             if let Some(offset) = site.landing_offset {
                 let target = entry.checked_add(offset).context("C landing overflow")?;
-                anyhow::ensure!(
-                    g.blocks
-                        .binary_search_by_key(&target, |b| b.begin_rva)
-                        .is_ok(),
-                    "missing C landing"
-                );
+                anyhow::ensure!(g.block_index(target).is_some(), "missing C landing");
             }
         }
         self.check_span_window(
@@ -668,9 +746,7 @@ impl<'a> Analyzer<'a> {
                 .inline_slots(g, p)
                 .context("invalid inline switch extent")?;
             anyhow::ensure!(
-                targets
-                    .iter()
-                    .all(|t| g.blocks.binary_search_by_key(t, |b| b.begin_rva).is_ok()),
+                targets.iter().all(|t| g.block_index(*t).is_some()),
                 "missing inline switch block"
             );
             let end = p.table + (p.slots * 4) as u32 + p.remap.map_or(0, |(_, n)| n);
@@ -963,13 +1039,7 @@ impl<'a> Analyzer<'a> {
         rows: &[RuntimeFunction],
         cases: &BTreeSet<u32>,
     ) -> Result<(Graph, BTreeSet<u32>)> {
-        anyhow::ensure!(
-            cases.len() <= 65536
-                && cases
-                    .iter()
-                    .all(|pc| rows.iter().any(|r| (r.begin_rva..r.end_rva).contains(pc))),
-            "invalid runtime case"
-        );
+        anyhow::ensure!(valid_cases(rows, cases), "invalid runtime case");
         self.runtime_walk(rows, false, cases)
     }
     fn eh_walk(
@@ -985,13 +1055,7 @@ impl<'a> Analyzer<'a> {
                 .any(|e| e.kind == EdgeKind::Jump && e.resolution == Resolution::Indirect)
         {
             expand(&mut graph, &resumes, entries, &|cases| {
-                anyhow::ensure!(
-                    cases.len() <= 65536
-                        && cases
-                            .iter()
-                            .all(|pc| (row.begin_rva..row.end_rva).contains(pc)),
-                    "invalid EH case"
-                );
+                anyhow::ensure!(valid_cases(&[row], cases), "invalid EH case");
                 self.runtime_walk(&[row], true, &entries.union(cases).copied().collect())
             })?;
         }
@@ -1038,33 +1102,24 @@ impl<'a> Analyzer<'a> {
             end = row.end_rva;
         }
         let index = self.discovery()?;
-        let mut g = self.walk_from(
-            CodeRange {
-                end_rva: end,
-                ..(*first).into()
-            },
-            Origin::Runtime,
-            Some(index),
-            &roots,
-            SURVEY_INSTRUCTIONS,
-        );
+        let range = CodeRange {
+            end_rva: end,
+            ..(*first).into()
+        };
+        let walk = |roots: &BTreeSet<u32>| {
+            self.walk_from(
+                range,
+                Origin::Runtime,
+                Some(index),
+                roots,
+                SURVEY_INSTRUCTIONS,
+            )
+        };
+        let mut g = walk(&roots);
         let mut resumes = BTreeSet::new();
         if g.issues.is_empty() && !g.unvisited.is_empty() {
-            for gap in &g.unvisited {
-                let (lo, hi) = (gap.begin_rva, gap.end_rva);
-                if !(1..=255).contains(&hi.saturating_sub(lo))
-                    || !rows.iter().any(|r| r.begin_rva < lo && hi <= r.end_rva)
-                {
-                    continue;
-                }
-                let Ok(n) = g.blocks.binary_search_by_key(&lo, |b| b.end_rva) else {
-                    continue;
-                };
-                if g.blocks[n].instructions.last().is_some_and(|l| {
-                    l.instruction.flow == Flow::Trap
-                        && l.instruction.mnemonic == "int3"
-                        && l.instruction.len == 1
-                }) && !self.referenced_span(lo, hi)?
+            for (n, lo, hi) in g.breakpoint_gaps(rows) {
+                if !self.referenced_span(lo, hi)?
                     && (chained_resume(&g, self.pe.code(lo, hi)?, lo, hi)
                         || (source_eh
                             && hi == end
@@ -1077,24 +1132,10 @@ impl<'a> Analyzer<'a> {
             anyhow::ensure!(resumes.len() <= 256, "chain resume budget");
             if !resumes.is_empty() {
                 roots.extend(&resumes);
-                g = self.walk_from(
-                    g.range,
-                    Origin::Runtime,
-                    Some(index),
-                    &roots,
-                    SURVEY_INSTRUCTIONS,
-                );
+                g = walk(&roots);
             }
         }
-        for e in g.blocks.iter_mut().flat_map(|b| &mut b.edges) {
-            if matches!(
-                e.resolution,
-                Resolution::OtherRange | Resolution::ExecutableGap
-            ) && let Some(target) = e.target_rva.and_then(|v| u32::try_from(v).ok())
-            {
-                (e.resolution, e.target_owner_rva) = index.classify(&self.map, target);
-            }
-        }
+        self.classify_edges(&mut g, index);
         Ok((g, resumes))
     }
 
@@ -1160,7 +1201,7 @@ impl<'a> Analyzer<'a> {
             if matches!(
                 edge.resolution,
                 Resolution::OtherRange | Resolution::ExecutableGap
-            ) && let Some(target) = edge.target_rva.and_then(|v| u32::try_from(v).ok())
+            ) && let Some(target) = edge.target_u32()
             {
                 let (status, owner) = index.classify(&self.map, target);
                 edge.resolution = status;
@@ -1190,32 +1231,32 @@ impl<'a> Analyzer<'a> {
             "open relocation owner"
         );
         let index = self.discovery()?;
-        let mut graph = Graph {
-            range: row.range.into(),
-            origin: Origin::Runtime,
-            exception: None,
-            blocks: vec![],
-            issues: vec![],
-            unvisited: vec![],
-        };
         let bytes = self.pe.code(entry, row.range.end_rva)?;
-        anyhow::ensure!(
-            cases.len() <= 65536
-                && cases
-                    .iter()
-                    .all(|&pc| (entry..row.range.end_rva).contains(&pc)),
-            "invalid slot case"
-        );
+        anyhow::ensure!(valid_cases(&[row.range], cases), "invalid slot case");
+        let mut graph = self.walk_slots(row.range, bytes, index, cases);
+        self.classify_edges(&mut graph, index);
+        Ok(graph)
+    }
+
+    // FH3 may need a second walk with additional leaders before ownership
+    // is classified. Leave classification to the caller on its final graph.
+    fn walk_slots(
+        &self,
+        row: RuntimeFunction,
+        bytes: &[u8],
+        index: &Discovery,
+        roots: &BTreeSet<u32>,
+    ) -> Graph {
+        let mut graph = Graph::empty(row.into(), Origin::Runtime);
         graph.walk(
             bytes,
             &self.map,
             Some(index),
-            cases,
+            roots,
             SURVEY_INSTRUCTIONS,
             x64::decode_slot,
         );
-        self.classify_edges(&mut graph, index);
-        Ok(graph)
+        graph
     }
 
     /// An optional index supplies block boundaries only after entry traversal.
@@ -1231,14 +1272,7 @@ impl<'a> Analyzer<'a> {
         targets: &BTreeSet<u32>,
         budget: usize,
     ) -> Graph {
-        let mut graph = Graph {
-            range,
-            origin,
-            exception: None,
-            blocks: vec![],
-            issues: vec![],
-            unvisited: vec![],
-        };
+        let mut graph = Graph::empty(range, origin);
         match self.pe.code(range.begin_rva, range.end_rva) {
             Ok(bytes) => graph.walk(bytes, &self.map, index, targets, budget, x64::decode_typed),
             Err(e) => {
@@ -1287,10 +1321,7 @@ fn chained_resume(g: &Graph, mut bytes: &[u8], mut pc: u32, end: u32) -> bool {
     if rejoins_decoded_block(g, bytes, pc) {
         return true;
     }
-    if g.blocks
-        .binary_search_by_key(&end, |b| b.begin_rva)
-        .is_err()
-    {
+    if g.block_index(end).is_none() {
         return false;
     }
     let mut useful = false;

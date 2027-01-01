@@ -90,7 +90,7 @@ fn same_roots(g: &Graph, scopes: &ScopeMap, regions: &[TryRegion], prologue: u8)
             pc > g.range.begin_rva
                 && pc < g.range.end_rva
                 && pc - g.range.begin_rva >= u32::from(prologue)
-                && g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).is_ok()
+                && g.block_index(pc).is_some()
         })
 }
 
@@ -588,10 +588,7 @@ impl Analyzer<'_> {
                 .checked_sub(boundaries.len())
                 .context("FH4 graph budget")?;
             ensure!(
-                g.issues.is_empty()
-                    && entries
-                        .iter()
-                        .all(|pc| g.blocks.binary_search_by_key(pc, |b| b.begin_rva).is_ok()),
+                g.issues.is_empty() && entries.iter().all(|pc| g.block_index(*pc).is_some()),
                 "invalid FH4 instruction boundary"
             );
             let ips = if empty == Some(map) {

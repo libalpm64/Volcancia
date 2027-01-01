@@ -123,41 +123,18 @@ fn expression_depth_is_bounded_and_bindings_are_shared() {
     assert_eq!(rows[0]["v48"], 1i64 << 48);
 }
 
+#[path = "common/graph.rs"]
+mod graph;
+
 fn fixture() -> ir::Function {
     // Store four bytes in a stack slot, read eight there, then read four elsewhere.
-    let mut pc = 0x1000;
-    let mut instructions = Vec::new();
-    for bytes in [
+    let code = [
         &[0x89, 0x54, 0x24, 0x08][..],   // mov [rsp+8],edx
         &[0x48, 0x8b, 0x44, 0x24, 0x08], // mov rax,[rsp+8]
         &[0x8b, 0x11],                   // mov edx,[rcx]
         &[0xc3],
-    ] {
-        let instruction = x64::decode_typed(bytes, pc).unwrap();
-        instructions.push(cfg::Located {
-            rva: pc,
-            instruction,
-        });
-        pc += bytes.len() as u32;
-    }
-    ir::lift(&cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: pc,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks: vec![cfg::Block {
-            begin_rva: 0x1000,
-            end_rva: pc,
-            instructions,
-            edges: vec![],
-        }],
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-    })
-    .unwrap()
+    ];
+    ir::lift(&graph::runtime(0x1000, code, graph::typed)).unwrap()
 }
 
 #[test]

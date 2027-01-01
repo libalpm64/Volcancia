@@ -2,7 +2,7 @@
 //! outputs. Individual references identify nodes by their index in the graph.
 mod scalar;
 use super::{
-    Type,
+    Formula, Type,
     expr::{self, Binary, Expr, Id, Node, Unary},
 };
 use anyhow::{Result, ensure};
@@ -10,12 +10,6 @@ pub use scalar::{Argument, Scalar};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Formula {
-    pub(crate) columns: BTreeMap<String, Id>,
-    pub(crate) nodes: Vec<Node>,
-}
 
 #[derive(Debug, Serialize)]
 pub struct Evaluation {
@@ -39,29 +33,16 @@ impl Formula {
     /// Missing inputs remain symbolic. Reject unknown names and values that
     /// would silently truncate before evaluating a single expression.
     pub fn evaluate(&self, bindings: &BTreeMap<String, Value>) -> Result<Evaluation> {
-        self.validate(bindings)?;
-        let mut state = State {
-            bindings,
-            nodes: &self.nodes,
-            cache: BTreeMap::new(),
-            terms: Vec::new(),
-        };
-        self.report(&mut state)
+        self.report(&mut self.state(bindings)?)
     }
 
     /// Evaluate only the selected field, so unrelated outputs cannot fault.
     pub fn evaluate_output(&self, name: &str, bindings: &BTreeMap<String, Value>) -> Result<Value> {
-        self.validate(bindings)?;
+        let mut state = self.state(bindings)?;
         let &column = self
             .columns
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("unknown output {name}"))?;
-        let mut state = State {
-            bindings,
-            nodes: &self.nodes,
-            cache: BTreeMap::new(),
-            terms: Vec::new(),
-        };
         let result = state.visit(column, false, false)?;
         state
             .literal(result)
@@ -69,7 +50,7 @@ impl Formula {
             .ok_or_else(|| anyhow::anyhow!("unresolved output {name}"))
     }
 
-    fn validate(&self, bindings: &BTreeMap<String, Value>) -> Result<()> {
+    fn state<'a>(&'a self, bindings: &'a BTreeMap<String, Value>) -> Result<State<'a>> {
         let inputs = self.inputs();
         for (key, v) in bindings {
             let Some(ty) = inputs.get(key.as_str()) else {
@@ -77,7 +58,12 @@ impl Formula {
             };
             ensure!(ty.accepts(v), "input {key} expects {ty}, got {v}");
         }
-        Ok(())
+        Ok(State {
+            bindings,
+            nodes: &self.nodes,
+            cache: BTreeMap::new(),
+            terms: Vec::new(),
+        })
     }
 
     fn report(&self, state: &mut State<'_>) -> Result<Evaluation> {
@@ -92,7 +78,12 @@ impl Formula {
         }
         // Drop unreachable terms after folding, including inputs eliminated by
         // identities. Number live terms in child-before-parent order.
-        let live = state.live(roots.values());
+        let live = state.live(
+            roots
+                .values()
+                .copied()
+                .filter(|&id| state.literal(id).is_none()),
+        );
         let mut nodes = vec![];
         let mut ids = vec![0; live.len()];
         for (id, t) in state.terms.iter().enumerate() {
@@ -145,27 +136,8 @@ struct State<'a> {
 }
 
 impl State<'_> {
-    fn live<'a>(&self, roots: impl Iterator<Item = &'a Id>) -> Vec<bool> {
-        let mut live = vec![false; self.terms.len()];
-        for &id in roots {
-            if self.literal(id).is_none() {
-                live[id] = true;
-            }
-        }
-        for (id, term) in self.terms.iter().enumerate().rev() {
-            if !live[id] {
-                continue;
-            }
-            match term.expr {
-                Expr::Unary(_, a) | Expr::Cast(a) => live[a] = true,
-                Expr::Binary(_, a, b) => {
-                    live[a] = true;
-                    live[b] = true;
-                }
-                _ => {}
-            }
-        }
-        live
+    fn live(&self, roots: impl IntoIterator<Item = Id>) -> Vec<bool> {
+        expr::live(self.terms.iter().map(|t| &t.expr), roots)
     }
 
     fn push(&mut self, ty: Type, expr: Expr, total: bool) -> Id {

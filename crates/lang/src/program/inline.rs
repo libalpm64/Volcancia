@@ -70,11 +70,7 @@ impl Graph {
             Some(result) => Expr::Literal(result.map_err(|_| InlineSkip::Unsupported)?),
             None => expr,
         };
-        let depth = match expr {
-            Expr::Binary(_, a, b) => self.nodes[a].depth.max(self.nodes[b].depth) + 1,
-            Expr::Unary(_, a) | Expr::Cast(a) => self.nodes[a].depth + 1,
-            _ => 1,
-        };
+        let depth = expr.depth(&self.nodes);
         if depth > 64 {
             return Err(InlineSkip::SizeLimit);
         }
@@ -123,19 +119,17 @@ impl Graph {
                 let mut inputs = slots.iter();
                 let mut ids = Vec::new();
                 for node in &formula.nodes {
-                    let expr = match &node.expr {
+                    let id = match node.expr {
                         Expr::Symbol(_) => {
                             let &i = inputs.next().ok_or(InlineSkip::Unsupported)?;
-                            ids.push(locals[i].ok_or(InlineSkip::Unsupported)?);
-                            continue;
+                            locals[i].ok_or(InlineSkip::Unsupported)?
                         }
-                        Expr::Literal(v) => Expr::Literal(v.clone()),
-                        Expr::Cast(a) => Expr::Cast(ids[*a]),
-                        Expr::Unary(op, a) => Expr::Unary(*op, ids[*a]),
-                        Expr::Binary(op, a, b) => Expr::Binary(*op, ids[*a], ids[*b]),
-                        _ => return Err(InlineSkip::Unsupported),
+                        Expr::Param(_) | Expr::Read(_) | Expr::Simplify(_) => {
+                            return Err(InlineSkip::Unsupported);
+                        }
+                        _ => self.push(node.ty, node.expr.clone().remap(&ids))?,
                     };
-                    ids.push(self.push(node.ty, expr)?);
+                    ids.push(id);
                 }
                 Ok(ids[formula.columns["value"]])
             }
@@ -204,20 +198,7 @@ impl Graph {
     // Project just the result's dependencies. Unused parameters and
     // loop bookkeeping must not consume registers or prevent reuse.
     fn finish(mut self, result: Id) -> Attempt<(Rhs, Expansion)> {
-        let mut live = vec![false; self.nodes.len()];
-        live[result] = true;
-        for (i, n) in self.nodes.iter().enumerate().rev() {
-            if live[i] {
-                match n.expr {
-                    Expr::Unary(_, a) | Expr::Cast(a) => live[a] = true,
-                    Expr::Binary(_, a, b) => {
-                        live[a] = true;
-                        live[b] = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let live = expr::live(self.nodes.iter().map(|n| &n.expr), [result]);
         let mut slots = vec![];
         let mut nodes = vec![];
         let mut ids = vec![0; self.nodes.len()];
@@ -225,15 +206,10 @@ impl Graph {
             if !live[i] {
                 continue;
             }
-            match &mut n.expr {
-                Expr::Symbol(_) => slots.push(self.inputs[&i]),
-                Expr::Unary(_, a) | Expr::Cast(a) => *a = ids[*a],
-                Expr::Binary(_, a, b) => {
-                    *a = ids[*a];
-                    *b = ids[*b];
-                }
-                _ => {}
+            if matches!(n.expr, Expr::Symbol(_)) {
+                slots.push(self.inputs[&i]);
             }
+            n.expr = n.expr.remap(&ids);
             ids[i] = nodes.len();
             nodes.push(n);
         }

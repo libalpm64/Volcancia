@@ -212,9 +212,13 @@ fn cli_allows_spills_only_when_requested() {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
+#[path = "native/oracle.rs"]
+mod oracle;
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
 #[test]
 fn native_spills_preserve_results_in_leaf_and_nested_frames() {
-    use std::{fmt::Write, fs};
+    use std::fmt::Write;
     // Fixed arithmetic only. No input script or external binary is loaded.
     let script = format!(
         r#"let x=symbolic<u32>("x") emit {{result:{}}}"#,
@@ -236,38 +240,11 @@ fn native_spills_preserve_results_in_leaf_and_nested_frames() {
         }
         writeln!(asm, ".byte {byte}").unwrap();
     }
-    let temp = tempfile::tempdir().unwrap();
-    let exe = temp.path().join("verify.exe");
-    fs::write(temp.path().join("fixed.s"), asm).unwrap();
-    fs::write(
-        temp.path().join("verify.cpp"),
+    oracle::check(
+        &asm,
         include_str!("native/spills.cpp"),
-    )
-    .unwrap();
-    let build = Command::new("g++")
-        .current_dir(temp.path())
-        .args([
-            "-std=c++17",
-            "-O2",
-            "-static",
-            "fixed.s",
-            "verify.cpp",
-            "-o",
-        ])
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let run = Command::new(exe).current_dir(temp.path()).output().unwrap();
-    assert!(
-        run.status.success(),
-        "{:?} {}",
-        run.status,
-        String::from_utf8_lossy(&run.stderr)
+        ["fixed.s", "verify.cpp"],
+        "verify.exe",
     );
     println!("32768 native spill return checks passed");
 }

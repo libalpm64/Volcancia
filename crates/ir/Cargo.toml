@@ -17,3 +17,8 @@ volcanica-x64.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 safe_arch = "0.7.4"
+
+[build-dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

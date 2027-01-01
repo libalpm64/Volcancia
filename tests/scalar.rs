@@ -7,6 +7,9 @@ use volcanica::{
     lang,
 };
 
+#[path = "rules/alu.rs"]
+mod alu;
+
 const EXAMPLE: &str = include_str!("../examples/queries/scalar.vc");
 const PASS: &str = include_str!("../examples/passes/cleanup.vc");
 const WORD: &str = include_str!("../examples/queries/word_sum.vc");
@@ -296,11 +299,14 @@ fn selected_output_and_corruption_checks() {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
+#[path = "native/oracle.rs"]
+mod oracle;
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
 #[test]
 fn native_fixed_arithmetic_matches_independent_cpp() {
-    use std::{fmt::Write, fs, process::Command};
+    use std::fmt::Write;
     // Only these four fixed, test-owned arithmetic bodies enter the linker.
-    let temp = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     for (name, script, field) in [
         ("bill", EXAMPLE, "total"),
@@ -327,37 +333,11 @@ fn native_fixed_arithmetic_matches_independent_cpp() {
             writeln!(asm, ".byte {byte}").unwrap();
         }
     }
-    fs::write(temp.path().join("scalar.s"), asm).unwrap();
-    fs::write(
-        temp.path().join("oracle.cpp"),
+    oracle::check(
+        &asm,
         include_str!("native/scalar.cpp"),
-    )
-    .unwrap();
-    let exe = temp.path().join("oracle.exe");
-    let compile = Command::new("g++")
-        .current_dir(temp.path())
-        .args([
-            "-std=c++17",
-            "-O2",
-            "-static",
-            "oracle.cpp",
-            "scalar.s",
-            "-o",
-        ])
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(
-        compile.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let run = Command::new(exe).current_dir(temp.path()).output().unwrap();
-    assert!(
-        run.status.success(),
-        "oracle failed {:?} {}",
-        run.status,
-        String::from_utf8_lossy(&run.stderr)
+        ["oracle.cpp", "scalar.s"],
+        "oracle.exe",
     );
     println!("65536 scalar native return checks passed");
 }

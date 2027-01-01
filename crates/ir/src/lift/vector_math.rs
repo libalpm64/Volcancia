@@ -2,10 +2,14 @@ use super::*;
 
 impl Builder {
     // Biasing the sign bit maps signed order onto unsigned order.
+    fn biased(&mut self, ty: Type, x: Value, y: Value) -> [Value; 2] {
+        let bias = self.constant(ty, 1 << (ty.bits() - 1));
+        [x, y].map(|v| self.binary(ty, Binary::Xor, v, bias))
+    }
+
     fn lane_lt(&mut self, ty: Type, x: Value, y: Value, signed: bool) -> Value {
         let [x, y] = if signed {
-            let bias = self.constant(ty, 1 << (ty.bits() - 1));
-            [x, y].map(|v| self.binary(ty, Binary::Xor, v, bias))
+            self.biased(ty, x, y)
         } else {
             [x, y]
         };
@@ -16,61 +20,20 @@ impl Builder {
         let reg = xmm(dst).context("expected XMM destination")?;
         let rhs = self.packed_source(src, 16)?;
         let ty = Type::I16;
-        let mut min = self.emit(
-            ty,
-            Op::Extract {
-                source: rhs[0],
-                offset: 0,
-            },
-        );
+        let mut min = self.extract(ty, rhs[0], 0);
         let mut index = self.constant(ty, 0);
         // Strict unsigned comparison keeps the first index on ties.
         for i in 1..8u8 {
-            let word = self.emit(
-                ty,
-                Op::Extract {
-                    source: rhs[usize::from(i / 4)],
-                    offset: 16 * (i % 4),
-                },
-            );
+            let word = self.extract(ty, rhs[usize::from(i / 4)], 16 * (i % 4));
             let condition = self.lane_lt(ty, word, min, false);
             let position = self.constant(ty, u64::from(i));
-            min = self.emit(
-                ty,
-                Op::Select {
-                    condition,
-                    yes: word,
-                    no: min,
-                },
-            );
-            index = self.emit(
-                ty,
-                Op::Select {
-                    condition,
-                    yes: position,
-                    no: index,
-                },
-            );
+            min = self.select(ty, condition, word, min);
+            index = self.select(ty, condition, position, index);
         }
         let zero = self.constant(I64, 0);
-        let base = self.emit(
-            I64,
-            Op::Insert {
-                base: zero,
-                part: min,
-                offset: 0,
-            },
-        );
-        let low = self.emit(
-            I64,
-            Op::Insert {
-                base,
-                part: index,
-                offset: 16,
-            },
-        );
-        self.set_lane(reg, 0, low);
-        self.set_lane(reg, 1, zero);
+        let base = self.insert(I64, zero, min, 0);
+        let low = self.insert(I64, base, index, 16);
+        self.set_pair(reg, [low, zero]);
         Ok(())
     }
 
@@ -132,208 +95,101 @@ impl Builder {
 
     fn narrow_lane(&mut self, value: Value, ty: Type, signed: bool) -> Value {
         let width = ty.bits() - u8::from(signed);
-        let lo = self.constant(
-            I32,
-            if signed {
-                u64::from(0u32.wrapping_sub(1 << width))
-            } else {
-                0
-            },
-        );
+        let min = if signed {
+            0u32.wrapping_sub(1 << width)
+        } else {
+            0
+        };
+        let lo = self.constant(I32, u64::from(min));
         let hi = self.constant(I32, (1 << width) - 1);
         let below = self.lane_lt(I32, value, lo, true);
         let above = self.lane_lt(I32, hi, value, true);
-        let floor = self.emit(
-            I32,
-            Op::Select {
-                condition: below,
-                yes: lo,
-                no: value,
-            },
-        );
-        let value = self.emit(
-            I32,
-            Op::Select {
-                condition: above,
-                yes: hi,
-                no: floor,
-            },
-        );
-        self.emit(
-            ty,
-            Op::Extract {
-                source: value,
-                offset: 0,
-            },
-        )
+        let floor = self.select(I32, below, lo, value);
+        let value = self.select(I32, above, hi, floor);
+        self.extract(ty, value, 0)
     }
 
-    pub(in crate::ir::lift) fn packed_math(
+    // Both SSE and VEX comparisons use an all-ones mask for true.
+    pub(super) fn element_word(
         &mut self,
-        name: &str,
-        dst: Operand,
-        src: Operand,
-    ) -> Result<()> {
-        let reg = xmm(dst).context("expected XMM destination")?;
-        let rhs = self.packed_source(src, 16)?;
-        let ty = match name {
-            "paddsb" | "paddusb" | "psubsb" | "psubusb" | "pavgb" | "pmaxsb" | "pminsb"
-            | "pabsb" => Type::I8,
-            "pmulld" | "pmaxsd" | "pminsd" | "pmaxud" | "pminud" | "pabsd" => I32,
-            _ => Type::I16,
-        };
-        for lane in [0, 1] {
-            let l = self.read(Vector { reg, lane });
-            let r = rhs[usize::from(lane)];
-            let result = match name {
-                "psadbw" => {
-                    let mut sum = self.constant(I64, 0);
-                    for i in 0..8 {
-                        let [x, y] = [l, r].map(|source| {
-                            self.emit(
-                                Type::I8,
-                                Op::Extract {
-                                    source,
-                                    offset: i * 8,
-                                },
-                            )
-                        });
-                        let condition = self.lane_lt(Type::I8, x, y, false);
-                        let yes = self.binary(Type::I8, Binary::Sub, y, x);
-                        let no = self.binary(Type::I8, Binary::Sub, x, y);
-                        let source = self.emit(Type::I8, Op::Select { condition, yes, no });
-                        let term = self.emit(
-                            I64,
-                            Op::Extend {
-                                source,
-                                signed: false,
-                            },
-                        );
-                        sum = self.binary(I64, Binary::Add, sum, term);
-                    }
-                    sum
+        ty: Type,
+        rule: Element,
+        lhs: Value,
+        rhs: Value,
+    ) -> Value {
+        use Element::*;
+        self.binary_word(ty, lhs, rhs, |b, x, y| {
+            match rule {
+                Absolute => {
+                    let zero = b.constant(ty, 0);
+                    let condition = b.lane_lt(ty, y, zero, true);
+                    let yes = b.binary(ty, Binary::Sub, zero, y);
+                    b.select(ty, condition, yes, y)
                 }
-                "pmuldq" => {
-                    let [x, y] = [l, r].map(|source| {
-                        let source = self.emit(I32, Op::Extract { source, offset: 0 });
-                        self.emit(
-                            I64,
-                            Op::Extend {
-                                source,
-                                signed: true,
-                            },
-                        )
-                    });
-                    self.binary(I64, Binary::Mul, x, y)
+                Average | RoundedProduct => {
+                    let mul = matches!(rule, RoundedProduct);
+                    let [a, c] = [x, y].map(|source| b.extend(I32, source, mul));
+                    let v = b.binary(I32, if mul { Binary::Mul } else { Binary::Add }, a, c);
+                    let bias = b.constant(I32, if mul { 16384 } else { 1 });
+                    let source = b.binary(I32, Binary::Add, v, bias);
+                    b.extract(ty, source, if mul { 15 } else { 1 })
                 }
-                "pmaddubsw" => self.assemble(Type::I16, |b, i| {
-                    let [x, y] = [0, 8].map(|part| {
-                        let [a, c] = [(l, false), (r, true)].map(|(source, signed)| {
-                            let source = b.emit(
-                                Type::I8,
-                                Op::Extract {
-                                    source,
-                                    offset: i * 16 + part,
-                                },
-                            );
-                            b.emit(I32, Op::Extend { source, signed })
-                        });
-                        b.binary(I32, Binary::Mul, a, c)
-                    });
-                    let sum = b.binary(I32, Binary::Add, x, y);
-                    b.narrow_lane(sum, Type::I16, true)
-                }),
-                _ => self.assemble(ty, |b, i| {
-                    let [x, y] = [l, r].map(|source| {
-                        b.emit(
-                            ty,
-                            Op::Extract {
-                                source,
-                                offset: i * ty.bits(),
-                            },
-                        )
-                    });
-                    match name {
-                        "pmulld" => b.binary(ty, Binary::Mul, x, y),
-                        "pmulhw" | "pmulhuw" => b.binary(
-                            ty,
-                            if name == "pmulhw" {
-                                Binary::SMulHigh
-                            } else {
-                                Binary::UMulHigh
-                            },
-                            x,
-                            y,
-                        ),
-                        "pabsb" | "pabsw" | "pabsd" => {
-                            let zero = b.constant(ty, 0);
-                            let condition = b.lane_lt(ty, y, zero, true);
-                            let yes = b.binary(ty, Binary::Sub, zero, y);
-                            b.emit(
-                                ty,
-                                Op::Select {
-                                    condition,
-                                    yes,
-                                    no: y,
-                                },
-                            )
-                        }
-                        s if s.starts_with("pmin") || s.starts_with("pmax") => {
-                            let condition = b.lane_lt(ty, x, y, !s.contains('u'));
-                            let (yes, no) = if s.starts_with("pmin") {
-                                (x, y)
-                            } else {
-                                (y, x)
-                            };
-                            b.emit(ty, Op::Select { condition, yes, no })
-                        }
-                        _ => {
-                            let signed = !matches!(
-                                name,
-                                "paddusb" | "paddusw" | "psubusb" | "pavgb" | "pavgw"
-                            );
-                            let [a, c] =
-                                [x, y].map(|source| b.emit(I32, Op::Extend { source, signed }));
-                            if matches!(name, "pavgb" | "pavgw" | "pmulhrsw") {
-                                let mul = name == "pmulhrsw";
-                                let v = b.binary(
-                                    I32,
-                                    if mul { Binary::Mul } else { Binary::Add },
-                                    a,
-                                    c,
-                                );
-                                let bias = b.constant(I32, if mul { 16384 } else { 1 });
-                                let source = b.binary(I32, Binary::Add, v, bias);
-                                b.emit(
-                                    ty,
-                                    Op::Extract {
-                                        source,
-                                        offset: if mul { 15 } else { 1 },
-                                    },
-                                )
-                            } else {
-                                let v = b.binary(
-                                    I32,
-                                    if name.starts_with("padd") {
-                                        Binary::Add
-                                    } else {
-                                        Binary::Sub
-                                    },
-                                    a,
-                                    c,
-                                );
-                                b.narrow_lane(v, ty, signed)
-                            }
-                        }
-                    }
-                }),
-            };
-            self.set_lane(reg, lane, result);
-        }
-        Ok(())
+                Equal | Greater => {
+                    let predicate = if matches!(rule, Greater) {
+                        let [left, right] = b.biased(ty, x, y);
+                        b.binary(Type::I1, Binary::Ult, right, left)
+                    } else {
+                        b.binary(Type::I1, Binary::Eq, x, y)
+                    };
+                    b.extend(ty, predicate, true)
+                }
+                Min(signed) | Max(signed) => {
+                    let condition = b.lane_lt(ty, x, y, signed);
+                    let (yes, no) = if matches!(rule, Min(..)) {
+                        (x, y)
+                    } else {
+                        (y, x)
+                    };
+                    b.select(ty, condition, yes, no)
+                }
+                // Keep the existing borrow-select form for unsigned words.
+                Saturate(Binary::Sub, false) if ty == Type::I16 => {
+                    let borrow = b.lane_lt(ty, x, y, false);
+                    let zero = b.constant(ty, 0);
+                    let diff = b.binary(ty, Binary::Sub, x, y);
+                    b.select(ty, borrow, zero, diff)
+                }
+                Saturate(kind, signed) => {
+                    let [a, c] = [x, y].map(|v| b.extend(I32, v, signed));
+                    let value = b.binary(I32, kind, a, c);
+                    b.narrow_lane(value, ty, signed)
+                }
+            }
+        })
     }
-}
-impl Builder {
+
+    // PMADDWD sums two signed products modulo 2^32. PMADDUBSW uses
+    // unsigned bytes on the left and saturates the sum to a signed word.
+    pub(super) fn dot_word(&mut self, ty: Type, l: Value, r: Value) -> Value {
+        let bytes = ty == Type::I8;
+        let out = if bytes { Type::I16 } else { I32 };
+        self.assemble(out, |b, i| {
+            let [x, y] = [0, ty.bits()].map(|part| {
+                let [a, c] = [(l, !bytes), (r, true)].map(|(source, signed)| {
+                    let v = b.extract(ty, source, i * out.bits() + part);
+                    b.extend(I32, v, signed)
+                });
+                b.binary(I32, Binary::Mul, a, c)
+            });
+            let sum = b.binary(I32, Binary::Add, x, y);
+            if bytes {
+                b.narrow_lane(sum, out, true)
+            } else {
+                sum
+            }
+        })
+    }
+
     pub(in crate::ir::lift) fn move_extend_lanes(
         &mut self,
         name: &str,
@@ -341,38 +197,20 @@ impl Builder {
         src: Operand,
     ) -> Result<()> {
         let reg = xmm(dst).context("expected XMM destination")?;
-        let (from, to) = match &name[6..] {
-            "bw" => (Type::I8, Type::I16),
-            "bd" => (Type::I8, I32),
-            "bq" => (Type::I8, I64),
-            "wd" => (Type::I16, I32),
-            "wq" => (Type::I16, I64),
-            "dq" => (I32, I64),
-            _ => anyhow::bail!("unsupported extension"),
+        let Some(Rule::Widen(from, to, signed)) = binary_rule(name) else {
+            anyhow::bail!("unsupported extension");
         };
         let input = if let Some(reg) = xmm(src) {
             self.read(Vector { reg, lane: 0 })
         } else {
             self.source(src, super::super::width(src)?)?
         };
-        let signed = name.starts_with("pmovsx");
         for lane in [0, 1] {
-            let extract = |b: &mut Self, i| {
+            let value = self.assemble(to, |b, i| {
                 let offset = (lane * (64 / to.bits()) + i) * from.bits();
-                let source = b.emit(
-                    from,
-                    Op::Extract {
-                        source: input,
-                        offset,
-                    },
-                );
-                b.emit(to, Op::Extend { source, signed })
-            };
-            let value = if to == I64 {
-                extract(self, 0)
-            } else {
-                self.assemble(to, extract)
-            };
+                let source = b.extract(from, input, offset);
+                b.extend(to, source, signed)
+            });
             self.set_lane(reg, lane, value);
         }
         Ok(())
@@ -402,12 +240,12 @@ impl Builder {
             let part = if width == ty {
                 source
             } else {
-                self.emit(ty, Op::Extract { source, offset: 0 })
+                self.extract(ty, source, 0)
             };
             let value = if ty == I64 {
                 part
             } else {
-                self.emit(I64, Op::Insert { base, part, offset })
+                self.insert(I64, base, part, offset)
             };
             self.set_lane(reg, lane, value);
         } else {
@@ -415,24 +253,12 @@ impl Builder {
             let source = if ty == I64 {
                 base
             } else {
-                self.emit(
-                    ty,
-                    Op::Extract {
-                        source: base,
-                        offset,
-                    },
-                )
+                self.extract(ty, base, offset)
             };
             let value = if place.ty() == ty {
                 source
             } else {
-                self.emit(
-                    place.ty(),
-                    Op::Extend {
-                        source,
-                        signed: false,
-                    },
-                )
+                self.extend(place.ty(), source, false)
             };
             self.write_place(place, value)?;
         }
@@ -445,63 +271,19 @@ impl Builder {
         let masks = self.packed_source(src, 16)?;
         for lane in [0, 1] {
             let result = self.assemble(Type::I8, |b, i| {
-                let m = b.emit(
-                    Type::I8,
-                    Op::Extract {
-                        source: masks[usize::from(lane)],
-                        offset: i * 8,
-                    },
-                );
+                let m = b.extract(Type::I8, masks[usize::from(lane)], i * 8);
                 let zero = b.constant(Type::I8, 0);
-                let upper = b.emit(
-                    Type::I1,
-                    Op::Extract {
-                        source: m,
-                        offset: 3,
-                    },
-                );
-                let clear = b.emit(
-                    Type::I1,
-                    Op::Extract {
-                        source: m,
-                        offset: 7,
-                    },
-                );
-                let source = b.emit(
-                    I64,
-                    Op::Select {
-                        condition: upper,
-                        yes: hi,
-                        no: lo,
-                    },
-                );
+                let upper = b.extract(Type::I1, m, 3);
+                let clear = b.extract(Type::I1, m, 7);
+                let source = b.select(I64, upper, hi, lo);
                 let mask = b.constant(Type::I8, 7);
                 let low = b.binary(Type::I8, Binary::And, m, mask);
-                let index = b.emit(
-                    I64,
-                    Op::Extend {
-                        source: low,
-                        signed: false,
-                    },
-                );
+                let index = b.extend(I64, low, false);
                 let eight = b.constant(I64, 8);
                 let shift = b.binary(I64, Binary::Mul, index, eight);
                 let shifted = b.binary(I64, Binary::LShr, source, shift);
-                let byte = b.emit(
-                    Type::I8,
-                    Op::Extract {
-                        source: shifted,
-                        offset: 0,
-                    },
-                );
-                b.emit(
-                    Type::I8,
-                    Op::Select {
-                        condition: clear,
-                        yes: zero,
-                        no: byte,
-                    },
-                )
+                let byte = b.extract(Type::I8, shifted, 0);
+                b.select(Type::I8, clear, zero, byte)
             });
             self.set_lane(reg, lane, result);
         }

@@ -26,8 +26,6 @@ ret
 
 #[test]
 fn initialization_survives_shared_restores_without_combining_partial_paths() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     for (name, left, right) in [
         ("full", "movq %rdx,(%r10)", "movq %rcx,(%r10)"),
@@ -36,13 +34,9 @@ fn initialization_survives_shared_restores_without_combining_partial_paths() {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-push %rbx
-.seh_pushreg rbx
-sub $48,%rsp
-.seh_stackalloc 48
+seh_func {name}
+seh_push rbx
+seh_alloc 48
 .seh_endprologue
 lea 32(%rsp),%r10
 test %ecx,%ecx
@@ -57,13 +51,11 @@ add $48,%rsp
 jmp 4f
 3: add $48,%rsp
 4: pop %rbx
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.join("init.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "init");
+    let bytes = assemble("init", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compile = |name| compile_with_boundaries(&a, entry(&a, name), 4);
     let body = compile("full").unwrap();
@@ -464,38 +456,16 @@ int main(void) {
 
 #[test]
 fn output_proof_keeps_tail_status_unknown_and_checks_both_exchange_operands() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    for (name, helper, ok) in [
-        (
-            "after_swap",
-            "mov %rdx,%rax\nxchg %ah,%al\nmov %rax,(%rcx)\nret",
-            true,
-        ),
-        ("lost_pointer", "xchg %rcx,%r9\nmov %rax,(%rcx)\nret", false),
-        ("partial", "mov %edx,(%rcx)\njmp *%r8", false),
-        (
-            "tail_all",
-            "test %edx,%edx\nje 1f\nmov %rdx,(%rcx)\njmp *%r8\n1: movq $1,(%rcx)\nret",
-            true,
-        ),
-        (
-            "tail_gap",
-            "test %edx,%edx\nje 1f\njmp *%r8\n1: movq $1,(%rcx)\nret",
-            false,
-        ),
-        (
-            "scaled",
-            "mov $3,%eax\nshl $2,%eax\ncmp $12,%eax\njne 1f\nmov %rdx,(%rcx)\n1: ret",
-            true,
-        ),
-        (
-            "scaled_short",
-            "mov $3,%eax\nshl $2,%eax\ncmp $13,%eax\njne 1f\nmov %rdx,(%rcx)\n1: ret",
-            false,
-        ),
-    ] {
+    for (name, helper, ok) in asm_cases! {
+        after_swap => ("mov %rdx,%rax\nxchg %ah,%al\nmov %rax,(%rcx)\nret", true),
+        lost_pointer => ("xchg %rcx,%r9\nmov %rax,(%rcx)\nret", false),
+        partial => ("mov %edx,(%rcx)\njmp *%r8", false),
+        tail_all => ("test %edx,%edx\nje 1f\nmov %rdx,(%rcx)\njmp *%r8\n1: movq $1,(%rcx)\nret", true),
+        tail_gap => ("test %edx,%edx\nje 1f\njmp *%r8\n1: movq $1,(%rcx)\nret", false),
+        scaled => ("mov $3,%eax\nshl $2,%eax\ncmp $12,%eax\njne 1f\nmov %rdx,(%rcx)\n1: ret", true),
+        scaled_short => ("mov $3,%eax\nshl $2,%eax\ncmp $13,%eax\njne 1f\nmov %rdx,(%rcx)\n1: ret", false),
+    } {
         let label = if ok { "valid" } else { "invalid" };
         writeln!(asm,".globl {label}_{name}\n.seh_proc {label}_{name}\n{label}_{name}:\nsub $40,%rsp\n.seh_stackalloc 40\n.seh_endprologue\nlea 32(%rsp),%rcx\ncall helper_{name}\nmov 32(%rsp),%rax\nadd $40,%rsp\nret\n.seh_endproc\n.seh_proc helper_{name}\nhelper_{name}:\n.seh_endprologue\n{helper}\n.seh_endproc").unwrap();
     }
@@ -503,25 +473,15 @@ fn output_proof_keeps_tail_status_unknown_and_checks_both_exchange_operands() {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40
 lea 32(%rsp),%rcx
 call nested_{name}
 test %eax,%eax
 jne 1f
 mov 32(%rsp),%rax
 1: add $40,%rsp
-ret
-.seh_endproc
-.seh_proc nested_{name}
-nested_{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func nested_{name}, 40, local=1
 xchg %ah,%al
 test %edx,%edx
 jne 2f
@@ -531,20 +491,15 @@ jmp 3f
 2: mov $0,%ecx
 call status_{name}
 3: add $40,%rsp
-ret
-.seh_endproc
-.seh_proc status_{name}
-status_{name}:
-.seh_endprologue
+seh_return
+seh_func status_{name}, 0, local=1
 mov {result},%eax
-ret
-.seh_endproc
+seh_return
 "#
         )
         .unwrap();
     }
-    fs::write(dir.join("proof.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "proof");
+    let bytes = assemble("proof", asm);
     let a = Analyzer::new(&bytes).unwrap();
     for name in [
         "valid_after_swap",
@@ -576,14 +531,9 @@ ret
 fn observations_do_not_authorize_skipped_or_invented_stores() {
     use std::collections::BTreeSet;
     use volcanica::codegen::framed::CallerIndex;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let asm = r#"
 .text
-.globl maybe_write
-.seh_proc maybe_write
-maybe_write:
-.seh_endprologue
+seh_func maybe_write, 0
 movb $7,4(%rcx)
 test %edx,%edx
 jne 1f
@@ -591,23 +541,14 @@ movl $17,(%rcx)
 xor %eax,%eax
 ret
 1: mov $1,%eax
-ret
-.seh_endproc
-.globl unsafe_read
-.seh_proc unsafe_read
-unsafe_read:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func unsafe_read, 40
 lea 32(%rsp),%rcx
 call maybe_write
 mov 32(%rsp),%eax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#;
-    fs::write(dir.join("review.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "review");
+    let bytes = assemble("review", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let mut index = CallerIndex::build(&a).unwrap();
     let target = entry(&a, "maybe_write");
@@ -670,17 +611,12 @@ ret
 fn aligned_fills_require_gap_free_coverage() {
     use std::collections::BTreeSet;
     use volcanica::codegen::framed::CallerIndex;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     for (name, shift) in [("filled", 3), ("gap", 4)] {
         asm.push_str(&format!(
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-push %rdi
-.seh_pushreg %rdi
+seh_func {name}
+seh_push rdi
 .seh_endprologue
 test %rcx,%rcx
 je 1f
@@ -706,26 +642,17 @@ pop %rdi
 ret
 1: mov $1,%eax
 pop %rdi
-ret
-.seh_endproc
-.globl read_{name}
-.seh_proc read_{name}
-read_{name}:
-sub $88,%rsp
-.seh_stackalloc 88
-.seh_endprologue
+seh_return
+seh_func read_{name}, 88
 lea 32(%rsp),%rcx
 call {name}
 movb $1,56(%rsp)
 mov 56(%rsp),%eax
-add $88,%rsp
-ret
-.seh_endproc
+seh_return 88
 "#
         ));
     }
-    fs::write(dir.join("fill.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "fill");
+    let bytes = assemble("fill", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let mut index = CallerIndex::build(&a).unwrap();
     let (body, _) = index
@@ -770,8 +697,6 @@ ret
 #[test]
 fn global_context_requires_every_predecessor_and_no_clobber() {
     use volcanica::codegen::framed::CallerIndex;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#"
 .data
@@ -780,20 +705,13 @@ ready: .long 0
 other: .long 0
 .quad private_callback
 .text
-.seh_proc tail_init
-tail_init:
-.seh_endprologue
+seh_func tail_init, 0, local=1
 jmp init_ok
 .seh_endproc
-.seh_proc init_ok
-init_ok:
-.seh_endprologue
+seh_func init_ok, 0, local=1
 movl $1,ready(%rip)
-ret
-.seh_endproc
-.seh_proc maybe_init
-maybe_init:
-.seh_endprologue
+seh_return
+seh_func maybe_init, 0, local=1
 test %edx,%edx
 jne 1f
 movl $1,ready(%rip)
@@ -801,21 +719,12 @@ xor %eax,%eax
 ret
 1: movl $0,ready(%rip)
 mov $1,%eax
-ret
-.seh_endproc
-.globl clear_ready
-.seh_proc clear_ready
-clear_ready:
-.seh_endprologue
+seh_return
+seh_func clear_ready, 0
 movl $0,ready(%rip)
-ret
-.seh_endproc
-.globl sink
-.seh_proc sink
-sink:
-.seh_endprologue
-ret
-.seh_endproc
+seh_return
+seh_func sink, 0
+seh_return
 "#,
     );
     for (name, op) in [
@@ -835,106 +744,50 @@ ret
     ] {
         asm.push_str(&format!(".seh_proc {name}\n{name}:\nsub $40,%rsp\n.seh_stackalloc 40\n.seh_endprologue\n{op}\nadd $40,%rsp\nret\n.seh_endproc\n"));
     }
-    let cases = [
-        (
-            "seed_root",
+    let cases = asm_cases! {
+        seed_root => (
             "movl $1,ready(%rip)\ncall private_a\ncall private_conflict\ncall private_callback\nmovl $0,ready(%rip)\ncall private_conflict\ncall private_reset",
             false,
         ),
-        ("chain_entry", "call init_chain\ncall chain_middle", true),
-        ("chain_middle", "call chain_inner", false),
-        ("chain_inner", "call keep_chain", false),
-        ("nested_reg", "mov $1,%eax\nmov %eax,ready(%rip)", true),
-        (
-            "nested_loop",
-            "movl $1,ready(%rip)\n1: call keep_chain\ndec %ecx\njne 1b",
-            true,
-        ),
-        (
-            "nested_loop_clear",
-            "movl $1,ready(%rip)\ntest %ecx,%ecx\nje 1f\ncall clear_chain\n1:",
-            false,
-        ),
-        ("nested_tail", "call tail_init", true),
-        (
-            "nested_barrier",
-            "call init_chain\nlock orq $0,(%rsp)",
-            true,
-        ),
-        ("nested_read", "mov ready(%rip),%eax", false),
-        ("nested_init", "call init_chain", true),
-        (
-            "nested_clear",
-            "movl $1,ready(%rip)\ncall clear_chain",
-            false,
-        ),
-        ("nested_keep", "movl $1,ready(%rip)\ncall keep_chain", true),
-        (
-            "nested_overlap",
-            "movl $1,ready(%rip)\ncall partial_chain",
-            false,
-        ),
-        (
-            "nested_status",
-            "call maybe_chain\ntest %eax,%eax\njne 2f",
-            true,
-        ),
-        ("nested_unchecked", "call maybe_chain", false),
-        (
-            "nested_recursive",
-            "movl $1,ready(%rip)\ncall recur_chain",
-            false,
-        ),
-        (
-            "nested_opaque",
-            "movl $1,ready(%rip)\ncall opaque_chain",
-            false,
-        ),
-        ("nested_recover", "call opaque_chain\ncall init_chain", true),
-        (
-            "checked",
-            "mov ready(%rip),%eax\ntest %eax,%eax\nje 2f",
-            true,
-        ),
-        ("zero", "cmpl $0,ready(%rip)\njne 2f", false),
-        ("written", "movl $1,ready(%rip)", true),
-        (
-            "reset_after",
-            "movl $1,ready(%rip)\nmovl $0,ready(%rip)",
-            false,
-        ),
-        ("aliased", "movl $1,ready(%rip)\nmovb $0,(%rcx)", false),
-        (
-            "intervening",
-            "movl $1,ready(%rip)\ncall clear_ready",
-            false,
-        ),
-        ("preserved", "movl $1,ready(%rip)\ncall sink", true),
-        (
-            "join_paths",
-            "test %edx,%edx\nje 1f\nmovl $1,ready(%rip)\n1:",
-            false,
-        ),
-    ];
+        chain_entry => ("call init_chain\ncall chain_middle", true),
+        chain_middle => ("call chain_inner", false),
+        chain_inner => ("call keep_chain", false),
+        nested_reg => ("mov $1,%eax\nmov %eax,ready(%rip)", true),
+        nested_loop => ("movl $1,ready(%rip)\n1: call keep_chain\ndec %ecx\njne 1b", true),
+        nested_loop_clear => ("movl $1,ready(%rip)\ntest %ecx,%ecx\nje 1f\ncall clear_chain\n1:", false),
+        nested_tail => ("call tail_init", true),
+        nested_barrier => ("call init_chain\nlock orq $0,(%rsp)", true),
+        nested_read => ("mov ready(%rip),%eax", false),
+        nested_init => ("call init_chain", true),
+        nested_clear => ("movl $1,ready(%rip)\ncall clear_chain", false),
+        nested_keep => ("movl $1,ready(%rip)\ncall keep_chain", true),
+        nested_overlap => ("movl $1,ready(%rip)\ncall partial_chain", false),
+        nested_status => ("call maybe_chain\ntest %eax,%eax\njne 2f", true),
+        nested_unchecked => ("call maybe_chain", false),
+        nested_recursive => ("movl $1,ready(%rip)\ncall recur_chain", false),
+        nested_opaque => ("movl $1,ready(%rip)\ncall opaque_chain", false),
+        nested_recover => ("call opaque_chain\ncall init_chain", true),
+        checked => ("mov ready(%rip),%eax\ntest %eax,%eax\nje 2f", true),
+        zero => ("cmpl $0,ready(%rip)\njne 2f", false),
+        written => ("movl $1,ready(%rip)", true),
+        reset_after => ("movl $1,ready(%rip)\nmovl $0,ready(%rip)", false),
+        aliased => ("movl $1,ready(%rip)\nmovb $0,(%rcx)", false),
+        intervening => ("movl $1,ready(%rip)\ncall clear_ready", false),
+        preserved => ("movl $1,ready(%rip)\ncall sink", true),
+        join_paths => ("test %edx,%edx\nje 1f\nmovl $1,ready(%rip)\n1:", false),
+    };
     for (name, guard, _) in cases {
         asm.push_str(&format!(
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40
 {guard}
 call sink
 2: add $40,%rsp
-ret
-.seh_endproc
+seh_return
 "#
         ));
     }
-    fs::write(dir.join("ctx.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "ctx");
+    let bytes = assemble("ctx", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = CallerIndex::build(&a).unwrap();
     let flag = a

@@ -122,14 +122,7 @@ fn changing_words_and_registers_flow_through_the_exit() {
         "bypass_guard",
     ];
     for (i, name) in names.into_iter().enumerate() {
-        let (&entry, _) = a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, exports)| exports.iter().any(|n| n == name))
-            .unwrap();
-        let f = ir::lift_at(&a, entry).unwrap();
-        let (opt, _) = f.optimize().unwrap();
+        let (entry, f, opt) = lift_export(&a, name);
         let graph = f.visit_states().unwrap();
         assert_eq!(graph.limit, None, "{name}");
         let bits = graph.return_rax.unwrap();
@@ -137,16 +130,7 @@ fn changing_words_and_registers_flow_through_the_exit() {
         let evolution = &doc.full["cross_block"]["iterations"]["evolution"];
         assert_eq!(evolution["limited"], false);
         let loops = evolution["loops"].as_array().unwrap();
-        for row in &rows {
-            let args = BTreeMap::from([(Rcx, row[0]), (Rdx, row[1]), (R8, row[2]), (Rsp, 0x2008)]);
-            let (run, _) = f.run_checked(&opt, &args, &mem, 5000).unwrap();
-            assert_eq!(
-                run.outputs[&Rax].concrete(Type::I64),
-                Some(row[i + 3]),
-                "{name} {args:?}"
-            );
-            assert_eq!(bits.value, bits.known & row[i + 3], "{name} {args:?}");
-        }
+        check_native_rows(name, i, &rows, &f, &opt, &mem, bits);
         if name == "different_updates" {
             assert!(loops.is_empty());
             assert_eq!(bits.known, 0);
@@ -257,14 +241,7 @@ fn loop_exit_joins_pair_registers_and_memory_by_edge() {
     assert_eq!(rows.len(), 512);
     let mut replayed = 0;
     for (i, name) in names.into_iter().enumerate() {
-        let (&entry, _) = a
-            .map()
-            .exports
-            .iter()
-            .find(|(_, exports)| exports.iter().any(|n| n == name))
-            .unwrap();
-        let f = ir::lift_at(&a, entry).unwrap();
-        let (opt, _) = f.optimize().unwrap();
+        let (entry, f, opt) = lift_export(&a, name);
         let graph = f.visit_states().unwrap();
         assert_eq!(graph.limit, None, "{name}");
         let bits = graph.return_rax.unwrap();
@@ -274,16 +251,7 @@ fn loop_exit_joins_pair_registers_and_memory_by_edge() {
         let analysis = &evo["loops"][0]["reconvergence"];
         let results = rows.iter().map(|r| r[i + 3]).collect::<BTreeSet<_>>();
 
-        for row in &rows {
-            let args = BTreeMap::from([(Rcx, row[0]), (Rdx, row[1]), (R8, row[2]), (Rsp, 0x2008)]);
-            let (run, _) = f.run_checked(&opt, &args, &mem, 5000).unwrap();
-            assert_eq!(
-                run.outputs[&Rax].concrete(Type::I64),
-                Some(row[i + 3]),
-                "{name} {args:?}"
-            );
-            assert_eq!(bits.value, bits.known & row[i + 3], "{name} {args:?}");
-        }
+        check_native_rows(name, i, &rows, &f, &opt, &mem, bits);
         if matches!(name, "external_arm" | "fence_arm") {
             assert!(analysis.is_null(), "{name}");
             assert_eq!(bits.known, 0);

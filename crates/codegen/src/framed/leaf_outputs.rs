@@ -65,26 +65,8 @@ fn discarded(block: &cfg::Block, budget: &mut usize) -> Option<()> {
         }
         match (i.mnemonic, i.operands.as_slice()) {
             ("movss", [dst, base_mem!("rsp" | "rbp", _, 32)]) if scratch_xmm(dst) => continue,
-            (
-                "mov",
-                [
-                    Register {
-                        name: "eax",
-                        bits: 32,
-                    },
-                    base_mem!("rsp" | "rbp", _, 32),
-                ],
-            )
-            | (
-                "lea",
-                [
-                    Register {
-                        name: "rax",
-                        bits: 64,
-                    },
-                    base_mem!("rsp" | "rbp", _, 0),
-                ],
-            ) => return Some(()),
+            ("mov", [gpr::EAX, base_mem!("rsp" | "rbp", _, 32)])
+            | ("lea", [gpr::RAX, base_mem!("rsp" | "rbp", _, 0)]) => return Some(()),
             _ => return None,
         }
     }
@@ -106,23 +88,7 @@ fn step(i: &Decoded, acc: &mut Accumulator, outputs: &BTreeSet<i32>) -> Option<(
         }
         Flow::Jump | Flow::Conditional => return i.direct_target().map(|_| ()),
         Flow::Next
-            if matches!(
-                i.mnemonic,
-                "mov"
-                    | "movsxd"
-                    | "lea"
-                    | "cmp"
-                    | "test"
-                    | "xor"
-                    | "add"
-                    | "sub"
-                    | "sar"
-                    | "shr"
-                    | "shl"
-                    | "and"
-                    | "or"
-                    | "nop"
-            ) || i.mnemonic.starts_with("cmov") =>
+            if ops::Proof::LeafOutput.allows(i.mnemonic) || i.mnemonic.starts_with("cmov") =>
         {
             ()
         }
@@ -131,13 +97,9 @@ fn step(i: &Decoded, acc: &mut Accumulator, outputs: &BTreeSet<i32>) -> Option<(
     // Unadjusted RSP. Saves and restores below the stack arguments
     // cannot carry an output pointer. Reject even partial slot aliases.
     match i.operands.as_slice() {
-        [
-            Register {
-                name: "rax",
-                bits: 64,
-            },
-            base_mem!("rsp", d, 64),
-        ] if i.mnemonic == "mov" && outputs.contains(d) && !matches!(acc, Output(_)) => {
+        [gpr::RAX, base_mem!("rsp", d, 64)]
+            if i.mnemonic == "mov" && outputs.contains(d) && !matches!(acc, Output(_)) =>
+        {
             *acc = Output(*d);
             return Some(());
         }
@@ -260,7 +222,7 @@ fn bounded(g: &cfg::Graph, outputs: &BTreeSet<i32>, budget: &mut usize) -> Optio
             return None;
         }
         for e in &b.edges {
-            let pc = u32::try_from(e.target_rva?).ok()?;
+            let pc = e.target_u32()?;
             if e.resolution != cfg::Resolution::Block
                 || pc <= b.begin_rva
                 || pending.insert(pc, acc).is_some_and(|old| old != acc)
@@ -313,7 +275,7 @@ pub(super) fn qualifies(
     // RAX may still hold the last output address on return. Require a
     // full kill before the caller can observe it or propagate an alias.
     let next = loc.rva.checked_add(u32::from(loc.instruction.len))?;
-    let b = &g.blocks[g.blocks.binary_search_by_key(&next, |b| b.begin_rva).ok()?];
+    let b = g.block_at(next)?;
     if !incoming {
         return None;
     }

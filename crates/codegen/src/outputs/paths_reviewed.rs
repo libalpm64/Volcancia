@@ -110,31 +110,7 @@ pub(in crate::framed) fn review(
     candidates: &Bytes,
 ) -> WriteReview {
     let mut report = ReadProof::default();
-    let mut solver = Solver {
-        bodies: None,
-        image,
-        report: &mut report,
-        refine: true,
-        origins: true,
-        focused: true,
-        projected: true,
-        sources: true,
-        conditional: true,
-        effects: true,
-        partitioned: true,
-        reviewing: true,
-        relational: false,
-        focus: None,
-        targeted: false,
-        verified: None,
-        probe: None,
-        recursive: BTreeMap::new(),
-        callbacks: &[],
-        cache: BTreeMap::new(),
-        terminating: BTreeMap::new(),
-        active: BTreeSet::new(),
-        budget: 180000,
-    };
+    let mut solver = Solver::new(image, &mut report, Mode::Review);
     let summary = solver.summary(entry, Inputs::default());
     let mut review = WriteReview {
         visits: report.visits,

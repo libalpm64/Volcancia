@@ -233,157 +233,10 @@ fn no_write(i: &Decoded) -> bool {
 fn single_dest(i: &Decoded) -> bool {
     i.repeat_width().is_none()
         && ((i.mnemonic == "read_cr8" || ops::integer(i.mnemonic)
+            || volcanica_ir::simd_rules::single_destination(i.mnemonic)
             || matches!(
                 i.mnemonic,
-                "blendps" | "blendpd" | "pblendw" | "psrldq"
-                    | "pslldq"
-                    | "psrlq"
-                    | "psrld"
-                    | "psrlw"
-                    | "psllq"
-                    | "pslld"
-                    | "psllw"
-                    | "psraw"
-                    | "psrad"
-                    | "movss"
-                    | "movsd"
-                    | "movd"
-                    | "movq"
-                    | "movaps"
-                    | "movups"
-                    | "movapd"
-                    | "movupd"
-                    | "movdqa"
-                    | "movdqu"
-                    | "xorps"
-                    | "xorpd"
-                    | "pxor"
-                    | "andps"
-                    | "andpd"
-                    | "orps"
-                    | "orpd"
-                    | "shufpd"
-                    | "shufps"
-                    | "addps"
-                    | "addpd"
-                    | "addss"
-                    | "addsd"
-                    | "subps"
-                    | "subpd"
-                    | "subss"
-                    | "subsd"
-                    | "mulps"
-                    | "mulpd"
-                    | "mulss"
-                    | "mulsd"
-                    | "divps"
-                    | "divpd"
-                    | "divss"
-                    | "divsd"
-                    | "cvtdq2ps"
-                    | "cvtdq2pd"
-                    | "cvtps2pd"
-                    | "cvtpd2ps"
-                    | "cvtsd2si"
-                    | "cvtss2si"
-                    | "cvttsd2si"
-                    | "cvttss2si"
-                    | "cvtss2sd"
-                    | "cvtsd2ss"
-                    | "cvtsi2ss"
-                    | "cvtsi2sd"
-                    | "unpcklpd"
-                    | "unpckhpd"
-                    | "unpcklps"
-                    | "unpckhps"
-                    | "movhlps"
-                    | "movlhps"
-                    | "movhpd"
-                    | "movlpd"
-                    | "movmskpd"
-                    | "movmskps"
-                    | "minpd"
-                    | "maxpd"
-                    | "minps"
-                    | "maxps"
-                    | "minss"
-                    | "maxss"
-                    | "minsd"
-                    | "maxsd"
-                    | "cmppd"
-                    | "cmpps"
-                    | "cmpss"
-                    | "cmpsd"
-                    | "sqrtpd"
-                    | "sqrtps"
-                    | "sqrtss"
-                    | "rsqrtss"
-                    | "rcpss"
-                    | "sqrtsd"
-                    | "pshufd"
-                    | "pshufb"
-                    | "pshufhw"
-                    | "pshuflw"
-                    | "pand"
-                    | "pandn"
-                    | "por"
-                    | "andnps"
-                    | "andnpd"
-                    | "paddb"
-                    | "paddw"
-                    | "paddd"
-                    | "paddq"
-                    | "psubb"
-                    | "psubw"
-                    | "psubd"
-                    | "psubq"
-                    | "pmullw"
-                    | "pmulld"
-                    | "pmuludq"
-                    | "pcmpeqb"
-                    | "pcmpeqw"
-                    | "pcmpeqd"
-                    | "pcmpeqq"
-                    | "pcmpgtb"
-                    | "pcmpgtw"
-                    | "pcmpgtd"
-                    | "pcmpgtq"
-                    | "punpcklbw"
-                    | "punpcklwd"
-                    | "punpckldq"
-                    | "punpcklqdq"
-                    | "punpckhbw"
-                    | "punpckhwd"
-                    | "punpckhdq"
-                    | "punpckhqdq"
-                    | "packsswb"
-                    | "packssdw"
-                    | "packuswb"
-                    | "packusdw"
-                    | "pinsrb"
-                    | "pinsrw"
-                    | "pinsrd"
-                    | "pinsrq"
-                    | "pextrb"
-                    | "pextrw"
-                    | "pextrd"
-                    | "pextrq"
-                    | "pminub"
-                    | "pmaxub"
-                    | "pminsw"
-                    | "pmaxsw"
-                    | "pminud"
-                    | "pmaxud"
-                    | "pminsd"
-                    | "pmaxsd"
-                    | "roundss"
-                    | "roundsd"
-                    | "movddup"
-                    | "movsldup"
-                    | "movshdup"
-                    | "movlps"
-                    | "movhps"
-                    | "shld"
+                "shld"
                     | "shrd"
                     | "andn"
                     | "bextr"
@@ -642,20 +495,11 @@ impl NonLocal {
             && self.has(7)
             && dst.mnemonic == "lea"
             && dst.modifier.is_none()
-            && matches!(
-                dst.operands.as_slice(),
-                [
-                    Register {
-                        name: "rdi",
-                        bits: 64
-                    },
-                    base_mem!(_, _, _)
-                ]
-            )
+            && matches!(dst.operands.as_slice(), [gpr::RDI, base_mem!(_, _, _)])
             && count.mnemonic == "mov"
             && count.modifier.is_none()
             && matches!(count.operands.as_slice(),
-                [Register {name:"ecx",bits:32},Immediate {raw,encoded_bits:32,..}]
+                [gpr::ECX,Immediate {raw,encoded_bits:32,..}]
                 if *raw > 0 && *raw <= i32::MAX as u64 / 8)
     }
     // The four byte-checked stack probes preserve the integer arguments
@@ -927,27 +771,8 @@ fn heap_or_null(a: &Analyzer<'_>, pc: u32) -> Option<()> {
                 continue;
             }
             match (i.mnemonic, i.operands.as_slice()) {
-                (
-                    "xor",
-                    [
-                        op @ Register {
-                            name: "eax",
-                            bits: 32,
-                        },
-                        other,
-                    ],
-                ) if op == other => continue 'next,
-                ("test" | "cmp", _)
-                | (
-                    "add",
-                    [
-                        Register {
-                            name: "rsp",
-                            bits: 64,
-                        },
-                        Immediate { .. },
-                    ],
-                ) => (),
+                ("xor", [op @ gpr::EAX, other]) if op == other => continue 'next,
+                ("test" | "cmp", _) | ("add", [gpr::RSP, Immediate { .. }]) => (),
                 ("pop", [r @ Register { bits: 64, .. }])
                     if reg_num(*r).is_some_and(nonvolatile) =>
                 {
@@ -1010,11 +835,7 @@ impl Origins {
         // An exceptional transfer restores the establisher frame, but
         // no normal-path temporary can be assumed to survive the catch.
         for pc in catches {
-            let index = g
-                .blocks
-                .binary_search_by_key(pc, |b| b.begin_rva)
-                .ok()
-                .context("missing catch block")?;
+            let index = g.block_index(*pc).context("missing catch block")?;
             ensure!(index != 0, "catch reenters prologue");
             let mut inherited = State([None; 16]);
             inherited.0[4] = Some(0);
@@ -1084,19 +905,7 @@ impl Origins {
                     }
                 }
                 if loc.instruction.mnemonic == "mov"
-                    && matches!(
-                        loc.instruction.operands.as_slice(),
-                        [
-                            Register {
-                                name: "rsp",
-                                bits: 64
-                            },
-                            Register {
-                                name: "r11",
-                                bits: 64
-                            }
-                        ]
-                    )
+                    && matches!(loc.instruction.operands.as_slice(), [gpr::RSP, gpr::R11])
                 {
                     let shared = if catches.is_empty() && resumes.is_empty() {
                         shared_epilogue_ret(g, index, loc, frame)
@@ -1124,16 +933,10 @@ impl Origins {
                     nl.set(0, true);
                 }
             }
-            let local = b
-                .edges
-                .iter()
-                .filter(|e| e.resolution == cfg::Resolution::Block && e.kind != cfg::EdgeKind::Call)
-                .filter_map(|e| e.target_rva.and_then(|v| u32::try_from(v).ok()));
+            let local = b.local_edges().filter_map(|e| e.target_u32());
             for target in local.chain(resumes.get(&b.end_rva).copied()) {
                 let next = g
-                    .blocks
-                    .binary_search_by_key(&target, |block| block.begin_rva)
-                    .ok()
+                    .block_index(target)
                     .context("unknown provenance successor")?;
                 let mut changed = false;
                 match &mut entries[next] {

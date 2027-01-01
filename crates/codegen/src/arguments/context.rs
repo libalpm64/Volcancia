@@ -231,7 +231,7 @@ impl CallerIndex<'_, '_> {
                     continue;
                 }
                 if edge.resolution == Resolution::Block {
-                    if let Some(dest) = edge.target_rva.and_then(|d| u32::try_from(d).ok()) {
+                    if let Some(dest) = edge.target_u32() {
                         parents.entry(dest).or_default().push((idx, edge.kind));
                     } else {
                         out.incomplete = true

@@ -115,10 +115,7 @@ pub(super) fn row_dispatch(
     {
         return None;
     }
-    let idx = g
-        .blocks
-        .binary_search_by_key(&b.begin_rva, |p| p.begin_rva)
-        .ok()?;
+    let idx = g.block_index(b.begin_rva)?;
     let prior = &g.blocks[idx.checked_sub(1)?];
     if prior.end_rva != b.begin_rva
         || roots.contains(&prior.begin_rva)
@@ -228,7 +225,7 @@ impl Image<'_, '_> {
                     for e in graph.edges() {
                         if e.resolution == Resolution::ExecutableGap
                             && matches!(e.kind, EdgeKind::Jump | EdgeKind::Call)
-                            && let Some(pc) = e.target_rva.and_then(|t| u32::try_from(t).ok())
+                            && let Some(pc) = e.target_u32()
                         {
                             index.add(pc, (owner, e.from_rva));
                         }

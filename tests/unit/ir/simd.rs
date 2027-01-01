@@ -1,3 +1,5 @@
+#[path = "../../common/graph.rs"]
+mod graph;
 use super::*;
 use crate::{Location, Snapshot, Type, cfg, lift_independent, x64};
 use std::collections::BTreeMap;
@@ -23,37 +25,12 @@ fn lane_semantics() {
 fn masked_access_only_touches_active_bytes() {
     use Location::*;
     for (mode, opcode) in [(0xc9, 0x6f), (0x49, 0x6f), (0x49, 0x7f)] {
-        let mut pc = 0;
-        let instructions = [
+        let code = [
             &[0xc4, 0xc1, 0xfb, 0x92, 0xca][..],
             &[0x62, 0xf1, 0x7f, mode, opcode, 1],
             &[0xc3],
-        ]
-        .into_iter()
-        .map(|bytes| {
-            let rva = pc;
-            let instruction = x64::decode_typed(bytes, rva).unwrap();
-            pc += u32::from(instruction.len);
-            cfg::Located { rva, instruction }
-        })
-        .collect();
-        let g = cfg::Graph {
-            range: cfg::CodeRange {
-                begin_rva: 0,
-                end_rva: pc,
-                unwind_rva: None,
-            },
-            origin: cfg::Origin::Runtime,
-            exception: None,
-            issues: vec![],
-            unvisited: vec![],
-            blocks: vec![cfg::Block {
-                begin_rva: 0,
-                end_rva: pc,
-                instructions,
-                edges: vec![],
-            }],
-        };
+        ];
+        let g = graph::runtime(0, code, graph::typed);
         let f = lift_independent(&g).unwrap();
         f.verify().unwrap();
         let lane = Vector { reg: 0, lane: 0 };
@@ -93,39 +70,16 @@ fn evex_reserved_and_round_trip() {
 }
 
 fn packed_graph(bytes: &[u8], slots: bool) -> cfg::Graph {
-    let mut pc = 0;
-    let instructions = [bytes, &[0xc3]]
-        .into_iter()
-        .map(|bytes| {
-            let rva = pc;
-            let instruction = if slots {
-                x64::decode_slot(bytes, rva)
-            } else {
-                x64::decode_typed(bytes, rva)
-            }
-            .unwrap();
-            assert_eq!(x64::encode::selected(&instruction).unwrap().bytes, bytes);
-            pc += u32::from(instruction.len);
-            cfg::Located { rva, instruction }
-        })
-        .collect();
-    cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0,
-            end_rva: pc,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-        blocks: vec![cfg::Block {
-            begin_rva: 0,
-            end_rva: pc,
-            instructions,
-            edges: vec![],
-        }],
-    }
+    graph::runtime(0, [bytes, &[0xc3]], |bytes, rva| {
+        let instruction = if slots {
+            x64::decode_slot(bytes, rva)
+        } else {
+            x64::decode_typed(bytes, rva)
+        }
+        .unwrap();
+        assert_eq!(x64::encode::selected(&instruction).unwrap().bytes, bytes);
+        instruction
+    })
 }
 
 fn packed_program(bytes: &[u8]) -> crate::Function {
@@ -768,6 +722,32 @@ fn widening_keeps_signedness_and_reads_only_the_source_tuple() {
         }
     }
     assert!(x64::decode_typed(&[0x62, 0xf2, 0x75, 0x48, 0x25, 0x01], 0).is_err());
+}
+
+#[test]
+fn packed_binary_rules_do_not_authorize_legacy_names_on_evex() {
+    let mut g = packed_graph(&[0x62, 0xf1, 0xfd, 0x08, 0xd4, 0xc1], false);
+    let op = &g.blocks[0].instructions[0].instruction;
+    assert_eq!(op.mnemonic, "vpaddq");
+    assert!(op.modifier.is_some());
+    lift_independent(&g).unwrap();
+    // A three-operand EVEX instruction cannot use a two-operand SSE rule.
+    for name in [
+        "paddq", "pcmpeqw", "pminub", "psubusw", "pmuludq", "pmulhw", "pmaddwd", "pshufb", "pandn",
+    ] {
+        g.blocks[0].instructions[0].instruction.mnemonic = name;
+        assert!(lift_independent(&g).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn packed_shift_rules_require_a_scalar_count() {
+    let mut g = packed_graph(&[0x62, 0xf1, 0xfd, 0x08, 0xd4, 0xc1], false);
+    // A three-register EVEX form must not enter the immediate shift path.
+    for name in ["vpsllq", "vpsrld", "vpsrad"] {
+        g.blocks[0].instructions[0].instruction.mnemonic = name;
+        assert!(lift_independent(&g).is_err(), "{name}");
+    }
 }
 
 #[test]

@@ -108,14 +108,11 @@ fn leaf_barrier_rejects_changes_and_live_flags() {
         ("variable", LOCKED, "shr %cl,%r9"),
         ("other_read", LOCKED, "mov (%rsp),%rax\nshr $5,%r9"),
     ];
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
     let mut source = String::from(".text\n");
     for (name, op, flags) in cases {
         source.push_str(&leaf(name, op, flags));
     }
-    fs::write(d.join("negative.s"), source).unwrap();
-    let bytes = assembly_image(d, "negative");
+    let bytes = assemble("negative", source);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _) in cases {

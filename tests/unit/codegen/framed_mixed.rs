@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixtures::unwind_code;
 
 fn frame() -> Frame {
     Frame {
@@ -36,13 +37,7 @@ fn mixed_read_checks_entire_envelope_on_both_arms() {
 #[test]
 fn mixed_read_rejects_crossing_a_saved_register() {
     let mut f = frame();
-    f.prologue.push(Code {
-        end_offset: 4,
-        op: Operation::Save {
-            register: 5,
-            offset: 16,
-        },
-    });
+    f.prologue.push(unwind_code::save(4, 5, 16));
     let check = |hi| MixedRead::new(&f, 10, -8200, Some((0, hi)), 4, 0, 4).check_extent(64);
     assert_eq!(check(3), Some(-8200..-8184));
     assert_eq!(check(4), None);

@@ -45,10 +45,7 @@ pub(super) fn call_certificate(
 
 fn alignment(i: &Decoded) -> Option<usize> {
     let [
-        Register {
-            name: "rsp",
-            bits: 64,
-        },
+        gpr::RSP,
         Immediate {
             raw, encoded_bits, ..
         },
@@ -121,19 +118,7 @@ pub(super) fn owner_layout(
         .is_some_and(|l| alignment(&l.instruction) == Some(64));
     let scoped = body.any(|l| {
         l.instruction.mnemonic == "sub"
-            && matches!(
-                l.instruction.operands.as_slice(),
-                [
-                    Register {
-                        name: "rsp",
-                        bits: 64
-                    },
-                    Register {
-                        name: "rax",
-                        bits: 64
-                    }
-                ]
-            )
+            && matches!(l.instruction.operands.as_slice(), [gpr::RSP, gpr::RAX])
     });
     (aligned || scoped).then_some((aligned, scoped))
 }
@@ -201,22 +186,10 @@ pub(super) fn verify_catch_owner(
                 && alignment(&mask.instruction) == Some(64)
                 && copy.mnemonic == "mov"
                 && copy.modifier.is_none()
-                && matches!(
-                    copy.operands.as_slice(),
-                    [
-                        Register {
-                            name: "rbx",
-                            bits: 64
-                        },
-                        Register {
-                            name: "rsp",
-                            bits: 64
-                        }
-                    ]
-                )
+                && matches!(copy.operands.as_slice(), [gpr::RBX, gpr::RSP])
                 && link.mnemonic == "mov"
                 && link.modifier.is_none()
-                && matches!(link.operands.as_slice(),[Memory{base:Some("rbx"),index:None,segment:None,address_bits:64,bits:64,displacement,..},Register{name:"rbp",bits:64}] if i64::from(*displacement)==i64::from(slot)-8),
+                && matches!(link.operands.as_slice(),[Memory{base:Some("rbx"),index:None,segment:None,address_bits:64,bits:64,displacement,..},gpr::RBP] if i64::from(*displacement)==i64::from(slot)-8),
             "invalid aligned frame link"
         );
     }
@@ -314,10 +287,7 @@ fn frame_suffix(frame: &Frame, b: &cfg::Block, owner: bool) -> Result<usize> {
                 (
                     "lea",
                     [
-                        Register {
-                            name: "rsp",
-                            bits: 64,
-                        },
+                        gpr::RSP,
                         Memory {
                             base: Some("rbp"),
                             index: None,
@@ -332,19 +302,8 @@ fn frame_suffix(frame: &Frame, b: &cfg::Block, owner: bool) -> Result<usize> {
                         .frame_pointer
                         .and_then(|fp| fp.checked_add(*displacement))
                         == Some(-8 * (frame.saved.len() as i32)),
-                (
-                    "mov",
-                    [
-                        Register {
-                            name: "rsp",
-                            bits: 64,
-                        },
-                        Register {
-                            name: "rbp",
-                            bits: 64,
-                        },
-                    ],
-                ) if owner => frame.frame_pointer == Some(-8 * (frame.saved.len() as i32)),
+                ("mov", [gpr::RSP, gpr::RBP]) if owner =>
+                    frame.frame_pointer == Some(-8 * (frame.saved.len() as i32)),
                 _ => false,
             },
         "invalid RBP frame release"
@@ -455,24 +414,8 @@ pub(super) fn prove(
         for l in code {
             let i = &l.instruction;
             ensure!(
-                matches!(
-                    i.mnemonic,
-                    "mov"
-                        | "lea"
-                        | "cmp"
-                        | "test"
-                        | "add"
-                        | "sub"
-                        | "shr"
-                        | "shl"
-                        | "or"
-                        | "xor"
-                        | "and"
-                        | "cmovb"
-                        | "nop"
-                        | "kmovw"
-                        | "kmovq"
-                ) || i.mnemonic.starts_with('v')
+                ops::Proof::Aligned.allows(i.mnemonic)
+                    || i.mnemonic.starts_with('v')
                     || matches!(i.flow, Flow::Jump | Flow::Conditional),
                 "unsupported aligned operation {}",
                 i.mnemonic
@@ -689,7 +632,7 @@ fn initialized(g: &cfg::Graph, body: &BTreeMap<u32, &[cfg::Located]>, size: usiz
             _ => None,
         }
     });
-    let mut flow = Worklist::new(
+    let mut flow = Worklist::coalesced(
         (g.range.begin_rva, None::<bool>),
         (vec![false; size], [TOP; 16]),
         |old, new| {
@@ -705,17 +648,15 @@ fn initialized(g: &cfg::Graph, body: &BTreeMap<u32, &[cfg::Located]>, size: usiz
             }
             changed
         },
-    )
-    .coalesced();
+    );
     let mut budget = g.blocks.len().saturating_mul(48);
     while let Some(key) = flow.pop() {
         let (pc, mut zero) = key;
         budget = budget.checked_sub(1).context("aligned flow budget")?;
         let (mut written, mut regs) = flow.state(key);
-        let b = &g.blocks[g
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .map_err(|_| anyhow::anyhow!("unknown aligned block"))?];
+        let b = g
+            .block_at(pc)
+            .ok_or_else(|| anyhow::anyhow!("unknown aligned block"))?;
         let code = body[&pc];
         for l in code {
             let i = &l.instruction;

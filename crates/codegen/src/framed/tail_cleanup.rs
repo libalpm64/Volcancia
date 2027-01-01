@@ -52,10 +52,9 @@ fn initialized(g: &cfg::Graph, start: u32, slot: i32, bits: u16, lo: u32, hi: u3
         if !seen.insert(pc) {
             continue;
         }
-        let Ok(n) = g.blocks.binary_search_by_key(&pc, |b| b.begin_rva) else {
+        let Some(b) = g.block_at(pc) else {
             return false;
         };
-        let b = &g.blocks[n];
         for l in &b.instructions {
             if (lo..hi).contains(&l.rva) {
                 return false;
@@ -74,7 +73,7 @@ fn initialized(g: &cfg::Graph, start: u32, slot: i32, bits: u16, lo: u32, hi: u3
             if e.kind == EdgeKind::Call {
                 continue;
             }
-            let Some(next) = e.target_rva.and_then(|v| u32::try_from(v).ok()) else {
+            let Some(next) = e.target_u32() else {
                 return false;
             };
             pending.push(next);
@@ -227,19 +226,7 @@ fn action(
     if call.modifier.is_some()
         || base.mnemonic != "mov"
         || base.modifier.is_some()
-        || !matches!(
-            base.operands.as_slice(),
-            [
-                Operand::Register {
-                    name: "rbp",
-                    bits: 64
-                },
-                Operand::Register {
-                    name: "rdx",
-                    bits: 64
-                }
-            ]
-        )
+        || !matches!(base.operands.as_slice(), [gpr::RBP, gpr::RDX])
     {
         return None;
     }
@@ -250,13 +237,7 @@ fn action(
         return None;
     }
     match arg.operands.as_slice() {
-        [
-            Operand::Register {
-                name: "cl",
-                bits: 8,
-            },
-            base_mem!("rbp", at, 8),
-        ] => {
+        [gpr::CL, base_mem!("rbp", at, 8)] => {
             let pos = at.checked_sub(parent.size())?;
             if *at < 32
                 || !(parent.owns_local(pos, pos.checked_add(1)?)
@@ -276,20 +257,8 @@ fn action(
             )
             .then_some(())
         }
-        [
-            Operand::Register {
-                name: "ecx",
-                bits: 32,
-            },
-            Operand::Immediate { .. },
-        ] => release_adapter(a, fields, to, true),
-        [
-            Operand::Register {
-                name: "rcx",
-                bits: 64,
-            },
-            base_mem!("rbp", at, 64),
-        ] => {
+        [gpr::ECX, Operand::Immediate { .. }] => release_adapter(a, fields, to, true),
+        [gpr::RCX, base_mem!("rbp", at, 64)] => {
             let pos = at.checked_sub(parent.size())?;
             if !(8..=32).contains(&pos)
                 || pos % 8 != 0
@@ -385,16 +354,7 @@ pub(super) fn captured_clear(g: &cfg::Graph, frame: &Frame, start: u32) -> Optio
     let b = g.blocks.first()?;
     if !matches!(
         b.instructions.first()?.instruction.operands.as_slice(),
-        [
-            Operand::Register {
-                name: "rax",
-                bits: 64
-            },
-            Operand::Register {
-                name: "rsp",
-                bits: 64
-            }
-        ]
+        [gpr::RAX, gpr::RSP]
     ) {
         return None;
     }
@@ -407,29 +367,7 @@ pub(super) fn captured_clear(g: &cfg::Graph, frame: &Frame, start: u32) -> Optio
             return Some(());
         }
         match (i.mnemonic, i.operands.as_slice()) {
-            (
-                "mov",
-                [
-                    Operand::Register {
-                        name: "esi",
-                        bits: 32,
-                    },
-                    Operand::Register {
-                        name: "ecx",
-                        bits: 32,
-                    },
-                ],
-            )
-            | (
-                "mov",
-                [
-                    Operand::Register {
-                        name: "ecx",
-                        bits: 32,
-                    },
-                    Operand::Immediate { .. },
-                ],
-            ) => (),
+            ("mov", [gpr::ESI, gpr::ECX]) | ("mov", [gpr::ECX, Operand::Immediate { .. }]) => (),
             ("and", [base_mem!("rax", off, 32), Operand::Immediate { raw: 0, .. }])
                 if *off >= 32 - frame.size() && frame.owns_local(*off, off.checked_add(4)?) =>
             {

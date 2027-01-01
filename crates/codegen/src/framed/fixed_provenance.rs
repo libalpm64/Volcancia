@@ -97,8 +97,8 @@ impl<'a> Aliases<'a> {
         // An external caller can supply a pointer into the future frame.
         // A lack of local escapes cannot establish separation at a public entry.
         let entry = g.range.begin_rva;
-        let private_entry = entry != a.map().headers.entry_rva
-            && !a.map().exports.contains_key(&entry);
+        let private_entry =
+            entry != a.map().headers.entry_rva && !a.map().exports.contains_key(&entry);
         let all_private = all_private && private_entry;
         let no_stack_escape = relocated && all_private && !has_stack_escape(g, frame);
         Self {
@@ -160,7 +160,10 @@ impl<'a> Aliases<'a> {
             let ins = &l.instruction;
             if ins.modifier.is_some() {
                 if self.relocated && ins.modifier == Some("lock") {
-                    if !matches!(ins.mnemonic, "cmpxchg" | "cmpxchg8b" | "cmpxchg16b" | "xadd" | "xchg") {
+                    if !matches!(
+                        ins.mnemonic,
+                        "cmpxchg" | "cmpxchg8b" | "cmpxchg16b" | "xadd" | "xchg"
+                    ) {
                         continue;
                     }
                     if matches!(ins.mnemonic, "cmpxchg") && reg != 0 {
@@ -189,7 +192,10 @@ impl<'a> Aliases<'a> {
             }
             // Only instructions with a known explicit write set may be skipped.
             if matches!(ins.flow, Flow::Conditional | Flow::Jump)
-                || matches!(ins.mnemonic, "nop" | "test" | "cmp" | "ucomiss" | "ucomisd" | "comiss" | "comisd" | "ptest")
+                || matches!(
+                    ins.mnemonic,
+                    "nop" | "test" | "cmp" | "ucomiss" | "ucomisd" | "comiss" | "comisd" | "ptest"
+                )
             {
                 continue;
             }
@@ -202,27 +208,9 @@ impl<'a> Aliases<'a> {
             {
                 continue;
             }
-            if !matches!(
-                ins.mnemonic,
-                "mov"
-                    | "lea"
-                    | "movzx"
-                    | "movsx"
-                    | "movsxd"
-                    | "add"
-                    | "sub"
-                    | "xor"
-                    | "or"
-                    | "and"
-                    | "inc"
-                    | "dec"
-                    | "shl"
-                    | "shr"
-                    | "sar"
-                    | "not"
-                    | "neg"
-            ) && !(self.relocated
-                && (ins.mnemonic.starts_with("cmov") || ins.mnemonic.starts_with("set")))
+            if !ops::Proof::Scalar.allows(ins.mnemonic)
+                && !(self.relocated
+                    && (ins.mnemonic.starts_with("cmov") || ins.mnemonic.starts_with("set")))
             {
                 return false;
             }
@@ -427,7 +415,7 @@ pub(super) fn after_barriers(
         }
     }
     ensure!(
-        !paths || flow.len() == f.blocks.len(),
+        !paths || flow.reached_count() == f.blocks.len(),
         "unvisited atomic state"
     );
     Ok(())

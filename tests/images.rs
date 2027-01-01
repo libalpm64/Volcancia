@@ -4143,6 +4143,203 @@ mod control_flow {
         }
 
         #[test]
+        fn packed_lanes_match_vc_rules() {
+            let rules = volcanica::lang::compile_formula(include_str!("rules/packed.vc")).unwrap();
+            let types = rules.evaluate(&BTreeMap::new()).unwrap().types;
+            // Check the production subset using the full language compiler
+            // and the independent formulas, including every declared width.
+            let binary =
+                volcanica::lang::compile_formula(include_str!("../crates/ir/rules/binary.vc"))
+                    .unwrap();
+            let emitted = binary.evaluate(&BTreeMap::new()).unwrap().types;
+            assert_eq!(emitted, types, "production and reference names and widths");
+            for (vex, lanes) in [(false, 2), (true, 2), (true, 4)] {
+                let (dst, lhs) = if vex { (2, 3) } else { (0, 0) };
+                let length = if lanes == 4 { 4 } else { 0 };
+                let mut pending = types.clone();
+                pending.retain(|name, _| name.starts_with('v') == vex);
+
+                let check = |name: &str, bytes: &[u8], immediate: Option<u8>| {
+                    let width = types[name].bits().unwrap();
+                    let code = [bytes, &[0xc3]].concat();
+                    let graph = walk(&code);
+                    let first = &graph.blocks[0].instructions[0].instruction;
+                    assert_eq!(first.mnemonic, name);
+                    assert_eq!(usize::from(first.len), bytes.len(), "{first}");
+                    let f = ir::lift_independent(&graph)
+                        .unwrap_or_else(|err| panic!("{name}: {err:#}"));
+                    let (opt, _) = f.optimize().unwrap();
+                    for (a, b) in [
+                        (u64::MAX, 1),
+                        (0x8000_8000_8000_8000, 0x8000_8000_8000_8000),
+                        (0x7fff_7fff_7fff_7fff, 0x7fff_7fff_7fff_7fff),
+                        (0xff00_00ff_ff01_02fe, 0x7f7f_8080_0100_ffff),
+                        (u64::MAX, 0x7f7f_8080_0180_ff7f),
+                        (0xffff_ffff_8000_7fff, 1 << 32),
+                        (0, u64::MAX),
+                        (0x80ff_7f01_ffff_0011, 0x7f01_0080_0022_ffee),
+                        // PSHUFB selects across qwords, ignores bits 4..6 and
+                        // zeros the result for byte indices with bit 7 set.
+                        (0x0706_0504_0302_0100, 0x8f7f_000f_0809_0780),
+                    ]
+                    .into_iter()
+                    .chain([0, 15, 16, 31, 32, 63, 64, 256].map(|n| (0x8123_4567_89ab_cdef, n)))
+                    {
+                        let words = [
+                            (a, b),
+                            (b, a),
+                            (!a, b.rotate_left(7)),
+                            (a.rotate_right(17), !b),
+                        ];
+                        let mut inputs = BTreeMap::new();
+                        for (lane, &(x, y)) in (0..lanes).zip(&words) {
+                            inputs.insert(Vector { reg: lhs, lane }, x);
+                            inputs.insert(Vector { reg: 1, lane }, y);
+                        }
+                        if vex {
+                            for lane in 0..8 {
+                                inputs.insert(Vector { reg: dst, lane }, !0);
+                            }
+                        }
+                        let (run, _) = f
+                            .run_checked(&opt, &inputs, &ir::Snapshot::default(), 512)
+                            .unwrap_or_else(|err| panic!("{name}: {err:#}"));
+                        let count = immediate.map_or(b, u64::from);
+                        let result =
+                            |lane| run.outputs[&Vector { reg: dst, lane }].concrete(Type::I64);
+                        for (lane, &(x, y)) in (0..lanes).zip(&words) {
+                            let group = usize::from(lane / 2);
+                            let (x0, y0) = words[group * 2];
+                            let (x1, y1) = words[group * 2 + 1];
+                            let mut expected = 0;
+                            for shift in (0..64).step_by(usize::from(width)) {
+                                let bit = usize::from(lane % 2) * 64 + shift;
+                                let args = BTreeMap::from([
+                                    ("x".to_owned(), (x >> shift).into()),
+                                    ("y".to_owned(), (y >> shift).into()),
+                                    ("count".to_owned(), count.into()),
+                                    ("bit".to_owned(), bit.into()),
+                                    ("x0".to_owned(), x0.into()),
+                                    ("x1".to_owned(), x1.into()),
+                                    ("y0".to_owned(), y0.into()),
+                                    ("y1".to_owned(), y1.into()),
+                                    ("narrow".to_owned(), words[group].1.into()),
+                                ]);
+                                let part = rules.evaluate_output(name, &args).unwrap();
+                                assert_eq!(
+                                    binary.evaluate_output(name, &args).unwrap(),
+                                    part,
+                                    "{name} {args:?}"
+                                );
+                                expected |= part.as_u64().unwrap() << shift;
+                            }
+                            assert_eq!(
+                                result(lane),
+                                Some(expected),
+                                "{name} lane {lane}, {x:#x} {y:#x} count {count}"
+                            );
+                        }
+                        if vex {
+                            for lane in lanes..8 {
+                                assert_eq!(result(lane), Some(0), "{name} upper lane {lane}");
+                            }
+                        }
+                    }
+                };
+
+                // Legacy xmm0,xmm1 and VEX xmm2,xmm3,xmm1 (or YMM equivalents).
+                let prefixes: &[&[u8]] = if vex {
+                    &[
+                        &[0xc4, 0xe1, 0x60 | length],
+                        &[0xc4, 0xe1, 0x61 | length],
+                        &[0xc4, 0xe2, 0x61 | length],
+                        // Unary shuffles and widening reserve vvvv.
+                        &[0xc4, 0xe1, 0x79 | length],
+                        &[0xc4, 0xe2, 0x79 | length],
+                    ]
+                } else {
+                    &[
+                        &[0x0f],
+                        &[0x66, 0x0f],
+                        &[0x66, 0x0f, 0x38],
+                        &[0x66, 0x0f, 0x3a],
+                        &[0xf2, 0x0f],
+                        &[0xf3, 0x0f],
+                    ]
+                };
+                for &prefix in prefixes {
+                    for opcode in 0..=255 {
+                        // The 0F shift groups use ModRM.reg as an opcode
+                        // extension. Test those separately below.
+                        if vex && prefix[1] == 0xe1 && (0x71..=0x73).contains(&opcode) {
+                            continue;
+                        }
+                        // Decode with a spare byte for immediate shuffle and blend
+                        // controls. The decoded length decides whether to keep it.
+                        let mut bytes = [prefix, &[opcode, 0xc1 | dst << 3, 0]].concat();
+                        let Ok(inst) = volcanica::x64::decode_typed(&bytes, 0x1000) else {
+                            continue;
+                        };
+                        if pending.remove(inst.mnemonic).is_none() {
+                            continue;
+                        }
+                        if usize::from(inst.len) == bytes.len() {
+                            // Every selector sees all four indices, plus
+                            // lane-local identity and reverse permutations.
+                            for control in [0, 0x55, 0xaa, 0xff, 0xe4, 0x1b] {
+                                *bytes.last_mut().unwrap() = control;
+                                check(inst.mnemonic, &bytes, Some(control));
+                            }
+                        } else {
+                            bytes.pop();
+                            check(inst.mnemonic, &bytes, None);
+                        }
+                    }
+                }
+                if !vex {
+                    assert!(
+                        pending.is_empty(),
+                        "unmatched legacy register rules {pending:?}"
+                    );
+                }
+                // Group shifts reverse the VEX roles. vvvv selects the destination.
+                // Only the count source differs from the register-count VC rules.
+                let prefix: &[u8] = if vex {
+                    &[0xc4, 0xe1, 0x69 | length]
+                } else {
+                    &[0x66, 0x0f]
+                };
+                for (opcode, group, rule) in [
+                    (0x71, 2, "psrlw"),
+                    (0x71, 4, "psraw"),
+                    (0x71, 6, "psllw"),
+                    (0x72, 2, "psrld"),
+                    (0x72, 4, "psrad"),
+                    (0x72, 6, "pslld"),
+                    (0x73, 2, "psrlq"),
+                    (0x73, 6, "psllq"),
+                ] {
+                    let name = if vex {
+                        format!("v{rule}")
+                    } else {
+                        rule.to_owned()
+                    };
+                    // The decoder also recognizes vpsrlw and vpsraw, but the
+                    // independent lifter has no lowering for these forms.
+                    if vex && matches!(rule, "psrlw" | "psraw") {
+                        continue;
+                    }
+                    pending.remove(&name);
+                    for count in [0, 1, 15, 16, 31, 32, 63, 64, 255] {
+                        let bytes = [prefix, &[opcode, 0xc0 | group << 3 | lhs, count]].concat();
+                        check(&name, &bytes, Some(count));
+                    }
+                }
+                assert!(pending.is_empty(), "unmatched packed rules {pending:?}");
+            }
+        }
+
+        #[test]
         fn packed_shift_counts_saturate_and_lane_moves_preserve_flags() {
             let a = Vector { reg: 0, lane: 0 };
             let b = Vector { reg: 0, lane: 1 };

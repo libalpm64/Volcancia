@@ -8,12 +8,6 @@ use crate::{
     x64::{Flow, Operand},
 };
 
-fn block(g: &Graph, at: u32) -> Option<&cfg::Block> {
-    g.blocks
-        .binary_search_by_key(&at, |b| b.begin_rva)
-        .ok()
-        .map(|i| &g.blocks[i])
-}
 fn local(b: &cfg::Block, k: EdgeKind) -> Option<u32> {
     u32::try_from(
         b.edges
@@ -76,10 +70,10 @@ fn import_use(a: &Analyzer<'_>, at: u32, ret: &Json, between: &[String]) -> Opti
         .is_some_and(|c| c.range.begin_rva == at && thunk != at)
     {
         t = a.at(at).ok()?;
-        if !t.issues.is_empty() || local(block(&t, at)?, EdgeKind::Jump)? != thunk {
+        if !t.issues.is_empty() || local(t.block_at(at)?, EdgeKind::Jump)? != thunk {
             return None;
         }
-        block(&t, thunk)?
+        t.block_at(thunk)?
     } else {
         t = a.fragment(thunk).ok()?;
         t.blocks.first()?
@@ -185,7 +179,7 @@ fn trace(
         })
     })?;
     let branch = local(origin, EdgeKind::Continuation)?;
-    let gate = block(g, branch)?;
+    let gate = g.block_at(branch)?;
     let condition = single(gate)?;
     if condition.flow != Flow::Conditional {
         return None;
@@ -208,7 +202,7 @@ fn trace(
     let mut last = None;
     let mut seen = BTreeSet::new();
     while at != zero && steps.len() < 8 && seen.insert(at) {
-        let Some(b) = block(g, at) else { break };
+        let Some(b) = g.block_at(at) else { break };
         let Some(i) = single(b) else { break };
         if i.flow == Flow::Call {
             let Some(to) = i.direct_target().and_then(|x| u32::try_from(x).ok()) else {

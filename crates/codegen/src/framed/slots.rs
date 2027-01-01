@@ -19,6 +19,62 @@ pub(super) fn memory_operand(i: &Decoded) -> Option<Operand> {
         .find(|op| matches!(op,Memory{bits,..} if *bits!=0))
 }
 
+/// Explicit operands only. Calls, returns and pushes have separate flow checks.
+pub(super) fn references_rsp(i: &Decoded) -> bool {
+    i.operands.iter().any(|op| match op {
+        Register { name, .. } => matches!(*name, "rsp" | "esp" | "sp" | "spl"),
+        Memory { base, index, .. } => [base, index]
+            .into_iter()
+            .any(|r| matches!(r, Some("rsp" | "esp"))),
+        _ => false,
+    })
+}
+
+pub(super) fn indexed_operation(name: &str) -> bool {
+    ops::Proof::Indexed.allows(name) || caller_vector_move(name)
+}
+
+pub(super) struct IndexedAddress {
+    pub index: &'static str,
+    pub rsp_offset: i32,
+    pub scale: u8,
+    pub bits: u16,
+}
+
+/// Normalize the constant part only. The caller must still prove the
+/// scaled index interval and check it against the usable frame.
+pub(super) fn indexed_address(frame: &Frame, i: &Decoded) -> Option<IndexedAddress> {
+    if i.modifier.is_some() {
+        return None;
+    }
+    let Memory {
+        base: Some(base),
+        index: Some(index),
+        address_bits: 64,
+        segment: None,
+        bits,
+        scale,
+        displacement,
+    } = memory_operand(i)?
+    else {
+        return None;
+    };
+    let rsp_offset = match base {
+        "rsp" => displacement,
+        "rbp" => frame
+            .frame_pointer?
+            .checked_add(frame.size())?
+            .checked_add(displacement)?,
+        _ => return None,
+    };
+    Some(IndexedAddress {
+        index,
+        rsp_offset,
+        scale,
+        bits,
+    })
+}
+
 /// A locked OR with zero preserves each input byte. Its result flags can
 /// depend on the old contents. Follow straight-line successors until a
 /// full overwrite or a Win64 call boundary, where arithmetic flags are volatile.
@@ -134,7 +190,7 @@ fn proven_zero_sources(
         before != *old
     });
     while let Some(at) = flow.pop() {
-        let Ok(n) = g.blocks.binary_search_by_key(&at, |b| b.begin_rva) else {
+        let Some(n) = g.block_index(at) else {
             return BTreeSet::new();
         };
         let Some(block) = f.blocks.get(&at) else {
@@ -168,10 +224,9 @@ fn flags_dead(g: &cfg::Graph, at: u32, pc: u32, leaf: bool) -> bool {
     let mut after = Some(pc);
     let mut seen = BTreeSet::new();
     while seen.insert(block) {
-        let Ok(index) = g.blocks.binary_search_by_key(&block, |b| b.begin_rva) else {
+        let Some(b) = g.block_at(block) else {
             return false;
         };
-        let b = &g.blocks[index];
         for item in &b.instructions {
             if after.is_some_and(|x| item.rva <= x) {
                 continue;
@@ -210,7 +265,7 @@ fn flags_dead(g: &cfg::Graph, at: u32, pc: u32, leaf: bool) -> bool {
         if edge.resolution != cfg::Resolution::Block {
             return false;
         }
-        let Some(next) = edge.target_rva.and_then(|v| u32::try_from(v).ok()) else {
+        let Some(next) = edge.target_u32() else {
             return false;
         };
         block = next;
@@ -268,213 +323,10 @@ pub(super) fn leaf_barrier(
     })
 }
 
-fn vector_move(name: &str) -> bool {
-    matches!(name, "movlpd" | "movhpd") || caller_vector_move(name)
-}
-pub(super) fn caller_vector_move(name: &str) -> bool {
-    matches!(
-        name,
-        "movss"
-            | "movsd"
-            | "movd"
-            | "movq"
-            | "movaps"
-            | "movups"
-            | "movdqa"
-            | "movdqu"
-            | "movapd"
-            | "movupd"
-            | "movhps"
-            | "movlps"
-            | "movddup"
-    )
-}
-
-// Outgoing argument inference has its own whitelist. A new lane
-// lowering is not, on its own, a proof about a different caller frame.
-pub(super) fn vector_compute(name: &str) -> bool {
-    matches!(
-        name,
-        "sqrtss"
-            | "rsqrtss"
-            | "rcpss"
-            | "rsqrtps"
-            | "rcpps"
-            | "sqrtsd"
-            | "hsubpd"
-            | "pshufhw"
-            | "pmaddwd"
-            | "pmullw"
-            | "hsubps"
-            | "cvtdq2pd"
-            | "packsswb"
-            | "psubusw"
-            | "pmaxub"
-            | "lddqu"
-            | "haddpd"
-            | "haddps"
-            | "pminub"
-            | "phminposuw"
-            | "ptest"
-            | "palignr"
-            | "blendvps"
-            | "insertps"
-            | "roundps"
-            | "packusdw"
-            | "packssdw"
-            | "cvttps2dq"
-            | "cvtps2pd"
-            | "pslldq"
-    ) || caller_vector_compute(name)
-        || matches!(name, |"addps"| "addpd"
-            | "subps"
-            | "subpd"
-            | "mulps"
-            | "mulpd"
-            | "divps"
-            | "divpd"
-            | "minps"
-            | "minpd"
-            | "maxps"
-            | "maxpd"
-            | "cvtdq2ps"
-            | "cvttpd2dq"
-            | "cvtpd2ps"
-            | "movshdup"
-            | "movsldup"
-            | "packuswb"
-            | "andps"
-            | "orps"
-            | "orpd"
-            | "andnps"
-            | "andnpd"
-            | "cmpss"
-            | "cmpsd"
-            | "cmpps"
-            | "cmppd"
-            | "unpcklps"
-            | "unpckhps"
-            | "movlhps")
-}
-
-pub(super) fn caller_vector_compute(name: &str) -> bool {
-    matches!(
-        name,
-        "pmovsxbw"
-            | "pmovsxbd"
-            | "pmovsxbq"
-            | "pmovsxwd"
-            | "pmovsxwq"
-            | "pmovsxdq"
-            | "pmovzxbw"
-            | "pmovzxbd"
-            | "pmovzxbq"
-            | "pmovzxwd"
-            | "pmovzxwq"
-            | "pmovzxdq"
-            | "pextrb"
-            | "pextrd"
-            | "pextrq"
-            | "extractps"
-            | "pinsrb"
-            | "pinsrd"
-            | "pinsrq"
-            | "pshufb"
-            | "cvtps2dq"
-            | "cvtpd2dq"
-            | "phaddd"
-            | "phsubd"
-            | "cvtss2si"
-            | "cvtsd2si"
-            | "paddsb"
-            | "paddsw"
-            | "paddusb"
-            | "paddusw"
-            | "psubsb"
-            | "psubsw"
-            | "psubusb"
-            | "pavgb"
-            | "pavgw"
-            | "pmaxsb"
-            | "pminsb"
-            | "pminsw"
-            | "pmaxsw"
-            | "pminuw"
-            | "pmaxuw"
-            | "pminsd"
-            | "pmaxsd"
-            | "pminud"
-            | "pmaxud"
-            | "pmulld"
-            | "pmulhw"
-            | "pmulhuw"
-            | "pmulhrsw"
-            | "pmuldq"
-            | "psadbw"
-            | "pmaddubsw"
-            | "pabsb"
-            | "pabsw"
-            | "pabsd"
-            | "addsubps"
-            | "addsubpd"
-            | "sqrtps"
-            | "sqrtpd"
-            | "blendps"
-            | "blendpd"
-            | "pblendw"
-            | "pcmpgtw"
-            | "pxor"
-            | "xorps"
-            | "xorpd"
-            | "paddd"
-            | "paddq"
-            | "pcmpeqb"
-            | "pcmpgtb"
-            | "pcmpgtd"
-            | "pandn"
-            | "pmuludq"
-            | "shufps"
-            | "pextrw"
-            | "pinsrw"
-            | "pcmpeqw"
-            | "pcmpeqd"
-            | "punpcklbw"
-            | "punpcklwd"
-            | "punpckldq"
-            | "punpcklqdq"
-            | "punpckhbw"
-            | "punpckhwd"
-            | "punpckhdq"
-            | "punpckhqdq"
-            | "unpckhpd"
-            | "pmovmskb"
-            | "movmskps"
-            | "movmskpd"
-            | "pshufd"
-            | "movhlps"
-            | "shufpd"
-            | "pshuflw"
-            | "unpcklpd"
-            | "psrldq"
-            | "psrlq"
-            | "psllq"
-            | "paddb"
-            | "paddw"
-            | "psubb"
-            | "psubw"
-            | "psubd"
-            | "psubq"
-            | "pand"
-            | "por"
-            | "andpd"
-            | "psllw"
-            | "psrlw"
-            | "psraw"
-            | "pslld"
-            | "psrld"
-            | "psrad"
-    )
-}
+use volcanica_ir::simd_rules::vector_move;
+pub(super) use volcanica_ir::simd_rules::{
+    caller_vector_compute, caller_vector_move, vector_compute,
+};
 
 // Locked updates through a general base register are observable read/write
 // events. Never classify one as a private-slot store or identity barrier.
@@ -646,6 +498,99 @@ enum Layout {
     Relocated,
 }
 
+// Keep dispatch and operand checks together. Ok(false) hands forms outside
+// this proof back to access_mode. A malformed selected form must fail here.
+// The independent lifter has already checked upper lanes and alignment.
+fn relocated_vector(i: &Decoded) -> Result<bool> {
+    let ops = i.operands.as_slice();
+    let valid = match i.mnemonic {
+        "vmovups" | "vmovaps" => ops.len() == 2,
+        "vmovdqu" | "vmovdqa" => match ops {
+            [Register { bits: 256, .. }, Memory { bits: 256, .. }] => i.modifier.is_none(),
+            [mem @ Memory { bits: 256, .. }, Register { bits: 256, .. }] => {
+                i.mnemonic == "vmovdqu"
+                    && i.modifier.is_none()
+                    && matches!(mem, base_mem!("rsp", _, 256))
+            }
+            _ => return Ok(false),
+        },
+        "vpbroadcastq" => {
+            i.modifier.is_none()
+                && matches!(ops, [Register { bits: 256, .. }, base_mem!("rip", _, 64)])
+        }
+        "vpcmpeqb" | "vpcmpeqw" | "vpcmpeqq" | "vpxor" | "vpor" | "vpand" => {
+            if !matches!(i.mnemonic, "vpcmpeqb" | "vpcmpeqw")
+                && !matches!(ops.first(), Some(Register { bits: 256, .. }))
+            {
+                return Ok(false);
+            }
+            i.modifier.is_none()
+                && matches!(
+                    ops,
+                    [
+                        Register { bits: width @ (128 | 256), .. },
+                        Register { bits: lhs, .. },
+                        Register { bits: rhs, .. } | Memory { bits: rhs, .. },
+                    ] if width == lhs && lhs == rhs
+                )
+        }
+        "vextracti128" => {
+            i.modifier.is_none()
+                && matches!(
+                    ops,
+                    [
+                        Register { bits: 128, .. },
+                        Register { bits: 256, .. },
+                        Immediate {
+                            encoded_bits: 8,
+                            ..
+                        }
+                    ]
+                )
+        }
+        "vtestps" | "vcvtdq2ps" | "vcvttps2dq" => matches!(ops, [Register { .. }, _]),
+        "vblendvps" => matches!(ops, [Register { .. }, Register { .. }, _, Register { .. }]),
+        "vcmpps" => matches!(
+            ops,
+            [
+                Register { .. },
+                Register { .. },
+                _,
+                Immediate { raw: 0..=7, .. }
+            ]
+        ),
+        "vpslld" | "vpsrad" | "vroundps" => matches!(
+            ops,
+            [
+                Register { .. },
+                _,
+                Immediate {
+                    encoded_bits: 8,
+                    ..
+                }
+            ]
+        ),
+        "vmaxps" | "vmaxph" | "vxorps" | "vfmadd132ps" | "vfmadd213ps" | "vfmadd231ps"
+        | "vfmsub213ps" | "vfmsub231ps" | "vfnmadd213ps" | "vfnmadd231ps" | "vandps" | "vorps"
+        | "vmulps" | "vaddps" | "vsubps" | "vdivps" | "vpaddd" => {
+            matches!(ops, [Register { .. }, Register { .. }, _])
+        }
+        "vbroadcastss" | "vpbroadcastd" => matches!(
+            ops,
+            [
+                Register { .. },
+                Register { bits: 128, .. } | Memory { bits: 32, .. }
+            ]
+        ),
+        "vmovntps" | "vmovntdq" => {
+            matches!(ops, [Memory { .. }, Register { .. }]) && i.is_streaming_store()
+        }
+        _ => return Ok(false),
+    };
+    ensure!(valid, "masked or invalid vector operation");
+    Ok(true)
+}
+
 pub(super) fn relocated_access(
     frame: &Frame,
     item: &cfg::Located,
@@ -661,209 +606,91 @@ pub(super) fn relocated_access(
     {
         return Ok(None);
     }
-    if i.flow == Flow::Next && matches!(i.modifier, None | Some("evex" | "evex.store")) {
-        // The independent slot lifter has already checked lane widths, upper
-        // lane effects and alignment. Do not infer new caller argument rules.
-        if matches!(
-            i.mnemonic,
-            "vmovups"
-                | "vmovaps"
-                | "vmaxps"
-                | "vmovntps"
-                | "vmovntdq"
-                | "vmaxph"
-                | "vxorps"
-                | "vbroadcastss"
-                | "vfmadd132ps"
-                | "vfmadd213ps"
-                | "vfmadd231ps"
-                | "vfmsub213ps"
-                | "vfmsub231ps"
-                | "vfnmadd213ps"
-                | "vfnmadd231ps"
-                | "vandps"
-                | "vorps"
-                | "vmulps"
-                | "vaddps"
-                | "vsubps"
-                | "vdivps"
-                | "vpbroadcastd"
-                | "vpaddd"
-                | "vtestps"
-                | "vpcmpeqb"
-                | "vpcmpeqw"
-                | "vpbroadcastq"
-                | "vextracti128"
-                | "vcmpps"
-                | "vblendvps"
-                | "vpslld"
-                | "vpsrad"
-                | "vroundps"
-                | "vcvttps2dq"
-                | "vcvtdq2ps"
-        ) || (matches!(i.mnemonic, "vmovdqu" | "vmovdqa")
-            && matches!(
-                i.operands.as_slice(),
-                [Register { bits: 256, .. }, Memory { bits: 256, .. }]
-                    | [Memory { bits: 256, .. }, Register { bits: 256, .. }]
-            ))
-            || (matches!(i.mnemonic, "vpxor" | "vpor" | "vpand" | "vpcmpeqq")
-                && matches!(i.operands.first(), Some(Register { bits: 256, .. })))
+    if i.flow == Flow::Next
+        && matches!(i.modifier, None | Some("evex" | "evex.store"))
+        && relocated_vector(i)?
+    {
+        let ops = i.operands.as_slice();
+        if frame.restore(i).is_some() {
+            return Ok(None);
+        }
+        if i.mnemonic != "vtestps"
+            && let Register { name, bits } = ops[0]
         {
-            let ops = i.operands.as_slice();
-            let valid = match (i.mnemonic, ops) {
-                ("vmovups" | "vmovaps", [_, _]) => true,
-                ("vmovdqu" | "vmovdqa", [Register { bits: 256, .. }, Memory { bits: 256, .. }]) => {
-                    i.modifier.is_none()
-                }
-                ("vmovdqu", [base_mem!("rsp", _, 256), Register { bits: 256, .. }]) => {
-                    i.modifier.is_none()
-                }
-                ("vpbroadcastq", [Register { bits: 256, .. }, base_mem!("rip", _, 64)]) => {
-                    i.modifier.is_none()
-                }
-                (
-                    "vpcmpeqb" | "vpcmpeqw" | "vpcmpeqq" | "vpxor" | "vpor" | "vpand",
-                    [
-                        Register {
-                            bits: width @ (128 | 256),
-                            ..
-                        },
-                        Register { bits: lhs, .. },
-                        Register { bits: rhs, .. } | Memory { bits: rhs, .. },
-                    ],
-                ) => i.modifier.is_none() && width == lhs && lhs == rhs,
-                (
-                    "vextracti128",
-                    [
-                        Register { bits: 128, .. },
-                        Register { bits: 256, .. },
-                        Immediate {
-                            encoded_bits: 8, ..
-                        },
-                    ],
-                ) => i.modifier.is_none(),
-                ("vtestps" | "vcvtdq2ps" | "vcvttps2dq", [Register { .. }, _]) => true,
-                ("vblendvps", [Register { .. }, Register { .. }, _, Register { .. }]) => true,
-                (
-                    "vcmpps",
-                    [
-                        Register { .. },
-                        Register { .. },
-                        _,
-                        Immediate { raw: 0..=7, .. },
-                    ],
-                ) => true,
-                (
-                    "vpslld" | "vpsrad" | "vroundps",
-                    [
-                        Register { .. },
-                        _,
-                        Immediate {
-                            encoded_bits: 8, ..
-                        },
-                    ],
-                ) => true,
-                (
-                    "vmaxps" | "vmaxph" | "vxorps" | "vfmadd132ps" | "vfmadd213ps" | "vfmadd231ps"
-                    | "vfmsub213ps" | "vfmsub231ps" | "vfnmadd213ps" | "vfnmadd231ps" | "vandps"
-                    | "vorps" | "vmulps" | "vaddps" | "vsubps" | "vdivps" | "vpaddd",
-                    [Register { .. }, Register { .. }, _],
-                ) => true,
-                (
-                    "vbroadcastss" | "vpbroadcastd",
-                    [
-                        Register { .. },
-                        Register { bits: 128, .. } | Memory { bits: 32, .. },
-                    ],
-                ) => true,
-                ("vmovntps" | "vmovntdq", [Memory { .. }, Register { .. }]) => {
-                    i.is_streaming_store()
-                }
-                _ => false,
+            let prefix = match bits {
+                128 => "xmm",
+                256 => "ymm",
+                512 => "zmm",
+                _ => bail!("invalid packed width"),
             };
-            ensure!(valid, "masked or invalid vector operation");
-            if frame.restore(i).is_some() {
+            let reg = name
+                .strip_prefix(prefix)
+                .and_then(|s| s.parse::<u8>().ok())
+                .context("invalid vector register")?;
+            ensure!(
+                reg < 6
+                    || (i.modifier == Some("evex") && (16..32).contains(&reg))
+                    || frame.xmm_saves().any(|(r, _)| r == reg),
+                "unpreserved vector destination"
+            );
+        }
+        if let Some(mem) = memory_operand(i) {
+            // Accept only contiguous private spills. Preserve the full
+            // footprint for initialization and alias analysis, including
+            // arithmetic reads folded into a vector instruction.
+            if let base_mem!("rsp", disp, 256) = mem
+                && i.modifier.is_none()
+                && matches!(i.mnemonic, "vmovups" | "vmulps" | "vmovdqu")
+            {
+                let start = disp
+                    .checked_sub(frame.size())
+                    .context("stack spill offset")?;
+                let end = start.checked_add(32).context("stack spill overflow")?;
+                ensure!(
+                    frame.owns_local(start, end),
+                    "vector spill outside private frame"
+                );
+                let write = matches!(ops[0], Memory { .. });
+                return Ok(Some(Access {
+                    source_rva: item.rva,
+                    entry_offset: start,
+                    bytes: 32,
+                    preserves_bytes: false,
+                    read: !write,
+                    write,
+                }));
+            }
+            // The selected RIP-relative relocation must retain its image
+            // target. This authorizes reads only, never image writes.
+            if matches!(
+                (i.mnemonic, mem),
+                ("vbroadcastss" | "vpbroadcastd", base_mem!("rip", _, 32))
+                    | ("vpbroadcastq", base_mem!("rip", _, 64))
+            ) {
                 return Ok(None);
             }
-            if i.mnemonic != "vtestps"
-                && let Register { name, bits } = ops[0]
-            {
-                let prefix = match bits {
-                    128 => "xmm",
-                    256 => "ymm",
-                    512 => "zmm",
-                    _ => bail!("invalid packed width"),
-                };
-                let reg = name
-                    .strip_prefix(prefix)
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .context("invalid vector register")?;
-                ensure!(
-                    reg < 6
-                        || (i.modifier == Some("evex") && (16..32).contains(&reg))
-                        || frame.xmm_saves().any(|(r, _)| r == reg),
-                    "unpreserved vector destination"
-                );
-            }
-            if let Some(mem) = memory_operand(i) {
-                // Accept only contiguous private spills. Preserve the full
-                // footprint for initialization and alias analysis, including
-                // arithmetic reads folded into a vector instruction.
-                if let base_mem!("rsp", disp, 256) = mem
-                    && i.modifier.is_none()
-                    && matches!(i.mnemonic, "vmovups" | "vmulps" | "vmovdqu")
-                {
-                    let start = disp
-                        .checked_sub(frame.size())
-                        .context("stack spill offset")?;
-                    let end = start.checked_add(32).context("stack spill overflow")?;
-                    ensure!(
-                        frame.owns_local(start, end),
-                        "vector spill outside private frame"
-                    );
-                    let write = matches!(ops[0], Memory { .. });
-                    return Ok(Some(Access {
-                        source_rva: item.rva,
-                        entry_offset: start,
-                        bytes: 32,
-                        preserves_bytes: false,
-                        read: !write,
-                        write,
-                    }));
+            // RBP is an ordinary preserved base/index when its push is
+            // unwind-backed and the function has no frame register.
+            // Fixed slot verification still checks derived frame aliases.
+            let external = |r: &str| match r {
+                "rsp" | "rip" => false,
+                "rbp" => {
+                    frame.frame_pointer.is_none()
+                        && frame.saved.contains(&5)
+                        && !i.is_streaming_store()
                 }
-                // The selected RIP-relative relocation must retain its image
-                // target. This authorizes reads only, never image writes.
-                if matches!(
-                    (i.mnemonic, mem),
-                    ("vbroadcastss" | "vpbroadcastd", base_mem!("rip", _, 32))
-                        | ("vpbroadcastq", base_mem!("rip", _, 64))
-                ) {
-                    return Ok(None);
-                }
-                // RBP is an ordinary preserved base/index when its push is
-                // unwind-backed and the function has no frame register.
-                // Fixed slot verification still checks derived frame aliases.
-                let external = |r: &str| match r {
-                    "rsp" | "rip" => false,
-                    "rbp" => {
-                        frame.frame_pointer.is_none()
-                            && frame.saved.contains(&5)
-                            && !i.is_streaming_store()
-                    }
-                    _ => true,
-                };
-                ensure!(
-                    matches!(mem,
+                _ => true,
+            };
+            ensure!(
+                matches!(mem,
                     Memory {address_bits: 64, segment: None, base: Some(base), index, bits, ..}
                     if (matches!(bits,128|256|512)
                         || (bits==32 && matches!(i.mnemonic,"vbroadcastss"|"vpbroadcastd"|"vfmadd132ps"|"vfmadd213ps"|"vfmadd231ps")))
                         && external(base) && index.is_none_or(external)),
-                    "unsupported vector address"
-                );
-            }
-            return Ok(None);
+                "unsupported vector address"
+            );
         }
+        return Ok(None);
     }
     access_mode(frame, item, argc, true, true, Layout::Relocated)
 }
@@ -1009,81 +836,7 @@ fn access_mode(
     // checks as scalar SSE. The lifter validates lanes and upper clearing.
     let xmm_slot = fixed
         && i.modifier.is_none()
-        && matches!(
-            i.mnemonic,
-            "vmovsd"
-                | "vmovapd"
-                | "vmovdqa"
-                | "vmovd"
-                | "vmovq"
-                | "vcomisd"
-                | "vcomiss"
-                | "vcmpsd"
-                | "vroundsd"
-                | "vmovlhps"
-                | "vhaddpd"
-                | "vcvttpd2dq"
-                | "vfmadd132pd"
-                | "vmovss"
-                | "vorps"
-                | "vpsrad"
-                | "vcvtss2si"
-                | "vcvtps2pd"
-                | "vcvtsd2ss"
-                | "vcvtss2sd"
-                | "vpmovsxdq"
-                | "vmovdqu"
-                | "vmovaps"
-                | "vpsrldq"
-                | "vpsrld"
-                | "vpslld"
-                | "vandps"
-                | "vcvtdq2ps"
-                | "vpaddd"
-                | "vshufps"
-                | "vsubss"
-                | "vmulss"
-                | "vdivss"
-                | "vfmadd213ss"
-                | "vfmadd231ss"
-                | "vfmsub213ss"
-                | "vandnpd"
-                | "vpcmpeqq"
-                | "vcvtsi2ss"
-                | "vaddss"
-                | "vpshufd"
-                | "vpunpckldq"
-                | "vunpcklpd"
-                | "vaddpd"
-                | "vmulpd"
-                | "vcvttsd2si"
-                | "vaddsd"
-                | "vsubsd"
-                | "vmulsd"
-                | "vdivsd"
-                | "vfmadd132sd"
-                | "vfmadd213sd"
-                | "vfmadd231sd"
-                | "vfmsub132sd"
-                | "vfmsub213sd"
-                | "vfmsub231sd"
-                | "vfnmadd132sd"
-                | "vfnmadd213sd"
-                | "vfnmadd231sd"
-                | "vpand"
-                | "vpor"
-                | "vpxor"
-                | "vandpd"
-                | "vorpd"
-                | "vxorpd"
-                | "vpsrlq"
-                | "vpsllq"
-                | "vpsubd"
-                | "vpsubq"
-                | "vpaddq"
-                | "vcvtdq2pd"
-                | "vcvtpd2dq"
-        )
+        && volcanica_ir::simd_rules::fixed_xmm(i.mnemonic)
         && (!matches!(i.mnemonic, "vmovdqu" | "vmovaps")
             || matches!(i.operands.first(), Some(Register { bits: 128, .. })))
         && !i.operands.iter().any(|op| {
@@ -1451,7 +1204,10 @@ pub(super) fn check_reads(
             flow.send(edge.rva, defined);
         }
     }
-    ensure!(flow.len() == f.blocks.len(), "unvisited stack state");
+    ensure!(
+        flow.reached_count() == f.blocks.len(),
+        "unvisited stack state"
+    );
     Ok(())
 }
 

@@ -83,7 +83,7 @@ pub(super) fn case_field(g: &cfg::Graph, b: &cfg::Block) -> Option<u32> {
     {
         return None;
     }
-    let dest = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+    let dest = g.block_at(pc)?;
     let i = &dest.instructions.first()?.instruction;
     let [base_mem!(base, off, 64), src @ Register { bits: 64, .. }] = i.operands.as_slice() else {
         return None;

@@ -59,13 +59,7 @@ impl MemoryRoutine {
         let src = b.read(Rdx);
         let n = b.read(R8);
         let byte = match self {
-            Self::Memset => b.emit(
-                I8,
-                Op::Extract {
-                    source: src,
-                    offset: 0,
-                },
-            ),
+            Self::Memset => b.extract(I8, src, 0),
             Self::Memcpy => b.emit(
                 I8,
                 Op::Load {

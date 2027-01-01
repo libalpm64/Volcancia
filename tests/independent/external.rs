@@ -1,5 +1,7 @@
 use super::*;
-use volcanica::codegen::framed::{compile_with_boundaries, compile_with_tails};
+use volcanica::codegen::framed::{
+    CallerIndex, CompiledRange, RangeCompiler, compile_with_boundaries, compile_with_tails,
+};
 
 const SUPPORT: &str = r#"
 .text
@@ -31,9 +33,6 @@ const RESUME: &str = ".globl resume\nresume:\nadd $40,%rsp\nret\n";
 
 #[test]
 fn fixed_stack_evidence_and_live_xmm_trap_frame() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = SUPPORT.to_string();
     asm.push_str(".section .rdata,\"dr\"\n.balign 4\nindex_table: .long 0,8,-8,16\n.data\n.balign 4\nmutable_index: .long 8\n.text\n");
     asm.push_str(".globl fill_slot\n.seh_proc fill_slot\nfill_slot:\n.seh_endprologue\nmovq %rdx,(%rcx)\nret\n.seh_endproc\n");
@@ -48,201 +47,103 @@ mov (%rdx),%rcx
 mov %rcx,(%rax)
 movq $0,(%rdx)
 ret
-.globl return_field
-.seh_proc return_field
-return_field:
-.seh_endprologue
+seh_func return_field, 0
 test %edx,%edx
 jz 8f
 lea -8(%rcx),%rax
 ret
 8: mov %rcx,%rax
 sub $8,%rax
-ret
-.seh_endproc
-.globl return_conflict
-.seh_proc return_conflict
-return_conflict:
-.seh_endprologue
+seh_return
+seh_func return_conflict, 0
 test %edx,%edx
 jz 8f
 lea -8(%rcx),%rax
 ret
 8: mov %rcx,%rax
-ret
-.seh_endproc
-.globl nested_atomic
-.seh_proc nested_atomic
-nested_atomic:
-.seh_endprologue
+seh_return
+seh_func nested_atomic, 0
 lock incl (%rdx)
 movq $1,-8(%rcx)
-ret
-.seh_endproc
+seh_return
 "#,
     );
-    for (name, exit, access) in [
-        (
-            "mixed_result",
-            restore,
-            "lock incl (%r8)\nlea 40(%rsp),%rcx\ncall return_field\nmovq $1,(%rax)",
-        ),
-        (
-            "mixed_conflict",
-            restore,
-            "lock incl (%r8)\nlea 40(%rsp),%rcx\ncall return_conflict\nmovq $1,(%rax)",
-        ),
-        (
-            "mixed_origin",
+    for (name, exit, access) in asm_cases! {
+        mixed_result => (restore, "lock incl (%r8)\nlea 40(%rsp),%rcx\ncall return_field\nmovq $1,(%rax)"),
+        mixed_conflict => (restore, "lock incl (%r8)\nlea 40(%rsp),%rcx\ncall return_conflict\nmovq $1,(%rax)"),
+        mixed_origin => (
             restore,
             "lock incl (%r8)\nlea 40(%rsp),%rcx\nmov %rcx,40(%rsp)\nmov 40(%rsp),%rax\nmov $8,%edx\nsub %rdx,%rax\nmovq $1,(%rax)",
         ),
-        (
-            "mixed_nested",
-            restore,
-            "lock incl (%r8)\nlea 40(%rsp),%rcx\ncall nested_atomic",
-        ),
-        (
-            "mixed_leaf",
+        mixed_nested => (restore, "lock incl (%r8)\nlea 40(%rsp),%rcx\ncall nested_atomic"),
+        mixed_leaf => (
             restore,
             "lea 32(%rsp),%rcx\nlea 40(%rsp),%rdx\nmov %rcx,40(%rsp)\nlock incl (%r8)\ncall transfer_pair",
         ),
-        (
-            "mixed_induction",
-            restore,
-            "xor %r10d,%r10d\n3: mov %cl,32(%rsp,%r10)\ninc %r10\ncmp $16,%r10\njne 3b",
+        mixed_induction => (restore, "xor %r10d,%r10d\n3: mov %cl,32(%rsp,%r10)\ninc %r10\ncmp $16,%r10\njne 3b"),
+        mixed_wrap => (restore, "xor %r10d,%r10d\n3: mov %cl,32(%rsp,%r10)\nadd $2,%r10\ncmp $15,%r10\njne 3b"),
+        mixed_induction_over => (
+            restore, "xor %r10d,%r10d\n3: mov %cl,32(%rsp,%r10)\ninc %r10\ncmp $17,%r10\njne 3b",
         ),
-        (
-            "mixed_wrap",
-            restore,
-            "xor %r10d,%r10d\n3: mov %cl,32(%rsp,%r10)\nadd $2,%r10\ncmp $15,%r10\njne 3b",
-        ),
-        (
-            "mixed_induction_over",
-            restore,
-            "xor %r10d,%r10d\n3: mov %cl,32(%rsp,%r10)\ninc %r10\ncmp $17,%r10\njne 3b",
-        ),
-        (
-            "mixed_written",
-            restore,
-            "lea 32(%rsp),%rcx\ncall fill_slot",
-        ),
-        (
-            "mixed_table",
+        mixed_written => (restore, "lea 32(%rsp),%rcx\ncall fill_slot"),
+        mixed_table => (
             restore,
             "lea index_table(%rip),%rax\nmov %rax,40(%rsp)\nmov 40(%rsp),%rax\nmovslq 4(%rax),%rax\nmov %rcx,32(%rsp,%rax)",
         ),
-        (
-            "mixed_table_negative",
-            restore,
-            "lea index_table(%rip),%rax\nmovslq 8(%rax),%rax\nmov %rcx,32(%rsp,%rax)",
+        mixed_table_negative => (
+            restore, "lea index_table(%rip),%rax\nmovslq 8(%rax),%rax\nmov %rcx,32(%rsp,%rax)",
         ),
-        (
-            "mixed_table_over",
-            restore,
-            "lea index_table(%rip),%rax\nmovslq 12(%rax),%rax\nmov %rcx,32(%rsp,%rax)",
-        ),
-        (
-            "mixed_table_mutable",
-            restore,
-            "movslq mutable_index(%rip),%rax\nmov %rcx,32(%rsp,%rax)",
-        ),
-        (
-            "mixed_table_overlap",
+        mixed_table_over => (restore, "lea index_table(%rip),%rax\nmovslq 12(%rax),%rax\nmov %rcx,32(%rsp,%rax)"),
+        mixed_table_mutable => (restore, "movslq mutable_index(%rip),%rax\nmov %rcx,32(%rsp,%rax)"),
+        mixed_table_overlap => (
             restore,
             "lea index_table(%rip),%rax\nmov %rax,40(%rsp)\nmovb %cl,43(%rsp)\nmov 40(%rsp),%rax\nmovslq 4(%rax),%rax\nmov %rcx,32(%rsp,%rax)",
         ),
-        ("mixed_home", restore, "movq 80(%rsp),%rcx"),
-        ("mixed_rip", restore, "lock incl cell(%rip)"),
-        (
-            "mixed_loop",
-            restore,
-            "2: movq 32(%rsp),%rax\nlock incl (%rcx)\njnz 2b\nmovq %rax,32(%rsp)",
-        ),
-        (
-            "mixed_image_alias",
-            restore,
-            "lea cell(%rip),%r10\nmov %r10,%r11\nlock incq (%r11)",
-        ),
-        (
-            "mixed_reload",
-            restore,
-            "lea 40(%rsp),%r10\nmov %r10,40(%rsp)\nmov 40(%rsp),%r11\nlock incq (%r11)",
-        ),
-        (
-            "mixed_reload_partial",
+        mixed_home => (restore, "movq 80(%rsp),%rcx"),
+        mixed_rip => (restore, "lock incl cell(%rip)"),
+        mixed_loop => (restore, "2: movq 32(%rsp),%rax\nlock incl (%rcx)\njnz 2b\nmovq %rax,32(%rsp)"),
+        mixed_image_alias => (restore, "lea cell(%rip),%r10\nmov %r10,%r11\nlock incq (%r11)"),
+        mixed_reload => (restore, "lea 40(%rsp),%r10\nmov %r10,40(%rsp)\nmov 40(%rsp),%r11\nlock incq (%r11)"),
+        mixed_reload_partial => (
             restore,
             "lea 40(%rsp),%r10\nmov %r10,40(%rsp)\nmovb $0,43(%rsp)\nmov 40(%rsp),%r11\nlock incq (%r11)",
         ),
-        (
-            "mixed_private_alias",
-            restore,
-            "lea 40(%rsp),%r10\nlock incq (%r10)",
-        ),
-        (
-            "mixed_alias_overlap",
-            restore,
-            "lea 36(%rsp),%r10\nlock incq (%r10)",
-        ),
-        (
-            "mixed_clobber",
-            restore,
-            "lea cell(%rip),%r10\nmov %cx,%r10w\nlock incq (%r10)",
-        ),
-        (
-            "mixed_index",
-            restore,
-            "and $1,%edx\nmov %rcx,32(%rsp,%rdx,8)",
-        ),
-        (
-            "mixed_over",
-            restore,
-            "and $3,%edx\nmov %rcx,32(%rsp,%rdx,8)",
-        ),
-        (
-            "mixed_join_index",
+        mixed_private_alias => (restore, "lea 40(%rsp),%r10\nlock incq (%r10)"),
+        mixed_alias_overlap => (restore, "lea 36(%rsp),%r10\nlock incq (%r10)"),
+        mixed_clobber => (restore, "lea cell(%rip),%r10\nmov %cx,%r10w\nlock incq (%r10)"),
+        mixed_index => (restore, "and $1,%edx\nmov %rcx,32(%rsp,%rdx,8)"),
+        mixed_over => (restore, "and $3,%edx\nmov %rcx,32(%rsp,%rdx,8)"),
+        mixed_join_index => (
             restore,
             "lea index_table(%rip),%rax\nmov %rax,40(%rsp)\ntest %edx,%edx\njz 3f\nnop\n3: mov 40(%rsp),%rax\nmovslq 4(%rax),%rax\nmov %rcx,32(%rsp,%rax)",
         ),
-        (
-            "mixed_join_partial",
+        mixed_join_partial => (
             restore,
             "lea index_table(%rip),%rax\nmov %rax,40(%rsp)\ntest %edx,%edx\njz 3f\nmovb %cl,43(%rsp)\n3: mov 40(%rsp),%rax\nmovslq 4(%rax),%rax\nmov %rcx,32(%rsp,%rax)",
         ),
-        (
-            "mixed_atomic_replace",
-            restore,
-            "test %edx,%edx\njz 3f\nlock incl (%rcx)\nmovl %edx,32(%rsp)\nmovl %eax,36(%rsp)\n3: nop",
+        mixed_atomic_replace => (
+            restore, "test %edx,%edx\njz 3f\nlock incl (%rcx)\nmovl %edx,32(%rsp)\nmovl %eax,36(%rsp)\n3: nop",
         ),
-        (
-            "mixed_atomic_alias_replace",
-            restore,
-            "test %edx,%edx\njz 3f\nlock incl (%rcx)\nlea 32(%rsp),%r10\nmovq %rdx,(%r10)\n3: nop",
+        mixed_atomic_alias_replace => (
+            restore, "test %edx,%edx\njz 3f\nlock incl (%rcx)\nlea 32(%rsp),%r10\nmovq %rdx,(%r10)\n3: nop",
         ),
-        (
-            "mixed_atomic_alias_hole",
-            restore,
-            "test %edx,%edx\njz 3f\nlock incl (%rcx)\nlea 32(%rsp),%r10\nmovl %edx,(%r10)\n3: nop",
+        mixed_atomic_alias_hole => (
+            restore, "test %edx,%edx\njz 3f\nlock incl (%rcx)\nlea 32(%rsp),%r10\nmovl %edx,(%r10)\n3: nop",
         ),
-        (
-            "mixed_atomic_hole",
-            restore,
-            "test %edx,%edx\njz 3f\nlock incl (%rcx)\nmovl %edx,32(%rsp)\nmovw %ax,36(%rsp)\n3: nop",
+        mixed_atomic_hole => (
+            restore, "test %edx,%edx\njz 3f\nlock incl (%rcx)\nmovl %edx,32(%rsp)\nmovw %ax,36(%rsp)\n3: nop",
         ),
-        ("mixed_locked", restore, "lock incq (%rcx)"),
-        ("mixed_ok", restore, "movq %rcx,32(%rsp)"),
-        ("mixed_bad", "nop", "movq %rcx,32(%rsp)"),
-        ("mixed_partial", restore, "movb %cl,32(%rsp)"),
-        ("mixed_argument", restore, "movq 112(%rsp),%rcx"),
-    ] {
+        mixed_locked => (restore, "lock incq (%rcx)"),
+        mixed_ok => (restore, "movq %rcx,32(%rsp)"),
+        mixed_bad => ("nop", "movq %rcx,32(%rsp)"),
+        mixed_partial => (restore, "movb %cl,32(%rsp)"),
+        mixed_argument => (restore, "movq 112(%rsp),%rcx"),
+    } {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $72,%rsp
-.seh_stackalloc 72
+seh_func {name}
+seh_alloc 72
 movaps %xmm6,48(%rsp)
 .seh_savexmm %xmm6,48
 .seh_endprologue
@@ -266,11 +167,8 @@ int3
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $72,%rsp
-.seh_stackalloc 72
+seh_func {name}
+seh_alloc 72
 movaps %xmm6,48(%rsp)
 .seh_savexmm %xmm6,48
 .seh_endprologue
@@ -287,8 +185,7 @@ call local_sum
         )
         .unwrap();
     }
-    fs::write(dir.join("mixed.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "mixed");
+    let bytes = assemble("mixed", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, count) in [
@@ -326,7 +223,12 @@ call local_sum
             !b.stack_writes.is_empty(),
             matches!(
                 name,
-                "mixed_written" | "mixed_leaf" | "mixed_result" | "mixed_origin" | "mixed_nested" | "mixed_atomic_alias_replace"
+                "mixed_written"
+                    | "mixed_leaf"
+                    | "mixed_result"
+                    | "mixed_origin"
+                    | "mixed_nested"
+                    | "mixed_atomic_alias_replace"
             )
         );
         for op in &b.paired_reads {
@@ -370,23 +272,14 @@ call local_sum
 
 #[test]
 fn direct_stub_needs_independent_corroboration() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("forward.s"),
+    let bytes = assemble(
+        "forward",
         r#"
 .text
 .macro caller name
-.globl \name
-.seh_proc \name
-\name:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func \name, 40
 call stub
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .endm
 caller first_owner
 caller second_owner
@@ -402,9 +295,7 @@ mov %rcx,%rax
 int3
 ret
 "#,
-    )
-    .unwrap();
-    let bytes = assembly_image(dir.path(), "forward");
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let first = entry(&a, "first_owner");
     let second = entry(&a, "second_owner");
@@ -438,54 +329,33 @@ ret
 
 #[test]
 fn fixed_call_breakpoint_retains_return_pc_and_trap() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = SUPPORT.to_string();
-    for (name, body) in [
-        (
-            "interior_stop",
-            "test %ecx,%ecx\njz 1f\ninc %eax\nint3\n1: add $40,%rsp\nret",
-        ),
-        (
-            "gap_stop",
-            "test %ecx,%ecx\njz 1f\nint3\ninc %eax\n1: add $40,%rsp\nret",
-        ),
-        (
-            "invalid_stop",
-            "test %ecx,%ecx\njz 1f\nint3\nsub $8,%rsp\n1: add $40,%rsp\nret",
-        ),
-        ("checked_stop", "call local_sum\nint3"),
-        (
-            "shared_stop",
-            "test %ecx,%ecx\nje 1f\ncall local_sum\n1: int3",
-        ),
-        ("indirect_stop", "call *%rax\nint3"),
-        ("later_stop", "call local_sum\nnop\nint3"),
-    ] {
+    for (name, body) in asm_cases! {
+        interior_stop => ("test %ecx,%ecx\njz 1f\ninc %eax\nint3\n1: add $40,%rsp\nret"),
+        gap_stop => ("test %ecx,%ecx\njz 1f\nint3\ninc %eax\n1: add $40,%rsp\nret"),
+        invalid_stop => ("test %ecx,%ecx\njz 1f\nint3\nsub $8,%rsp\n1: add $40,%rsp\nret"),
+        checked_stop => ("call local_sum\nint3"),
+        shared_stop => ("test %ecx,%ecx\nje 1f\ncall local_sum\n1: int3"),
+        indirect_stop => ("call *%rax\nint3"),
+        later_stop => ("call local_sum\nnop\nint3"),
+    } {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\n{FRAME}\n.seh_endprologue\n{body}\n.seh_endproc").unwrap();
     }
     asm.push_str(
         r#"
-.globl working_base
-.seh_proc working_base
-working_base:
-push %rbp
-.seh_pushreg %rbp
+seh_func working_base
+seh_push rbp
 lea -64(%rsp),%rbp
-sub $96,%rsp
-.seh_stackalloc 96
+seh_alloc 96
 .seh_endprologue
 mov %rcx,(%rbp)
 mov (%rbp),%rax
 add $96,%rsp
 pop %rbp
-ret
-.seh_endproc
+seh_return
 "#,
     );
-    fs::write(dir.join("stops.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "stops");
+    let bytes = assemble("stops", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let working = entry(&a, "working_base");
@@ -547,144 +417,94 @@ ret
 
 #[test]
 fn callee_reads_need_all_private_bytes_before_call() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let temp = tempfile::tempdir().unwrap();
     let mut asm = String::from(
         r#".text
-.seh_proc reader
-reader:
-.seh_endprologue
+seh_func reader, 0, local=1
 cmpq $7,(%rcx)
 mov (%rcx),%rax
-ret
-.seh_endproc
-.seh_proc all_writer
-all_writer:
-.seh_endprologue
+seh_return
+seh_func all_writer, 0, local=1
 test %edx,%edx
 jz 1f
 movq $7,(%rcx)
 ret
 1: movl $7,(%rcx)
 movl $0,4(%rcx)
-ret
-.seh_endproc
-.seh_proc maybe_writer
-maybe_writer:
-.seh_endprologue
+seh_return
+seh_func maybe_writer, 0, local=1
 test %edx,%edx
 jz 1f
 movq $7,(%rcx)
 1: ret
 .seh_endproc
-.seh_proc half_writer
-half_writer:
-.seh_endprologue
+seh_func half_writer, 0, local=1
 movl $7,(%rcx)
-ret
-.seh_endproc
-.seh_proc outer_writer
-outer_writer:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func outer_writer, 40, local=1
 call all_writer
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc split_reader
-split_reader:
-.seh_endprologue
+seh_return 40
+seh_func split_reader, 0, local=1
 movq $1,(%rcx)
 test %edx,%edx
 jz reader
 .seh_endproc
-.seh_proc next_reader
-next_reader:
-.seh_endprologue
+seh_func next_reader, 0, local=1
 mov (%rcx),%rax
-ret
-.seh_endproc
-.seh_proc island_write
-island_write:
-.seh_endprologue
+seh_return
+seh_func island_write, 0, local=1
 test %edx,%edx
 jz 1f
 int3
 movq $1,(%rcx)
 jmp 1f
 1: xor %eax,%eax
-ret
-.seh_endproc
-.seh_proc island_read
-island_read:
-.seh_endprologue
+seh_return
+seh_func island_read, 0, local=1
 test %edx,%edx
 jz 1f
 int3
 mov (%rcx),%rax
 jmp 1f
 1: xor %eax,%eax
-ret
-.seh_endproc
-.seh_proc resumed_reader
-resumed_reader:
-.seh_endprologue
+seh_return
+seh_func resumed_reader, 0, local=1
 test %edx,%edx
 jz 1f
 int3
 1: mov (%rcx),%rax
-ret
-.seh_endproc
-.seh_proc resumed_kill
-resumed_kill:
-.seh_endprologue
+seh_return
+seh_func resumed_kill, 0, local=1
 test %edx,%edx
 jz 1f
 int3
 1: xor %ecx,%ecx
 xor %eax,%eax
-ret
-.seh_endproc
+seh_return
 .macro slot_chain name, overlap, width
-.seh_proc pass_\name
-pass_\name:
-sub $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func pass_\name, 56, local=1
 mov %rcx,40(%rsp)
 .if \overlap
 movl $0,44(%rsp)
 .endif
 xor %ecx,%ecx
 call load_\name
-add $56,%rsp
-ret
-.seh_endproc
-.seh_proc load_\name
-load_\name:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return 56
+seh_func load_\name, 40, local=1
 .if \width
 mov 88(%rsp),%rdx
 .else
 mov 88(%rsp),%edx
 .endif
 mov (%rdx),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .endm
 slot_chain exact,0,1
 slot_chain overwrite,1,1
 slot_chain truncated,0,0
 .macro home_reader name, overwrite
-.seh_proc \name
-\name:
+seh_func \name, local=1
 mov %rcx,8(%rsp)
-sub $40,%rsp
-.seh_stackalloc 40
+seh_alloc 40
 .seh_endprologue
 xor %ecx,%ecx
 .if \overwrite
@@ -692,19 +512,14 @@ movl $0,52(%rsp)
 .endif
 mov 48(%rsp),%rdx
 mov (%rdx),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .endm
 home_reader homed,0
 home_reader corrupted,1
-.seh_proc frame_home
-frame_home:
+seh_func frame_home, local=1
 mov %rcx,8(%rsp)
-push %rbp
-.seh_pushreg %rbp
-sub $32,%rsp
-.seh_stackalloc 32
+seh_push rbp
+seh_alloc 32
 lea 32(%rsp),%rbp
 .seh_setframe %rbp,32
 .seh_endprologue
@@ -713,28 +528,20 @@ mov 16(%rbp),%rdx
 mov (%rdx),%rax
 add $32,%rsp
 pop %rbp
-ret
-.seh_endproc
-.seh_proc repeat_home
-repeat_home:
+seh_return
+seh_func repeat_home, local=1
 mov %rcx,8(%rsp)
-sub $40,%rsp
-.seh_stackalloc 40
+seh_alloc 40
 .seh_endprologue
 xor %ecx,%ecx
 mov 48(%rsp),%rdx
 mov (%rdx),%rax
 mov 48(%rsp),%rcx
 mov (%rcx),%rax
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc witnessed_read
-witnessed_read:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_return 40
+seh_func witnessed_read, local=1
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 mov (%rbx),%rcx
@@ -743,72 +550,38 @@ call *8(%rax)
 mov (%rbx),%rax
 add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
-.seh_proc field_reader
-field_reader:
-.seh_endprologue
+seh_return
+seh_func field_reader, 0, local=1
 mov 8(%rcx),%rdx
 mov (%rdx),%rax
-ret
-.seh_endproc
-.seh_proc field_writer
-field_writer:
-.seh_endprologue
+seh_return
+seh_func field_writer, 0, local=1
 movl $0,12(%rcx)
-ret
-.seh_endproc
-.seh_proc field_forward
-field_forward:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func field_forward, 40, local=1
 call field_reader
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc field_escape
-field_escape:
-.seh_endprologue
+seh_return 40
+seh_func field_escape, 0, local=1
 mov 8(%rcx),%rdx
 mov %rdx,(%r8)
-ret
-.seh_endproc
-.seh_proc stack_field
-stack_field:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func stack_field, 40, local=1
 mov 80(%rsp),%rdx
 mov (%rdx),%rax
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc field_partial
-field_partial:
-.seh_endprologue
+seh_return 40
+seh_func field_partial, 0, local=1
 mov 12(%rcx),%edx
-ret
-.seh_endproc
-.seh_proc field_repeat
-field_repeat:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func field_repeat, 40, local=1
 mov 80(%rsp),%rdx
 mov (%rdx),%rax
 mov 80(%rsp),%rcx
 mov (%rcx),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .macro phi_reader name, both, overwrite
-.seh_proc \name
-\name:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func \name, local=1
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 test %edx,%edx
@@ -830,80 +603,48 @@ call *%rax
 mov (%rbx),%rax
 add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
+seh_return
 .endm
 phi_reader all_arms,1,0
 phi_reader one_arm,0,0
 phi_reader split_def,1,1
-.seh_proc send_pair
-send_pair:
-sub $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func send_pair, 56, local=1
 mov %rcx,32(%rsp)
 lea 4(%rcx),%rdx
 mov %rdx,40(%rsp)
 xor %ecx,%ecx
 xor %edx,%edx
 call receive_pair
-add $56,%rsp
-ret
-.seh_endproc
-.seh_proc receive_pair
-receive_pair:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return 56
+seh_func receive_pair, 40, local=1
 mov 80(%rsp),%rcx
 mov 88(%rsp),%rdx
 mov (%rcx),%eax
 add (%rdx),%eax
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc object_write
-object_write:
-.seh_endprologue
+seh_return 40
+seh_func object_write, 0, local=1
 movq $1,(%rcx)
-ret
-.seh_endproc
-.seh_proc object_capture
-object_capture:
-.seh_endprologue
+seh_return
+seh_func object_capture, 0, local=1
 mov %rcx,(%rdx)
-ret
-.seh_endproc
-.seh_proc object_return
-object_return:
-.seh_endprologue
+seh_return
+seh_func object_return, 0, local=1
 mov %rcx,%rax
-ret
-.seh_endproc
-.seh_proc object_forward
-object_forward:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func object_forward, 40, local=1
 lea 8(%rcx),%rcx
 call object_write
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .macro borrowed name, displacement, target
-.seh_proc \name
-\name:
+seh_func \name, local=1
 mov %rcx,8(%rsp)
-sub $56,%rsp
-.seh_stackalloc 56
+seh_alloc 56
 .seh_endprologue
 lea \displacement(%rsp),%rcx
 call \target
 mov 64(%rsp),%rdx
 mov (%rdx),%rax
-add $56,%rsp
-ret
-.seh_endproc
+seh_return 56
 .endm
 borrowed borrow_direct,32,object_write
 borrowed borrow_nested,32,object_forward
@@ -912,67 +653,49 @@ borrowed borrow_shift,56,object_forward
 borrowed borrow_escape,32,object_capture
 borrowed borrow_return,32,object_return
 .macro conditional_writer name, second
-.seh_proc \name
-\name:
-.seh_endprologue
+seh_func \name, 0, local=1
 test %edx,%edx
 jz 1f
 movq $7,(%rcx)
 ret
 1:
 movl $1,\second(%rcx)
-ret
-.seh_endproc
+seh_return
 .endm
 conditional_writer object_branches,8
 conditional_writer object_bad_branch,30
-.seh_proc object_loop
-object_loop:
-.seh_endprologue
+seh_func object_loop, 0, local=1
 1: movq $1,(%rcx)
 dec %edx
 jnz 1b
-ret
-.seh_endproc
-.seh_proc object_loop_clobber
-object_loop_clobber:
-.seh_endprologue
+seh_return
+seh_func object_loop_clobber, 0, local=1
 1: movq $1,32(%rcx)
 test %edx,%edx
 jnz 1b
-ret
-.seh_endproc
-.seh_proc object_branch_escape
-object_branch_escape:
-.seh_endprologue
+seh_return
+seh_func object_branch_escape, 0, local=1
 test %edx,%edx
 jz 1f
 mov %rcx,(%r8)
 1: ret
 .seh_endproc
 
-.seh_proc reads_only
-reads_only:
-.seh_endprologue
+seh_func reads_only, 0, local=1
 test %rdx,%rdx
 jz 1f
 mov (%rdx),%eax
 1: ret
 .seh_endproc
-.seh_proc writes_on_one_path
-writes_on_one_path:
-.seh_endprologue
+seh_func writes_on_one_path, 0, local=1
 test %rdx,%rdx
 jz 1f
 mov %eax,(%rdx)
 1: ret
 .seh_endproc
-.seh_proc opaque_saved
-opaque_saved:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func opaque_saved, local=1
+seh_push rbx
+seh_alloc 32
 mov %rdi,24(%rsp)
 .seh_savereg %rdi,24
 .seh_endprologue
@@ -983,13 +706,10 @@ cmpq $0,(%rbx)
 mov 24(%rsp),%rdi
 add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
+seh_return
 .macro opaque_frame name, allocation, target, clear
-.seh_proc \name
-\name:
-push %rbx
-.seh_pushreg %rbx
+seh_func \name, local=1
+seh_push rbx
 sub $\allocation,%rsp
 .seh_stackalloc \allocation
 .seh_endprologue
@@ -1001,8 +721,7 @@ call *\target
 cmpq $0,(%rbx)
 add $\allocation,%rsp
 pop %rbx
-ret
-.seh_endproc
+seh_return
 .endm
 opaque_frame opaque_register,32,%rax,1
 opaque_frame opaque_memory,32,8(%rax),1
@@ -1010,12 +729,9 @@ opaque_frame opaque_bad_alignment,40,%rax,1
 opaque_frame opaque_no_shadow,16,%rax,1
 opaque_frame opaque_argument,32,%rax,0
 opaque_frame opaque_target,32,(%rbx),1
-.seh_proc pair_framed
-pair_framed:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func pair_framed, local=1
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 test %edx,%edx
@@ -1025,35 +741,23 @@ jmp 2f
 1: cmpb $0,1(%rbx)
 2: add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
-.seh_proc pair_pc_shift
-pair_pc_shift:
-push %rbx
-.seh_pushreg %rbx
+seh_return
+seh_func pair_pc_shift, local=1
+seh_push rbx
 .seh_endprologue
 cmpq $0,(%rcx)
 mov 8(%rsp),%rax
 pop %rbx
-ret
-.seh_endproc
-.seh_proc pair_cmp
-pair_cmp:
-.seh_endprologue
+seh_return
+seh_func pair_cmp, 0, local=1
 cmpq $0,(%rcx)
-ret
-.seh_endproc
-.seh_proc pair_scalar
-pair_scalar:
-.seh_endprologue
+seh_return
+seh_func pair_scalar, 0, local=1
 mov (%rcx),%eax
 test %eax,%eax
 mov $0,%eax
-ret
-.seh_endproc
-.seh_proc guarded_reload
-guarded_reload:
-.seh_endprologue
+seh_return
+seh_func guarded_reload, 0, local=1
 cmpq $0,(%rcx)
 je 1f
 mov (%rcx),%rcx
@@ -1061,30 +765,21 @@ mov (%rcx),%eax
 ret
 1:
 xor %eax,%eax
-ret
-.seh_endproc
-.seh_proc pair_pointer
-pair_pointer:
-.seh_endprologue
+seh_return
+seh_func pair_pointer, 0, local=1
 mov (%rcx),%rax
 mov (%rax),%eax
-ret
-.seh_endproc
-.seh_proc pair_pc
-pair_pc:
-.seh_endprologue
+seh_return
+seh_func pair_pc, 0, local=1
 cmpq $0,(%rcx)
 mov (%rsp),%rax
-ret
-.seh_endproc
+seh_return
 borrowed borrow_branches,32,object_branches
 borrowed borrow_bad_branch,32,object_bad_branch
 borrowed borrow_loop,32,object_loop
 borrowed borrow_loop_clobber,32,object_loop_clobber
 borrowed borrow_branch_escape,32,object_branch_escape
-.seh_proc tagged_reader
-tagged_reader:
-.seh_endprologue
+seh_func tagged_reader, 0, local=1
 movzbl 8(%rcx),%edx
 cmpb $1,%dl
 ja need_payload
@@ -1092,36 +787,20 @@ xor %eax,%eax
 ret
 need_payload:
 mov (%rcx),%rax
-ret
-.seh_endproc
-.seh_proc nested_tag
-nested_tag:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func nested_tag, 40, local=1
 call tagged_reader
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc consumes_argument
-consumes_argument:
-.seh_endprologue
+seh_return 40
+seh_func consumes_argument, 0, local=1
 mov 40(%rsp),%rax
-ret
-.seh_endproc
-.seh_proc unrelated
-unrelated:
-.seh_endprologue
+seh_return
+seh_func unrelated, 0, local=1
 xor %eax,%eax
-ret
-.seh_endproc
+seh_return
 .macro nested_reader name, operand
-.seh_proc \name
-\name:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func \name, local=1
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 xor %ecx,%ecx
@@ -1129,18 +808,14 @@ call *\operand
 movq $1,(%rbx)
 add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
+seh_return
 .endm
 nested_reader independent_target,%rax
 nested_reader tracked_target,%rbx
 nested_reader tracked_address,(%rbx)
-.seh_proc checked_nested_reader
-checked_nested_reader:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func checked_nested_reader, local=1
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 movq $7,(%rbx)
@@ -1149,14 +824,10 @@ call unrelated
 mov (%rbx),%rax
 add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
-.seh_proc short_nested_reader
-short_nested_reader:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_return
+seh_func short_nested_reader, local=1
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 movl $7,(%rbx)
@@ -1165,14 +836,10 @@ call unrelated
 mov (%rbx),%rax
 add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
-.seh_proc opaque_nested_reader
-opaque_nested_reader:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_return
+seh_func opaque_nested_reader, local=1
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 movq $7,(%rbx)
@@ -1181,14 +848,10 @@ call *%rax
 mov (%rbx),%rax
 add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
-.seh_proc nested_read
-nested_read:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_return
+seh_func nested_read, local=1
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 xor %ecx,%ecx
@@ -1196,11 +859,8 @@ call *%rax
 mov (%rbx),%rax
 add $32,%rsp
 pop %rbx
-ret
-.seh_endproc
-.seh_proc partial_reader
-partial_reader:
-.seh_endprologue
+seh_return
+seh_func partial_reader, 0, local=1
 test %edx,%edx
 jz reader
 movq $1,(%rcx)
@@ -1208,324 +868,182 @@ jmp reader
 .seh_endproc
 "#,
     );
-    let cases = [
-        ("whole", "movq $7,32(%rsp)", 32, true),
-        ("post_both", "lea 32(%rsp),%rcx\ncall all_writer", 32, true),
-        (
-            "post_missing",
-            "lea 32(%rsp),%rcx\ncall maybe_writer",
-            32,
-            false,
-        ),
-        (
-            "post_half",
-            "lea 32(%rsp),%rcx\ncall half_writer",
-            32,
-            false,
-        ),
-        (
-            "post_shift",
-            "lea 32(%rsp),%rcx\ncall all_writer",
-            33,
-            false,
-        ),
-        (
-            "post_barrier",
-            "lea 32(%rsp),%rcx\ncall all_writer\ncall unrelated",
-            32,
-            false,
-        ),
-        (
-            "post_nested",
-            "lea 32(%rsp),%rcx\ncall outer_writer",
-            32,
-            true,
-        ),
-        (
-            "both",
-            "test %edx,%edx\njz 1f\nmovq $7,32(%rsp)\njmp 2f\n1: movq $8,32(%rsp)\n2: nop",
-            32,
-            true,
-        ),
-        (
-            "mixed",
-            "test %edx,%edx\njz 1f\nmovq $7,32(%rsp)\njmp 2f\n1: movl $8,32(%rsp)\n2: nop",
-            32,
-            false,
-        ),
-        ("pieces", "movl $7,32(%rsp)\nmovl $0,36(%rsp)", 32, true),
-        ("partial", "movl $7,32(%rsp)", 32, false),
-        ("shifted", "movq $7,32(%rsp)", 33, false),
-        ("shadow", "movq $7,24(%rsp)", 24, false),
-        (
-            "conditional",
-            "test %edx,%edx\njz 1f\nmovq $7,32(%rsp)\n1: nop",
-            32,
-            false,
-        ),
-        ("saved", "", 64, false),
-        ("incoming_home", "movq $7,72(%rsp)", 72, true),
-        ("incoming_half", "movl $7,72(%rsp)", 72, false),
-        ("incoming_empty", "", 72, false),
-        ("incoming_edge", "movq $7,88(%rsp)", 89, false),
-    ];
+    let cases = asm_cases! {
+        whole => ("movq $7,32(%rsp)", 32, true),
+        post_both => ("lea 32(%rsp),%rcx\ncall all_writer", 32, true),
+        post_missing => ("lea 32(%rsp),%rcx\ncall maybe_writer", 32, false),
+        post_half => ("lea 32(%rsp),%rcx\ncall half_writer", 32, false),
+        post_shift => ("lea 32(%rsp),%rcx\ncall all_writer", 33, false),
+        post_barrier => ("lea 32(%rsp),%rcx\ncall all_writer\ncall unrelated", 32, false),
+        post_nested => ("lea 32(%rsp),%rcx\ncall outer_writer", 32, true),
+        both => ("test %edx,%edx\njz 1f\nmovq $7,32(%rsp)\njmp 2f\n1: movq $8,32(%rsp)\n2: nop", 32, true),
+        mixed => ("test %edx,%edx\njz 1f\nmovq $7,32(%rsp)\njmp 2f\n1: movl $8,32(%rsp)\n2: nop", 32, false),
+        pieces => ("movl $7,32(%rsp)\nmovl $0,36(%rsp)", 32, true),
+        partial => ("movl $7,32(%rsp)", 32, false),
+        shifted => ("movq $7,32(%rsp)", 33, false),
+        shadow => ("movq $7,24(%rsp)", 24, false),
+        conditional => ("test %edx,%edx\njz 1f\nmovq $7,32(%rsp)\n1: nop", 32, false),
+        saved => ("", 64, false),
+        incoming_home => ("movq $7,72(%rsp)", 72, true),
+        incoming_half => ("movl $7,72(%rsp)", 72, false),
+        incoming_empty => ("", 72, false),
+        incoming_edge => ("movq $7,88(%rsp)", 89, false),
+    };
     let cases = cases
         .into_iter()
         .map(|(name, store, offset, ok)| (name, store, offset, ok, "reader"))
-        .chain([
-            (
-                "post_trap_read",
-                "movq $7,32(%rsp)",
-                32,
-                false,
-                "resumed_reader",
+        .chain(asm_cases! {
+            post_trap_read => ("movq $7,32(%rsp)", 32, false, "resumed_reader"),
+            island_store => ("", 32, true, "island_write"),
+            island_stale => ("movq $7,32(%rsp)", 32, false, "island_read"),
+            post_trap_kill => ("", 32, true, "resumed_kill"),
+            split_full => ("", 32, true, "split_reader"),
+            split_missing => ("", 32, false, "partial_reader"),
+            kept_home => ("movq $7,72(%rsp)\nxor %r11d,%r11d\ncall unrelated", 72, true, "reader"),
+            partial_home => ("movl $7,72(%rsp)\nxor %r11d,%r11d\ncall unrelated", 72, false, "reader"),
+            exposed_home => (
+                "movq $7,72(%rsp)\nlea 72(%rsp),%rcx\nxor %r11d,%r11d\ncall unrelated", 72, false, "reader",
             ),
-            ("island_store", "", 32, true, "island_write"),
-            ("island_stale", "movq $7,32(%rsp)", 32, false, "island_read"),
-            ("post_trap_kill", "", 32, true, "resumed_kill"),
-            ("split_full", "", 32, true, "split_reader"),
-            ("split_missing", "", 32, false, "partial_reader"),
-            (
-                "kept_home",
-                "movq $7,72(%rsp)\nxor %r11d,%r11d\ncall unrelated",
-                72,
-                true,
-                "reader",
+            kept_aligned_object => ("movups %xmm0,32(%rsp)\nxor %r11d,%r11d\ncall unrelated", 32, true, "reader"),
+            overlapping_argument => (
+                "movups %xmm0,32(%rsp)\nxor %r11d,%r11d\ncall consumes_argument", 32, false, "reader",
             ),
-            (
-                "partial_home",
-                "movl $7,72(%rsp)\nxor %r11d,%r11d\ncall unrelated",
-                72,
-                false,
-                "reader",
-            ),
-            (
-                "exposed_home",
-                "movq $7,72(%rsp)\nlea 72(%rsp),%rcx\nxor %r11d,%r11d\ncall unrelated",
-                72,
-                false,
-                "reader",
-            ),
-            (
-                "kept_aligned_object",
-                "movups %xmm0,32(%rsp)\nxor %r11d,%r11d\ncall unrelated",
-                32,
-                true,
-                "reader",
-            ),
-            (
-                "overlapping_argument",
-                "movups %xmm0,32(%rsp)\nxor %r11d,%r11d\ncall consumes_argument",
-                32,
-                false,
-                "reader",
-            ),
-            (
-                "killed_local",
-                "movq $7,32(%rsp)\nxor %r11d,%r11d\ncall unrelated",
-                32,
-                false,
-                "reader",
-            ),
-            ("home_exact", "movq $7,32(%rsp)", 32, true, "homed"),
-            ("home_missing", "movl $7,32(%rsp)", 32, false, "homed"),
-            ("home_overlap", "movq $7,32(%rsp)", 32, false, "corrupted"),
-            ("via_frame", "movq $7,32(%rsp)", 32, true, "frame_home"),
-            ("via_frame_short", "movl $7,32(%rsp)", 32, false, "frame_home"),
-            ("repeat_exact", "movq $7,32(%rsp)", 32, true, "repeat_home"),
-            ("repeat_missing", "", 32, false, "repeat_home"),
-            (
-                "witnessed",
-                "movq $7,32(%rsp)",
-                32,
-                true,
-                "witnessed_read",
-            ),
-            (
-                "incomplete_witness",
-                "movl $7,32(%rsp)",
-                32,
-                false,
-                "witnessed_read",
-            ),
-            (
-                "field_exact",
+            killed_local => ("movq $7,32(%rsp)\nxor %r11d,%r11d\ncall unrelated", 32, false, "reader"),
+            home_exact => ("movq $7,32(%rsp)", 32, true, "homed"),
+            home_missing => ("movl $7,32(%rsp)", 32, false, "homed"),
+            home_overlap => ("movq $7,32(%rsp)", 32, false, "corrupted"),
+            via_frame => ("movq $7,32(%rsp)", 32, true, "frame_home"),
+            via_frame_short => ("movl $7,32(%rsp)", 32, false, "frame_home"),
+            repeat_exact => ("movq $7,32(%rsp)", 32, true, "repeat_home"),
+            repeat_missing => ("", 32, false, "repeat_home"),
+            witnessed => ("movq $7,32(%rsp)", 32, true, "witnessed_read"),
+            incomplete_witness => ("movl $7,32(%rsp)", 32, false, "witnessed_read"),
+            field_exact => (
                 "movq $7,32(%rsp)\nlea 32(%rsp),%rax\nmov %rax,40(%rsp)\nxor %eax,%eax\nxor %r11d,%r11d",
                 32,
                 true,
                 "field_reader",
             ),
-            (
-                "field_nested",
+            field_nested => (
                 "movq $7,32(%rsp)\nlea 32(%rsp),%rax\nmov %rax,40(%rsp)\nxor %eax,%eax\nxor %r11d,%r11d",
                 32,
                 true,
                 "field_forward",
             ),
-            (
-                "field_short",
+            field_short => (
                 "movl $7,32(%rsp)\nlea 32(%rsp),%rax\nmov %rax,40(%rsp)\nxor %eax,%eax\nxor %r11d,%r11d",
                 32,
                 false,
                 "field_reader",
             ),
-            (
-                "field_overwrite",
+            field_overwrite => (
                 "movq $7,32(%rsp)\nlea 32(%rsp),%rax\nmov %rax,40(%rsp)\nxor %eax,%eax\nxor %r11d,%r11d",
                 32,
                 false,
                 "field_writer",
             ),
-            (
-                "field_publish",
+            field_publish => (
                 "movq $7,32(%rsp)\nlea 32(%rsp),%rax\nmov %rax,40(%rsp)\nxor %eax,%eax\nxor %r11d,%r11d",
                 32,
                 false,
                 "field_escape",
             ),
-            (
-                "field_stack",
-                "movq $7,40(%rsp)\nlea 40(%rsp),%rax\nmov %rax,32(%rsp)",
-                40,
-                true,
-                "stack_field",
+            field_stack => ("movq $7,40(%rsp)\nlea 40(%rsp),%rax\nmov %rax,32(%rsp)", 40, true, "stack_field"),
+            field_stack_short => (
+                "movl $7,40(%rsp)\nlea 40(%rsp),%rax\nmov %rax,32(%rsp)", 40, false, "stack_field",
             ),
-            (
-                "field_stack_short",
-                "movl $7,40(%rsp)\nlea 40(%rsp),%rax\nmov %rax,32(%rsp)",
-                40,
-                false,
-                "stack_field",
+            field_repeated_arg => (
+                "movq $7,40(%rsp)\nlea 40(%rsp),%rax\nmov %rax,32(%rsp)", 40, true, "field_repeat",
             ),
-            (
-                "field_repeated_arg",
-                "movq $7,40(%rsp)\nlea 40(%rsp),%rax\nmov %rax,32(%rsp)",
-                40,
-                true,
-                "field_repeat",
-            ),
-            (
-                "field_truncated",
+            field_truncated => (
                 "movq $7,32(%rsp)\nlea 32(%rsp),%rax\nmov %rax,40(%rsp)\nxor %eax,%eax\nxor %r11d,%r11d",
                 32,
                 false,
                 "field_partial",
             ),
-            ("graph_0", "movq $7,32(%rsp)", 32, true, "all_arms"),
-            ("graph_1", "movq $7,32(%rsp)", 32, false, "one_arm"),
-            ("graph_2", "movq $7,32(%rsp)", 32, false, "split_def"),
-            ("pair_complete", "movq $7,32(%rsp)", 32, true, "send_pair"),
-            ("pair_partial", "movl $7,32(%rsp)", 32, false, "send_pair"),
-            ("obj_direct", "movq $7,32(%rsp)", 32, true, "borrow_direct"),
-            ("obj_nested", "movq $7,32(%rsp)", 32, true, "borrow_nested"),
-            ("obj_overlap", "movq $7,32(%rsp)", 32, false, "borrow_overlap"),
-            ("obj_shift", "movq $7,32(%rsp)", 32, false, "borrow_shift"),
-            ("obj_escape", "movq $7,32(%rsp)", 32, false, "borrow_escape"),
-            ("obj_return", "movq $7,32(%rsp)", 32, false, "borrow_return"),
-            ("kept_scalar", "mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall reads_only", 32, true, "pair_pointer"),
-            ("short_scalar", "mov %eax,32(%rsp)\nxor %r11d,%r11d\ncall reads_only", 32, false, "pair_pointer"),
-            ("maybe_clobber", "mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall writes_on_one_path", 32, false, "pair_pointer"),
-            ("replay_store", "mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall *%r9", 32, true, "guarded_reload"),
-            ("replay_relative", "mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall *%r9\ncall reads_only", 32, true, "guarded_reload"),
-            ("replay_missing", "xor %r11d,%r11d\ncall *%r9", 32, false, "guarded_reload"),
-            ("replay_partial", "mov %eax,32(%rsp)\nxor %r11d,%r11d\ncall *%r9", 32, false, "guarded_reload"),
-            ("replay_branch", "test %rdx,%rdx\njz 1f\nmov %rax,32(%rsp)\n1: xor %r11d,%r11d\ncall *%r9", 32, false, "guarded_reload"),
-            ("opaque_clobber", "mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall *%r9", 32, false, "pair_pointer"),
-            ("missing_path", "test %rdx,%rdx\njz 1f\nmov %rax,32(%rsp)\n1: call reads_only", 32, false, "pair_pointer"),
-            ("boundary_save_overlap", "", 32, false, "opaque_saved"),
-            ("boundary_register", "", 32, true, "opaque_register"),
-            ("boundary_memory", "", 32, true, "opaque_memory"),
-            ("boundary_align", "", 32, false, "opaque_bad_alignment"),
-            ("boundary_shadow", "", 32, false, "opaque_no_shadow"),
-            ("boundary_arg", "", 32, false, "opaque_argument"),
-            ("boundary_target", "", 32, false, "opaque_target"),
-            ("pair_paths", "", 32, true, "pair_framed"),
-            ("pair_shifted_pc", "", 32, false, "pair_pc_shift"),
-            ("pair_compare", "", 32, true, "pair_cmp"),
-            ("pair_killed", "", 32, true, "pair_scalar"),
-            ("pair_escape", "", 32, false, "pair_pointer"),
-            ("pair_saved", "", 44, false, "pair_cmp"),
-            ("pair_return_pc", "", 32, false, "pair_pc"),
-            ("pair_defined", "movq $1,32(%rsp)", 32, true, "pair_cmp"),
-            ("object_0", "movq $7,32(%rsp)", 32, true, "borrow_branches"),
-            ("object_1", "movq $7,32(%rsp)", 32, false, "borrow_bad_branch"),
-            ("object_2", "movq $7,32(%rsp)", 32, true, "borrow_loop"),
-            ("object_3", "movq $7,32(%rsp)", 32, false, "borrow_loop_clobber"),
-            ("object_4", "movq $7,32(%rsp)", 32, false, "borrow_branch_escape"),
-            ("slot_exact", "movq $7,32(%rsp)", 32, true, "pass_exact"),
-            ("slot_missing", "", 32, false, "pass_exact"),
-            (
-                "slot_overlap",
-                "movq $7,32(%rsp)",
+            graph_0 => ("movq $7,32(%rsp)", 32, true, "all_arms"),
+            graph_1 => ("movq $7,32(%rsp)", 32, false, "one_arm"),
+            graph_2 => ("movq $7,32(%rsp)", 32, false, "split_def"),
+            pair_complete => ("movq $7,32(%rsp)", 32, true, "send_pair"),
+            pair_partial => ("movl $7,32(%rsp)", 32, false, "send_pair"),
+            obj_direct => ("movq $7,32(%rsp)", 32, true, "borrow_direct"),
+            obj_nested => ("movq $7,32(%rsp)", 32, true, "borrow_nested"),
+            obj_overlap => ("movq $7,32(%rsp)", 32, false, "borrow_overlap"),
+            obj_shift => ("movq $7,32(%rsp)", 32, false, "borrow_shift"),
+            obj_escape => ("movq $7,32(%rsp)", 32, false, "borrow_escape"),
+            obj_return => ("movq $7,32(%rsp)", 32, false, "borrow_return"),
+            kept_scalar => ("mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall reads_only", 32, true, "pair_pointer"),
+            short_scalar => ("mov %eax,32(%rsp)\nxor %r11d,%r11d\ncall reads_only", 32, false, "pair_pointer"),
+            maybe_clobber => (
+                "mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall writes_on_one_path", 32, false, "pair_pointer",
+            ),
+            replay_store => ("mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall *%r9", 32, true, "guarded_reload"),
+            replay_relative => (
+                "mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall *%r9\ncall reads_only", 32, true, "guarded_reload",
+            ),
+            replay_missing => ("xor %r11d,%r11d\ncall *%r9", 32, false, "guarded_reload"),
+            replay_partial => ("mov %eax,32(%rsp)\nxor %r11d,%r11d\ncall *%r9", 32, false, "guarded_reload"),
+            replay_branch => (
+                "test %rdx,%rdx\njz 1f\nmov %rax,32(%rsp)\n1: xor %r11d,%r11d\ncall *%r9",
                 32,
                 false,
-                "pass_overwrite",
+                "guarded_reload",
             ),
-            (
-                "slot_narrow",
-                "movq $7,32(%rsp)",
-                32,
-                false,
-                "pass_truncated",
+            opaque_clobber => ("mov %rax,32(%rsp)\nxor %r11d,%r11d\ncall *%r9", 32, false, "pair_pointer"),
+            missing_path => (
+                "test %rdx,%rdx\njz 1f\nmov %rax,32(%rsp)\n1: call reads_only", 32, false, "pair_pointer",
             ),
-            ("tag_valid", "movw $257,40(%rsp)", 32, true, "nested_tag"),
-            ("tag_invalid", "movw $258,40(%rsp)", 32, false, "nested_tag"),
-            (
-                "tag_replaced",
-                "movw $257,40(%rsp)\nmovb $2,40(%rsp)",
-                32,
-                false,
-                "nested_tag",
+            boundary_save_overlap => ("", 32, false, "opaque_saved"),
+            boundary_register => ("", 32, true, "opaque_register"),
+            boundary_memory => ("", 32, true, "opaque_memory"),
+            boundary_align => ("", 32, false, "opaque_bad_alignment"),
+            boundary_shadow => ("", 32, false, "opaque_no_shadow"),
+            boundary_arg => ("", 32, false, "opaque_argument"),
+            boundary_target => ("", 32, false, "opaque_target"),
+            pair_paths => ("", 32, true, "pair_framed"),
+            pair_shifted_pc => ("", 32, false, "pair_pc_shift"),
+            pair_compare => ("", 32, true, "pair_cmp"),
+            pair_killed => ("", 32, true, "pair_scalar"),
+            pair_escape => ("", 32, false, "pair_pointer"),
+            pair_saved => ("", 44, false, "pair_cmp"),
+            pair_return_pc => ("", 32, false, "pair_pc"),
+            pair_defined => ("movq $1,32(%rsp)", 32, true, "pair_cmp"),
+            object_0 => ("movq $7,32(%rsp)", 32, true, "borrow_branches"),
+            object_1 => ("movq $7,32(%rsp)", 32, false, "borrow_bad_branch"),
+            object_2 => ("movq $7,32(%rsp)", 32, true, "borrow_loop"),
+            object_3 => ("movq $7,32(%rsp)", 32, false, "borrow_loop_clobber"),
+            object_4 => ("movq $7,32(%rsp)", 32, false, "borrow_branch_escape"),
+            slot_exact => ("movq $7,32(%rsp)", 32, true, "pass_exact"),
+            slot_missing => ("", 32, false, "pass_exact"),
+            slot_overlap => ("movq $7,32(%rsp)", 32, false, "pass_overwrite"),
+            slot_narrow => ("movq $7,32(%rsp)", 32, false, "pass_truncated"),
+            tag_valid => ("movw $257,40(%rsp)", 32, true, "nested_tag"),
+            tag_invalid => ("movw $258,40(%rsp)", 32, false, "nested_tag"),
+            tag_replaced => ("movw $257,40(%rsp)\nmovb $2,40(%rsp)", 32, false, "nested_tag"),
+            tag_merged => (
+                "movb $1,40(%rsp)\ntest %edx,%edx\nje 1f\nmovb $3,40(%rsp)\n1:", 32, false, "nested_tag",
             ),
-            (
-                "tag_merged",
-                "movb $1,40(%rsp)\ntest %edx,%edx\nje 1f\nmovb $3,40(%rsp)\n1:",
-                32,
-                false,
-                "nested_tag",
-            ),
-            (
-                "tag_unknown",
-                "movb $1,40(%rsp)\nmovb $0,(%rdx)",
-                32,
-                false,
-                "nested_tag",
-            ),
-            ("nested_home", "movq $7,72(%rsp)", 72, true, "nested_read"),
-            (
-                "nested_partial",
-                "movl $7,72(%rsp)",
-                72,
-                false,
-                "nested_read",
-            ),
-            (
-                "nested_private",
-                "movq $7,32(%rsp)",
-                32,
-                false,
-                "nested_read",
-            ),
-            ("checked_nested", "", 32, true, "checked_nested_reader"),
-            ("short_nested", "", 32, false, "short_nested_reader"),
-            ("opaque_nested", "", 32, false, "opaque_nested_reader"),
-            ("nested_clear", "", 32, true, "independent_target"),
-            ("nested_register", "", 32, false, "tracked_target"),
-            ("nested_address", "", 32, false, "tracked_address"),
-        ])
+            tag_unknown => ("movb $1,40(%rsp)\nmovb $0,(%rdx)", 32, false, "nested_tag"),
+            nested_home => ("movq $7,72(%rsp)", 72, true, "nested_read"),
+            nested_partial => ("movl $7,72(%rsp)", 72, false, "nested_read"),
+            nested_private => ("movq $7,32(%rsp)", 32, false, "nested_read"),
+            checked_nested => ("", 32, true, "checked_nested_reader"),
+            short_nested => ("", 32, false, "short_nested_reader"),
+            opaque_nested => ("", 32, false, "opaque_nested_reader"),
+            nested_clear => ("", 32, true, "independent_target"),
+            nested_register => ("", 32, false, "tracked_target"),
+            nested_address => ("", 32, false, "tracked_address"),
+        })
         .collect::<Vec<_>>();
     for &(name, store, offset, _, callee) in &cases {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}, local=1
 mov %rsp,%r11
 mov %rbx,8(%r11)
-push %rdi
-.seh_pushreg %rdi
-sub $48,%rsp
-.seh_stackalloc 48
+seh_push rdi
+seh_alloc 48
 .seh_savereg %rbx,64
 .seh_endprologue
 {store}
@@ -1540,8 +1058,7 @@ int3
         )
         .unwrap();
     }
-    fs::write(temp.path().join("private.s"), asm).unwrap();
-    let bytes = assembly_image(temp.path(), "private");
+    let bytes = assemble("private", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, ok, _) in cases {
@@ -1554,10 +1071,21 @@ int3
                 panic!("expected paired SSA");
             };
             assert_eq!(body.paired_call_reads.len(), 2);
-            assert_eq!(body.paired_call_reads[1].opaque_guard, Some(body.paired_call_reads[0].read_rva));
+            assert_eq!(
+                body.paired_call_reads[1].opaque_guard,
+                Some(body.paired_call_reads[0].read_rva)
+            );
             assert!(body.stack_writes.is_empty());
-            assert!(body.ssa.blocks.values().any(|b| b.ordered_effects().any(|(_, _, e)| matches!(e,
-                volcanica::ir::MemoryEffect::OpaqueCall { target: None, continuation: Some(_), .. }))));
+            assert!(body.ssa.blocks.values().any(|b| b.ordered_effects().any(
+                |(_, _, e)| matches!(
+                    e,
+                    volcanica::ir::MemoryEffect::OpaqueCall {
+                        target: None,
+                        continuation: Some(_),
+                        ..
+                    }
+                )
+            )));
         }
         if name == "kept_scalar" {
             let Ok(volcanica::codegen::framed::CompiledRange::Fixed(body)) = &result else {
@@ -1579,7 +1107,9 @@ int3
             let Ok(volcanica::codegen::framed::CompiledRange::Fixed(body)) = &result else {
                 panic!("missing paired branch body");
             };
-            let fields: Vec<_> = body.paired_call_reads.iter()
+            let fields: Vec<_> = body
+                .paired_call_reads
+                .iter()
                 .map(|r| (r.entry_offset, r.bytes))
                 .collect();
             assert_eq!(fields, [(-22, 2), (-23, 1)]);
@@ -1606,79 +1136,43 @@ int3
 
 #[test]
 fn stack_origins_require_consensus_and_bounded_access() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#".text
-.seh_proc writer
-writer:
-.seh_endprologue
+seh_func writer, 0, local=1
 movq $7,(%rcx)
-ret
-.seh_endproc
-.seh_proc chain_writer
-chain_writer:
-.seh_endprologue
+seh_return
+seh_func chain_writer, 0, local=1
 jmp writer
 .seh_endproc
-.seh_proc chain_overrun
-chain_overrun:
-.seh_endprologue
+seh_func chain_overrun, 0, local=1
 jmp overrun
 .seh_endproc
-.seh_proc chain_cycle
-chain_cycle:
-.seh_endprologue
+seh_func chain_cycle, 0, local=1
 jmp chain_cycle2
 .seh_endproc
-.seh_proc chain_cycle2
-chain_cycle2:
-.seh_endprologue
+seh_func chain_cycle2, 0, local=1
 jmp chain_cycle
 .seh_endproc
-.seh_proc maybe_writer
-maybe_writer:
-.seh_endprologue
+seh_func maybe_writer, 0, local=1
 test %edx,%edx
 jz 1f
 movq $7,(%rcx)
 1: ret
 .seh_endproc
-.seh_proc forward_writer
-forward_writer:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func forward_writer, 40, local=1
 call writer
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc overrun
-overrun:
-.seh_endprologue
+seh_return 40
+seh_func overrun, 0, local=1
 movq $7,-8(%rcx)
-ret
-.seh_endproc
-.seh_proc echo_slot
-echo_slot:
-.seh_endprologue
+seh_return
+seh_func echo_slot, 0, local=1
 mov %rcx,%rax
-ret
-.seh_endproc
-.seh_proc relay_slot
-relay_slot:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func relay_slot, 40, local=1
 lock orl $0,(%rsp)
 call echo_slot
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc maybe_slot
-maybe_slot:
-.seh_endprologue
+seh_return 40
+seh_func maybe_slot, 0, local=1
 mov %rcx,%rax
 test %edx,%edx
 jz 1f
@@ -1687,99 +1181,45 @@ lea 8(%rcx),%rax
 .seh_endproc
 "#,
     );
-    let cases = [
-        (
-            "copy",
-            "mov %r11,%r10\nadd $16,%r10\nmov %rcx,(%r10)\nmov 56(%rsp),%rax",
-            true,
-        ),
-        (
-            "join_good",
+    let cases = asm_cases! {
+        copy => ("mov %r11,%r10\nadd $16,%r10\nmov %rcx,(%r10)\nmov 56(%rsp),%rax", true),
+        join_good => (
             "test %ecx,%ecx\njz 1f\nlea 16(%r11),%r10\njmp 2f\n1: lea 56(%rsp),%r10\n2: mov %rdx,(%r10)\nmov 56(%rsp),%rax",
             true,
         ),
-        (
-            "join_bad",
-            "test %ecx,%ecx\njz 1f\nlea 16(%r11),%r10\njmp 2f\n1: lea 64(%rsp),%r10\n2: mov %rdx,(%r10)",
-            false,
+        join_bad => (
+            "test %ecx,%ecx\njz 1f\nlea 16(%r11),%r10\njmp 2f\n1: lea 64(%rsp),%r10\n2: mov %rdx,(%r10)", false,
         ),
-        (
-            "reload",
-            "mov %r11,16(%rsp)\nmov 16(%rsp),%r10\nmov %rdx,16(%r10)\nmov 56(%rsp),%rax",
-            true,
-        ),
-        (
-            "short_reload",
-            "mov %r11,16(%rsp)\nmovb $1,17(%rsp)\nmov 16(%rsp),%r10\nmov %rdx,16(%r10)",
-            false,
-        ),
-        (
-            "stable_loop",
-            "lea 16(%r11),%r10\n1: mov %rdx,(%r10)\ndec %ecx\njnz 1b\nmov 56(%rsp),%rax",
-            true,
-        ),
-        (
-            "moving_loop",
-            "lea 16(%r11),%r10\n1: mov %rdx,(%r10)\nadd $8,%r10\ndec %ecx\njnz 1b",
-            false,
-        ),
-        ("overlap", "mov %r11,%r10\nmov %ecx,14(%r10)", false),
-        (
-            "narrow",
-            "mov %r11,%r10\nmov $1,%r10b\nmov %ecx,16(%r10)",
-            false,
-        ),
-        ("short_def", "mov %edx,16(%r11)\nmov 56(%rsp),%rax", false),
-        ("write_ok", "lea 56(%rsp),%rcx\ncall writer", true),
-        ("nested_ok", "lea 56(%rsp),%rcx\ncall forward_writer", true),
-        ("tail_writer", "lea 56(%rsp),%rcx\ncall chain_writer", true),
-        (
-            "tail_overrun",
-            "lea 56(%rsp),%rcx\ncall chain_overrun",
-            false,
-        ),
-        ("tail_cycle", "lea 56(%rsp),%rcx\ncall chain_cycle", false),
-        (
-            "relay_store",
-            "lea 56(%rsp),%rcx\ncall relay_slot\nmovq $3,(%rax)\nmov 56(%rsp),%rax",
-            true,
-        ),
-        (
-            "mixed_store",
-            "lea 56(%rsp),%rcx\ncall maybe_slot\nmovq $3,(%rax)\nxor %eax,%eax",
-            false,
-        ),
-        (
-            "dead_result",
-            "lea 56(%rsp),%rcx\ncall maybe_slot\nxor %eax,%eax",
-            true,
-        ),
-        ("return_escape", "lea 56(%rsp),%rcx\ncall echo_slot", false),
-        (
-            "returned_overrun",
-            "lea 56(%rsp),%rcx\ncall echo_slot\nmovq $3,-8(%rax)\nxor %eax,%eax",
-            false,
-        ),
-        (
-            "uncertain_read",
-            "lea 56(%rsp),%rcx\ncall maybe_writer\nmov 56(%rsp),%rax",
-            false,
-        ),
-        ("write_bad", "lea 56(%rsp),%rcx\ncall overrun", false),
-        ("unverified", "lea 56(%rsp),%rcx\ncall *%rdx", false),
-    ];
+        reload => ("mov %r11,16(%rsp)\nmov 16(%rsp),%r10\nmov %rdx,16(%r10)\nmov 56(%rsp),%rax", true),
+        short_reload => ("mov %r11,16(%rsp)\nmovb $1,17(%rsp)\nmov 16(%rsp),%r10\nmov %rdx,16(%r10)", false),
+        stable_loop => ("lea 16(%r11),%r10\n1: mov %rdx,(%r10)\ndec %ecx\njnz 1b\nmov 56(%rsp),%rax", true),
+        moving_loop => ("lea 16(%r11),%r10\n1: mov %rdx,(%r10)\nadd $8,%r10\ndec %ecx\njnz 1b", false),
+        overlap => ("mov %r11,%r10\nmov %ecx,14(%r10)", false),
+        narrow => ("mov %r11,%r10\nmov $1,%r10b\nmov %ecx,16(%r10)", false),
+        short_def => ("mov %edx,16(%r11)\nmov 56(%rsp),%rax", false),
+        write_ok => ("lea 56(%rsp),%rcx\ncall writer", true),
+        nested_ok => ("lea 56(%rsp),%rcx\ncall forward_writer", true),
+        tail_writer => ("lea 56(%rsp),%rcx\ncall chain_writer", true),
+        tail_overrun => ("lea 56(%rsp),%rcx\ncall chain_overrun", false),
+        tail_cycle => ("lea 56(%rsp),%rcx\ncall chain_cycle", false),
+        relay_store => ("lea 56(%rsp),%rcx\ncall relay_slot\nmovq $3,(%rax)\nmov 56(%rsp),%rax", true),
+        mixed_store => ("lea 56(%rsp),%rcx\ncall maybe_slot\nmovq $3,(%rax)\nxor %eax,%eax", false),
+        dead_result => ("lea 56(%rsp),%rcx\ncall maybe_slot\nxor %eax,%eax", true),
+        return_escape => ("lea 56(%rsp),%rcx\ncall echo_slot", false),
+        returned_overrun => ("lea 56(%rsp),%rcx\ncall echo_slot\nmovq $3,-8(%rax)\nxor %eax,%eax", false),
+        uncertain_read => ("lea 56(%rsp),%rcx\ncall maybe_writer\nmov 56(%rsp),%rax", false),
+        write_bad => ("lea 56(%rsp),%rcx\ncall overrun", false),
+        unverified => ("lea 56(%rsp),%rcx\ncall *%rdx", false),
+    };
     for (name, body, _) in cases {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}, local=1
 mov %rsp,%r11
 mov %rbx,8(%r11)
-push %rdi
-.seh_pushreg %rdi
-sub $32,%rsp
-.seh_stackalloc 32
+seh_push rdi
+seh_alloc 32
 .seh_savereg %rbx,48
 .seh_endprologue
 xor %ebx,%ebx
@@ -1793,8 +1233,7 @@ int3
         )
         .unwrap();
     }
-    fs::write(dir.join("origins.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "origins");
+    let bytes = assemble("origins", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, expected) in cases {
@@ -1817,7 +1256,6 @@ int3
 
 #[test]
 fn tail_target_must_protect_and_restore_its_home() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     let cases = [
         ("sound", "mov 48(%rsp),%rbx", true),
@@ -1832,31 +1270,24 @@ fn tail_target_must_protect_and_restore_its_home() {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
-.seh_endprologue
+seh_func {name}, 0, local=1
 jmp {name}_dest
 .seh_endproc
-.seh_proc {name}_dest
-{name}_dest:
+seh_func {name}_dest, local=1
 mov %rbx,8(%rsp)
-push %rdi
-.seh_pushreg %rdi
-sub $32,%rsp
-.seh_stackalloc 32
+seh_push rdi
+seh_alloc 32
 .seh_savereg %rbx,48
 .seh_endprologue
 xor %ebx,%ebx
 {body}
 add $32,%rsp
 pop %rdi
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(tmp.path().join("targets.s"), asm).unwrap();
-    let bytes = assembly_image(tmp.path(), "targets");
+    let bytes = assemble("targets", asm);
     let a = Analyzer::new(&bytes).unwrap();
     for (name, _, ok) in cases {
         let result = compile_with_tails(&a, entry(&a, name), 4);
@@ -1866,7 +1297,6 @@ ret
 
 #[test]
 fn tail_target_requires_a_complete_r11_release() {
-    let tmp = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     let cases = [
         ("complete", 32, "mov 16(%r11),%rbx", true),
@@ -1879,18 +1309,13 @@ fn tail_target_requires_a_complete_r11_release() {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
-.seh_endprologue
+seh_func {name}, 0, local=1
 jmp {name}_callee
 .seh_endproc
-.seh_proc {name}_callee
-{name}_callee:
+seh_func {name}_callee, local=1
 mov %rbx,8(%rsp)
-push %rdi
-.seh_pushreg %rdi
-sub $32,%rsp
-.seh_stackalloc 32
+seh_push rdi
+seh_alloc 32
 .seh_savereg %rbx,48
 .seh_endprologue
 xor %ebx,%ebx
@@ -1900,13 +1325,11 @@ lea {delta}(%rsp),%r11
 {restore}
 mov %r11,%rsp
 pop %rdi
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(tmp.path().join("r11.s"), asm).unwrap();
-    let bytes = assembly_image(tmp.path(), "r11");
+    let bytes = assemble("r11", asm);
     let a = Analyzer::new(&bytes).unwrap();
     for (name, _, _, ok) in cases {
         let result = compile_with_tails(&a, entry(&a, name), 4);
@@ -1916,8 +1339,6 @@ ret
 
 #[test]
 fn standalone_replays_tied_register_saves() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     for (name, slot, body) in [
         ("direct", 8, "mov 48(%rsp),%rbx"),
@@ -1934,26 +1355,21 @@ fn standalone_replays_tied_register_saves() {
         writeln!(
             asm,
             r#".globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}, local=1
 mov %rbx,{slot}(%rsp)
-push %rdi
-.seh_pushreg %rdi
-sub $32,%rsp
-.seh_stackalloc 32
+seh_push rdi
+seh_alloc 32
 .seh_savereg %rbx,48
 .seh_endprologue
 xor %ebx,%ebx
 {body}
 add $32,%rsp
 pop %rdi
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(tmp.path().join("ties.s"), asm).unwrap();
-    let bytes = assembly_image(tmp.path(), "ties");
+    let bytes = assemble("ties", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     // The standalone compiler must independently replay tied unwind
@@ -1990,122 +1406,55 @@ ret
 
 #[test]
 fn saved_home_registers_require_matching_slots_and_all_exit_paths() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    let cases = [
-        ("direct", "mov %rbx,8(%rsp)", "mov 48(%rsp),%rbx", true),
-        (
-            "loop_restore",
-            "mov %rbx,8(%rsp)",
-            "1: dec %ecx\njnz 1b\nmov 48(%rsp),%rbx",
-            true,
-        ),
-        (
-            "loop_clobber",
+    let cases = asm_cases! {
+        direct => ("mov %rbx,8(%rsp)", "mov 48(%rsp),%rbx", true),
+        loop_restore => ("mov %rbx,8(%rsp)", "1: dec %ecx\njnz 1b\nmov 48(%rsp),%rbx", true),
+        loop_clobber => (
             "mov %rbx,8(%rsp)",
             "mov 48(%rsp),%rbx\n1: test %ecx,%ecx\njz 2f\ndec %ecx\ninc %ebx\njmp 1b\n2: nop",
             false,
         ),
-        (
-            "spill_arg",
-            "mov %rbx,8(%rsp)\nmov %edx,16(%rsp)",
-            "mov 56(%rsp),%eax\nmov 48(%rsp),%rbx",
-            true,
+        spill_arg => ("mov %rbx,8(%rsp)\nmov %edx,16(%rsp)", "mov 56(%rsp),%eax\nmov 48(%rsp),%rbx", true),
+        partial_arg => ("mov %rbx,8(%rsp)\nmov %edx,16(%rsp)", "mov 56(%rsp),%rax\nmov 48(%rsp),%rbx", false),
+        alias_store => (
+            "mov %rsp,%r11\nmov %rbx,8(%r11)\nmov %rdx,16(%r11)", "mov 56(%rsp),%rax\nmov 48(%rsp),%rbx", true,
         ),
-        (
-            "partial_arg",
-            "mov %rbx,8(%rsp)\nmov %edx,16(%rsp)",
-            "mov 56(%rsp),%rax\nmov 48(%rsp),%rbx",
-            false,
-        ),
-        (
-            "alias_store",
-            "mov %rsp,%r11\nmov %rbx,8(%r11)\nmov %rdx,16(%r11)",
-            "mov 56(%rsp),%rax\nmov 48(%rsp),%rbx",
-            true,
-        ),
-        (
-            "alias",
-            "mov %rsp,%rax\nmov %rbx,8(%rax)",
-            "xor %eax,%eax\nmov 48(%rsp),%rbx",
-            true,
-        ),
-        (
-            "shared",
+        alias => ("mov %rsp,%rax\nmov %rbx,8(%rax)", "xor %eax,%eax\nmov 48(%rsp),%rbx", true),
+        shared => (
             "mov %rbx,8(%rsp)",
             "test %ecx,%ecx\njz 1f\nmov 48(%rsp),%rbx\njmp 2f\n1: mov 48(%rsp),%rbx\n2: nop",
             true,
         ),
-        (
-            "wrong_slot",
-            "mov %rbx,16(%rsp)",
-            "mov 48(%rsp),%rbx",
-            false,
-        ),
-        (
-            "skip_restore",
-            "mov %rbx,8(%rsp)",
-            "test %ecx,%ecx\njz 1f\nmov 48(%rsp),%rbx\n1: nop",
-            false,
-        ),
-        (
-            "partial_store",
-            "mov %rbx,8(%rsp)",
-            "movb $1,51(%rsp)\nmov 48(%rsp),%rbx",
-            false,
-        ),
-        (
-            "partial_register",
-            "mov %rbx,8(%rsp)",
-            "mov 48(%rsp),%rbx\nmov $1,%bl",
-            false,
-        ),
-        (
-            "wrong_width",
-            "mov %rbx,8(%rsp)",
-            "mov 48(%rsp),%ebx",
-            false,
-        ),
-        (
-            "alias_write",
-            "mov %rsp,%r11\nmov %rbx,8(%r11)",
-            "mov %rcx,8(%r11)\nmov 48(%rsp),%rbx",
-            false,
-        ),
-        (
-            "exposed_home",
-            "mov %rbx,8(%rsp)",
-            "lea 48(%rsp),%rdx\nmov 48(%rsp),%rbx",
-            false,
-        ),
-    ];
+        wrong_slot => ("mov %rbx,16(%rsp)", "mov 48(%rsp),%rbx", false),
+        skip_restore => ("mov %rbx,8(%rsp)", "test %ecx,%ecx\njz 1f\nmov 48(%rsp),%rbx\n1: nop", false),
+        partial_store => ("mov %rbx,8(%rsp)", "movb $1,51(%rsp)\nmov 48(%rsp),%rbx", false),
+        partial_register => ("mov %rbx,8(%rsp)", "mov 48(%rsp),%rbx\nmov $1,%bl", false),
+        wrong_width => ("mov %rbx,8(%rsp)", "mov 48(%rsp),%ebx", false),
+        alias_write => ("mov %rsp,%r11\nmov %rbx,8(%r11)", "mov %rcx,8(%r11)\nmov 48(%rsp),%rbx", false),
+        exposed_home => ("mov %rbx,8(%rsp)", "lea 48(%rsp),%rdx\nmov 48(%rsp),%rbx", false),
+    };
     for (name, save, body, _) in cases {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\n{save}\npush %rdi\n.seh_pushreg %rdi\nsub $32,%rsp\n.seh_stackalloc 32\n.seh_savereg %rbx,48\n.seh_endprologue\nxor %ebx,%ebx\n{body}\nadd $32,%rsp\npop %rdi\nret\nint3\n.seh_endproc").unwrap();
     }
-    for (name, setup, release) in [
-        (
-            "scratch",
-            "push %rdi\n.seh_pushreg %rdi",
-            "lea 32(%rsp),%r11\nmov 16(%r11),%rbx\nmov %r11,%rsp\npop %rdi",
+    for (name, setup, release) in asm_cases! {
+        scratch => (
+            "push %rdi\n.seh_pushreg %rdi", "lea 32(%rsp),%r11\nmov 16(%r11),%rbx\nmov %r11,%rsp\npop %rdi",
         ),
-        (
-            "base_copy",
+        base_copy => (
             "push %rbp\n.seh_pushreg %rbp\nmov %rsp,%rbp",
             "lea (%rbp),%r11\nmov 16(%r11),%rbx\nmov %r11,%rsp\npop %rbp",
         ),
-        (
-            "wrong_base",
-            "push %rdi\n.seh_pushreg %rdi",
-            "lea 24(%rsp),%r11\nmov 16(%r11),%rbx\nmov %r11,%rsp\npop %rdi",
+        wrong_base => (
+            "push %rdi\n.seh_pushreg %rdi", "lea 24(%rsp),%r11\nmov 16(%r11),%rbx\nmov %r11,%rsp\npop %rdi",
         ),
-        (
-            "changed_base",
+        changed_base => (
             "push %rdi\n.seh_pushreg %rdi",
             "lea 32(%rsp),%r11\ninc %r11\nmov 16(%r11),%rbx\nmov %r11,%rsp\npop %rdi",
         ),
-    ] {
+    } {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\nmov %rbx,8(%rsp)\n{setup}\nsub $32,%rsp\n.seh_stackalloc 32\n.seh_savereg %rbx,48\n.seh_endprologue\nxor %ebx,%ebx\n{release}\nret\nint3\n.seh_endproc").unwrap();
     }
     asm.push_str(
@@ -2156,13 +1505,10 @@ save_info:
             asm,
             r#"
 .text
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 {setup}
 mov %rbx,8(%rsp)
-push %rdi
-.seh_pushreg %rdi
+seh_push rdi
 {allocation}
 .seh_stackalloc {size}
 .seh_savereg %rbx,{home}
@@ -2192,14 +1538,10 @@ int3
             asm,
             r#"
 .text
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 mov %rsp,%r11
-push %rdi
-.seh_pushreg %rdi
-sub $96,%rsp
-.seh_stackalloc 96
+seh_push rdi
+seh_alloc 96
 movaps %xmm6,32(%rsp)
 .seh_savexmm %xmm6,32
 {work}
@@ -2218,7 +1560,7 @@ int3
         )
         .unwrap();
     }
-    fs::write(dir.join("home.s"), asm).unwrap();
+    write_assembly(dir.join("home.s"), asm).unwrap();
     let bytes = assembly_image(dir, "home");
     {
         let a = Analyzer::new(&bytes).unwrap();
@@ -2384,44 +1726,31 @@ v2_record:
 
 #[test]
 fn fixed_fault_suffixes_keep_exact_resume_bytes() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    for (name, body) in [
-        ("terminal_break", "int3\nud2\nint3"),
-        ("ret_breaks", "xor %eax,%eax\nret\nint3\nint3"),
-        ("jump_break", "jmp 1f\nint3\n1: xor %eax,%eax\nret"),
-        ("mixed_break", "ret\nint3\nnop"),
-        ("long_break", "ret\n.fill 256,1,0xcc"),
-        ("named_break", "ret\n.globl live_break\nlive_break: int3"),
-        (
-            "inside_break",
-            "test %ecx,%ecx\njz 1f\nint3\nud2\n.byte 0x67,15,185,64,1\n1: ret",
-        ),
-        ("direct_fault", ".byte 0x67,15,185,64,18"),
-        (
-            "resume_join",
-            "test %ecx,%ecx\njz 1f\nint3\nxor %eax,%eax\njmp 1f\n1: ret",
-        ),
-        (
-            "middle_jump",
-            "1: test %ecx,%ecx\nint3\nxor %eax,%eax\njmp 1b+1",
-        ),
-        ("indirect_resume", "int3\njmp *%rax"),
-        ("broken_fault", "int3\nud2\n.byte 0x67,15,185,64"),
-        ("resume_code", "int3\nud2\ninc %eax\nret"),
-        ("bare_break", "int3"),
-        ("bad_resume", "int3\nret"),
-    ] {
+    for (name, body) in asm_cases! {
+        terminal_break => ("int3\nud2\nint3"),
+        ret_breaks => ("xor %eax,%eax\nret\nint3\nint3"),
+        jump_break => ("jmp 1f\nint3\n1: xor %eax,%eax\nret"),
+        mixed_break => ("ret\nint3\nnop"),
+        long_break => ("ret\n.fill 256,1,0xcc"),
+        named_break => ("ret\n.globl live_break\nlive_break: int3"),
+        inside_break => ("test %ecx,%ecx\njz 1f\nint3\nud2\n.byte 0x67,15,185,64,1\n1: ret"),
+        direct_fault => (".byte 0x67,15,185,64,18"),
+        resume_join => ("test %ecx,%ecx\njz 1f\nint3\nxor %eax,%eax\njmp 1f\n1: ret"),
+        middle_jump => ("1: test %ecx,%ecx\nint3\nxor %eax,%eax\njmp 1b+1"),
+        indirect_resume => ("int3\njmp *%rax"),
+        broken_fault => ("int3\nud2\n.byte 0x67,15,185,64"),
+        resume_code => ("int3\nud2\ninc %eax\nret"),
+        bare_break => ("int3"),
+        bad_resume => ("int3\nret"),
+    } {
         writeln!(
             asm,
             ".globl {name}\n.seh_proc {name}\n{name}:\n.seh_endprologue\n{body}\n.seh_endproc"
         )
         .unwrap();
     }
-    fs::write(dir.join("faults.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "faults");
+    let bytes = assemble("faults", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for name in ["ret_breaks", "jump_break"] {
@@ -2502,7 +1831,6 @@ fn fixed_fault_suffixes_keep_exact_resume_bytes() {
 
 #[test]
 fn fault_paths_and_external_leaf_contracts() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let mut asm = SUPPORT.to_owned();
@@ -2529,23 +1857,19 @@ jmp *(%rcx)
 "#,
     );
     let mut generated = asm.clone();
-    for (name, prologue, body) in [
-        (
-            "fault_branch",
-            "",
-            "test %ecx,%ecx\njnz 1f\nud2\n1: mov $42,%eax\nret",
-        ),
-        ("fault_call", FRAME, "call local_sum\nud2"),
-        ("fault_read", FRAME, "mov 24(%rsp),%rax\nud2"),
-        ("fault_bad", FRAME, "mov 40(%rsp),%rax\nud2"),
-        ("wrong_trap", "", "int3"),
-        ("tail_five", "", "jmp leaf_five"),
-        ("tail_adapter", "", "jmp adapter"),
-        ("call_adapter", FRAME, "call adapter\nadd $40,%rsp\nret"),
-        ("bad_indexed", "", "jmp indexed"),
-        ("bad_modified", "", "jmp modified"),
-        ("bad_interior", "", "jmp adapter+3"),
-    ] {
+    for (name, prologue, body) in asm_cases! {
+        fault_branch => ("", "test %ecx,%ecx\njnz 1f\nud2\n1: mov $42,%eax\nret"),
+        fault_call => (FRAME, "call local_sum\nud2"),
+        fault_read => (FRAME, "mov 24(%rsp),%rax\nud2"),
+        fault_bad => (FRAME, "mov 40(%rsp),%rax\nud2"),
+        wrong_trap => ("", "int3"),
+        tail_five => ("", "jmp leaf_five"),
+        tail_adapter => ("", "jmp adapter"),
+        call_adapter => (FRAME, "call adapter\nadd $40,%rsp\nret"),
+        bad_indexed => ("", "jmp indexed"),
+        bad_modified => ("", "jmp modified"),
+        bad_interior => ("", "jmp adapter+3"),
+    } {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\n{prologue}\n.seh_endprologue\n{body}\n.seh_endproc").unwrap();
     }
     fs::write(dir.join("cases.s"), asm).unwrap();
@@ -2664,77 +1988,44 @@ fn external_transfers_preserve_the_operand_and_resume_address() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let mut asm = SUPPORT.to_owned();
-    for (name, prologue, body) in [
-        ("slot_tail", FRAME, "add $40,%rsp\njmp *cell(%rip)"),
-        ("reg_tail", FRAME, "mov %rdx,%rax\nadd $40,%rsp\njmp *%rax"),
-        ("memory_tail", "", "jmp *(%rdx)"),
-        ("callback", "", "mov (%rdx),%rax\njmp *%rax"),
-        ("argument", "", "jmp *%rdx"),
-        (
-            "bad_dispatch",
-            "",
-            "movslq (%rcx,%rdx,4),%rax\nadd %rcx,%rax\njmp *%rax",
-        ),
-        ("chain_tail", "", "jmp slot_tail"),
-        ("import_tail", "", "jmp GetCurrentProcessId"),
-        (
-            "branch_tail",
-            "",
-            "mov %rcx,%rax\ntest %rcx,%rcx\njne local_sum\nret",
-        ),
-        (
-            "split_hot",
+    for (name, prologue, body) in asm_cases! {
+        slot_tail => (FRAME, "add $40,%rsp\njmp *cell(%rip)"),
+        reg_tail => (FRAME, "mov %rdx,%rax\nadd $40,%rsp\njmp *%rax"),
+        memory_tail => ("", "jmp *(%rdx)"),
+        callback => ("", "mov (%rdx),%rax\njmp *%rax"),
+        argument => ("", "jmp *%rdx"),
+        bad_dispatch => ("", "movslq (%rcx,%rdx,4),%rax\nadd %rcx,%rax\njmp *%rax"),
+        chain_tail => ("", "jmp slot_tail"),
+        import_tail => ("", "jmp GetCurrentProcessId"),
+        branch_tail => ("", "mov %rcx,%rax\ntest %rcx,%rcx\njne local_sum\nret"),
+        split_hot => (
             "push %rbx\n.seh_pushreg rbx\nsub $32,%rsp\n.seh_stackalloc 32",
             "mov %rcx,%rax\ntest %rcx,%rcx\njne split_cold\nadd $32,%rsp\npop %rbx\nret",
         ),
-        (
-            "split_wrong",
+        split_wrong => (
             "push %rdi\n.seh_pushreg rdi\nsub $32,%rsp\n.seh_stackalloc 32",
             "mov %rcx,%rax\ntest %rcx,%rcx\njne split_cold\nadd $32,%rsp\npop %rdi\nret",
         ),
-        (
-            "split_direct",
-            "push %rbx\n.seh_pushreg rbx\nsub $32,%rsp\n.seh_stackalloc 32",
-            "jmp split_cold",
-        ),
-        (
-            "wrong_direct",
-            "push %rdi\n.seh_pushreg rdi\nsub $32,%rsp\n.seh_stackalloc 32",
-            "jmp split_cold",
-        ),
-        ("bad_frame", FRAME, "jmp *cell(%rip)"),
-        ("bad_index", "", "jmp *(%rcx,%rdx,8)"),
-        ("bad_stack", "", "jmp *40(%rsp)"),
-        (
-            "bad_branch",
-            FRAME,
-            "test %rcx,%rcx\njne local_sum\nadd $40,%rsp\nret",
-        ),
-        (
-            "vector_tail",
+        split_direct => ("push %rbx\n.seh_pushreg rbx\nsub $32,%rsp\n.seh_stackalloc 32", "jmp split_cold"),
+        wrong_direct => ("push %rdi\n.seh_pushreg rdi\nsub $32,%rsp\n.seh_stackalloc 32", "jmp split_cold"),
+        bad_frame => (FRAME, "jmp *cell(%rip)"),
+        bad_index => ("", "jmp *(%rcx,%rdx,8)"),
+        bad_stack => ("", "jmp *40(%rsp)"),
+        bad_branch => (FRAME, "test %rcx,%rcx\njne local_sum\nadd $40,%rsp\nret"),
+        vector_tail => (
             "sub $56,%rsp\n.seh_stackalloc 56\nmovaps %xmm6,32(%rsp)\n.seh_savexmm xmm6,32",
             "pxor %xmm6,%xmm6\nmovaps 32(%rsp),%xmm6\nadd $56,%rsp\njmp local_sum",
         ),
-        ("tail_resume", "", "jmp end_call"),
-        ("tail_no_call", "", "jmp bad_end"),
-        (
-            "joined_callback",
-            "",
-            "mov (%rdx),%rax\ntest %rcx,%rcx\nje 1f\nmov 8(%rdx),%rax\n1: rol $8,%dx\njmp *%rax",
+        tail_resume => ("", "jmp end_call"),
+        tail_no_call => ("", "jmp bad_end"),
+        joined_callback => (
+            "", "mov (%rdx),%rax\ntest %rcx,%rcx\nje 1f\nmov 8(%rdx),%rax\n1: rol $8,%dx\njmp *%rax",
         ),
-        (
-            "bad_join",
-            "",
-            "mov (%rdx),%rax\ntest %rcx,%rcx\nje 1f\nadd %rcx,%rax\n1: rol $8,%dx\njmp *%rax",
-        ),
-        (
-            "cas_word",
-            "",
-            "mov %edx,%eax\nlock cmpxchg %r8d,(%rcx)\nxor %r9d,%r9d\nret",
-        ),
-        ("bad_end", "", "nop"),
-        ("end_call", FRAME, "call local_sum\nnop"),
-    ] {
+        bad_join => ("", "mov (%rdx),%rax\ntest %rcx,%rcx\nje 1f\nadd %rcx,%rax\n1: rol $8,%dx\njmp *%rax"),
+        cas_word => ("", "mov %edx,%eax\nlock cmpxchg %r8d,(%rcx)\nxor %r9d,%r9d\nret"),
+        bad_end => ("", "nop"),
+        end_call => (FRAME, "call local_sum\nnop"),
+    } {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\n{prologue}\n.seh_endprologue\n{body}\n.seh_endproc").unwrap();
     }
     asm.push_str(RESUME);
@@ -2902,27 +2193,15 @@ int main(void) {
 
 #[test]
 fn live_dispatch_and_cold_frames_keep_restore_obligations() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = SUPPORT.to_owned();
     asm.push_str(
         r#"
-.globl marker
-.seh_proc marker
-marker:
-.seh_endprologue
-ret
-.seh_endproc
-.seh_proc hidden_input
-hidden_input:
-.seh_endprologue
+seh_func marker, 0
+seh_return
+seh_func hidden_input, 0, local=1
 mov 40(%rsp),%rax
-ret
-.seh_endproc
-.globl trap_cold
-.seh_proc trap_cold
-trap_cold:
+seh_return
+seh_func trap_cold
 .seh_stackalloc 40
 .seh_savereg rbx,32
 .seh_endprologue
@@ -2944,8 +2223,7 @@ mov $1,%eax
 call marker
 nop
 .seh_endproc
-.seh_proc partial_cold
-partial_cold:
+seh_func partial_cold, local=1
 .seh_stackalloc 40
 .seh_savereg rbx,32
 .seh_endprologue
@@ -2954,60 +2232,36 @@ partial_sibling:
 add $32,%rsp
 ud2
 .seh_endproc
-.globl vector_cold
-.seh_proc vector_cold
-vector_cold:
+seh_func vector_cold
 .seh_stackalloc 56
 .seh_savexmm xmm6,32
 .seh_endprologue
 movaps 32(%rsp),%xmm6
-add $56,%rsp
-ret
-.seh_endproc
+seh_return 56
 "#,
     );
     let vectors = "sub $56,%rsp\n.seh_stackalloc 56\nmovaps %xmm6,32(%rsp)\n.seh_savexmm xmm6,32";
-    for (name, prologue, body) in [
-        ("hot_vector", vectors, "pxor %xmm6,%xmm6\njmp vector_cold"),
-        (
-            "missing_vector",
-            vectors,
-            "pxor %xmm6,%xmm6\nadd $56,%rsp\nret",
-        ),
-        (
-            "wrong_vector",
-            vectors,
-            "pxor %xmm6,%xmm6\nmovaps 16(%rsp),%xmm6\nadd $56,%rsp\nret",
-        ),
-        (
-            "hot_interior",
+    for (name, prologue, body) in asm_cases! {
+        hot_vector => (vectors, "pxor %xmm6,%xmm6\njmp vector_cold"),
+        missing_vector => (vectors, "pxor %xmm6,%xmm6\nadd $56,%rsp\nret"),
+        wrong_vector => (vectors, "pxor %xmm6,%xmm6\nmovaps 16(%rsp),%xmm6\nadd $56,%rsp\nret"),
+        hot_interior => (
             "push %rbx\n.seh_pushreg rbx\nsub $32,%rsp\n.seh_stackalloc 32",
             "lea 9(%rcx),%rax\njmp split_cold+4",
         ),
-        (
-            "wrong_interior",
-            "push %rsi\n.seh_pushreg rsi\nsub $32,%rsp\n.seh_stackalloc 32",
-            "jmp split_cold+4",
-        ),
-        (
-            "swapped",
-            "push %rbx\n.seh_pushreg rbx\npush %rsi\n.seh_pushreg rsi",
-            "pop %rbx\npop %rsi\nret",
-        ),
-        ("dispatch_caller", "", "jmp dispatch_target"),
-        ("broken_caller", "", "jmp broken_target"),
-    ] {
+        wrong_interior => ("push %rsi\n.seh_pushreg rsi\nsub $32,%rsp\n.seh_stackalloc 32", "jmp split_cold+4"),
+        swapped => ("push %rbx\n.seh_pushreg rbx\npush %rsi\n.seh_pushreg rsi", "pop %rbx\npop %rsi\nret"),
+        dispatch_caller => ("", "jmp dispatch_target"),
+        broken_caller => ("", "jmp broken_target"),
+    } {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\n{prologue}\n.seh_endprologue\n{body}\n.seh_endproc").unwrap();
     }
     for (name, restore) in [("dispatch", "rbx"), ("broken", "rsi")] {
         writeln!(
             asm,
             r#"
-.globl {name}_target
-.seh_proc {name}_target
-{name}_target:
-push %rbx
-.seh_pushreg rbx
+seh_func {name}_target
+seh_push rbx
 .seh_endprologue
 lea {name}_table(%rip),%rbx
 movslq (%rbx,%rcx,4),%rax
@@ -3020,8 +2274,7 @@ ret
 {name}_second:
 mov $20,%eax
 pop %{restore}
-ret
-.seh_endproc
+seh_return
 .section .rdata,"dr"
 .p2align 2
 {name}_table:
@@ -3046,21 +2299,16 @@ ret
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-push %rbx
-.seh_pushreg rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func {name}
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 jmp {target}
 .seh_endproc"#
         )
         .unwrap();
     }
-    fs::write(dir.join("frames.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "frames");
+    let bytes = assemble("frames", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let hidden = entry(&a, "marker") + 1;
@@ -3110,9 +2358,6 @@ jmp {target}
 
 #[test]
 fn shared_restores_and_loop_register_joins() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     for (name, arm) in [
         ("shared", "add $32,%rsp"),
@@ -3122,19 +2367,12 @@ fn shared_restores_and_loop_register_joins() {
         writeln!(
             asm,
             r#"
-.globl {name}_caller
-.seh_proc {name}_caller
-{name}_caller:
-.seh_endprologue
+seh_func {name}_caller, 0
 jmp {name}
 .seh_endproc
-.globl {name}
-.seh_proc {name}
-{name}:
-push %rbx
-.seh_pushreg rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_func {name}
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 test %ecx,%ecx
 je 1f
@@ -3144,8 +2382,7 @@ jmp 2f
 {arm}
 2:
 pop %rbx
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
@@ -3157,19 +2394,12 @@ ret
         writeln!(
             asm,
             r#"
-.globl {name}_caller
-.seh_proc {name}_caller
-{name}_caller:
-.seh_endprologue
+seh_func {name}_caller, 0
 jmp {name}
 .seh_endproc
-.globl {name}
-.seh_proc {name}
-{name}:
-push %rbx
-.seh_pushreg rbx
-push %rsi
-.seh_pushreg rsi
+seh_func {name}
+seh_push rbx
+seh_push rsi
 .seh_endprologue
 lea {name}_table(%rip),%rbx
 mov %rbx,%rsi
@@ -3190,8 +2420,7 @@ jmp 1b
 {name}_done:
 pop %rsi
 pop %rbx
-ret
-.seh_endproc
+seh_return
 .section .rdata,"dr"
 .p2align 2
 {name}_table:
@@ -3204,8 +2433,7 @@ ret
         .unwrap();
     }
     asm.push_str(".section .rdata,\"dr\"\nelsewhere: .quad 0\n");
-    fs::write(dir.join("join.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "join");
+    let bytes = assemble("join", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let CompiledRange::Regions(region) = compiler.compile(entry(&a, "stable")).unwrap() else {
@@ -3242,9 +2470,6 @@ ret
 
 #[test]
 fn fixed_slots_preserve_prefixes_and_enforce_frame_contracts() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     for (name, code) in [
         ("atomic_ok", "lock incq (%rcx)\nmov (%rcx),%rax"),
@@ -3262,29 +2487,18 @@ fn fixed_slots_preserve_prefixes_and_enforce_frame_contracts() {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40
 {store} $42,32(%rsp)
 call local_{name}
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc local_{name}
-local_{name}:
-.seh_endprologue
+seh_return 40
+seh_func local_{name}, 0, local=1
 lock incq (%rcx)
 mov 40(%rsp),%rax
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.join("fixed.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "fixed");
+    let bytes = assemble("fixed", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let pc = entry(&a, "atomic_ok");
@@ -3315,32 +2529,22 @@ ret
 
 #[test]
 fn p0_home_chain_and_c_scope_relocation() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    fs::write(
-        dir.join("group.s"),
+    let bytes = assemble(
+        "group",
         r#"
 .text
-.globl home_v1
-.seh_proc home_v1
-home_v1:
+seh_func home_v1
 mov %r9d,32(%rsp)
-push %rbx
-.seh_pushreg %rbx
+seh_push rbx
 .seh_endprologue
 mov 40(%rsp),%eax
 pop %rbx
-ret
-.seh_endproc
+seh_return
 
 .macro home_probe name, helper
-.globl \name
-.seh_proc \name
-\name:
+seh_func \name
 mov %r9d,32(%rsp)
-push %rbp
-.seh_pushreg %rbp
+seh_push rbp
 lea -7936(%rsp),%rbp
 mov $8192,%eax
 call \helper
@@ -3351,8 +2555,7 @@ mov %ecx,32(%rbp)
 mov 32(%rbp),%eax
 add $8192,%rsp
 pop %rbp
-ret
-.seh_endproc
+seh_return
 .endm
 home_probe probed_home, ___chkstk_ms
 home_probe forwarded_home, probe_stub
@@ -3415,13 +2618,9 @@ mov 32(%rsp),%rbx
 add $72,%rsp
 ret
 nested_end:
-.globl __C_specific_handler
-.seh_proc __C_specific_handler
-__C_specific_handler:
-.seh_endprologue
+seh_func __C_specific_handler, 0
 xor %eax,%eax
-ret
-.seh_endproc
+seh_return
 .globl scoped
 scoped:
 mov %ecx,%eax
@@ -3470,9 +2669,7 @@ scope_info:
 .rva nested_exit,nested_end,nested_restores
 .rva scoped,scoped_end,scope_info
 "#,
-    )
-    .unwrap();
-    let bytes = assembly_image(dir, "group");
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let c = RangeCompiler::new(&a).unwrap();
     let compile = |pc| {
@@ -3605,19 +2802,14 @@ scope_info:
 }
 
 fn cookie_tail_fixture(dir: &Path) -> Vec<u8> {
-    fs::write(
+    write_assembly(
         dir.join("cookie.s"),
         r#"
 .data
 .balign 8
 fixture_cookie: .quad 0x12345678
 .text
-.globl tail_to_cookie
-.seh_proc tail_to_cookie
-tail_to_cookie:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func tail_to_cookie, 40
 add $40,%rsp
 .byte 0xe9
 .long standalone_cookie - . - 4
@@ -3773,12 +2965,7 @@ cmp fixture_cookie(%rip),%rcx
 fail:
 ud2
 .balign 16,0xcc
-.globl prefix_probe
-.seh_proc prefix_probe
-prefix_probe:
-sub $16,%rsp
-.seh_stackalloc 16
-.seh_endprologue
+seh_func prefix_probe, 16
 .byte 0x4c,0x89,0x14,0x24,0x4c,0x89,0x5c,0x24,0x08,0x4d,0x33,0xdb,0x4c,0x8d,0x54,0x24,0x18,0x4c,0x2b,0xd0,0x4d,0x0f,0x42,0xd3,0x65,0x4c,0x8b,0x1c,0x25,0x10,0x00,0x00,0x00,0x4d,0x3b,0xd3,0xf2,0x73,0x17,0x66,0x41,0x81,0xe2,0x00,0xf0,0x4d,0x8d,0x9b,0x00,0xf0,0xff,0xff,0x41,0xc6,0x03,0x00,0x4d,0x3b,0xd3,0xf2,0x75,0xef,0x4c,0x8b,0x14,0x24,0x4c,0x8b,0x5c,0x24,0x08,0x48,0x83,0xc4,0x10,0xf2,0xc3
 .seh_endproc
 .section .xdata,"dr"
@@ -3939,33 +3126,21 @@ lea 48(%rbp),%rsp
 pop %rbp
 ret
 inline_end:
-.seh_proc inline_use
-inline_use:
-.seh_endprologue
+seh_func inline_use, 0, local=1
 xor %eax,%eax
-ret
-.seh_endproc
+seh_return
 .p2align 4
-.seh_proc inline_wrapper
-inline_wrapper:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func inline_wrapper, 40, local=1
 mov 56(%r9),%r8
 .byte 0x48,0x8b,0xca,0x49,0x8b,0xd1
 call mask_first
 mov $1,%eax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .p2align 4
-.globl mask_first
-.seh_proc mask_first
-mask_first:
+seh_func mask_first
 .byte 0x40,0x53
 .seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_alloc 32
 .seh_endprologue
 .byte 0x45,0x8b,0x18,0x48,0x8b,0xda,0x41,0x83,0xe3,0xf8,0x4c,0x8b,0xc9
 .byte 0x41,0xf6,0x00,0x04,0x4c,0x8b,0xd1,0x74,0x13,0x41,0x8b,0x40,0x08,0x4d,0x63
@@ -3992,7 +3167,6 @@ inline_info:
 
 #[test]
 fn dynamic_cookie_regions_require_checked_size_and_anchored_return() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let tmp = tempfile::tempdir().unwrap();
     let bytes = cookie_tail_fixture(tmp.path());
     let a = Analyzer::new(&bytes).unwrap();
@@ -4005,10 +3179,7 @@ fn dynamic_cookie_regions_require_checked_size_and_anchored_return() {
         let owner = a.map().lookup(pc).unwrap();
         assert!(owner.unwind.is_none());
         let row = owner.range;
-        let mut errors = vec![];
-        let result = RangeCompiler::new(&a)
-            .unwrap()
-            .compile_traced(pc, |s, e| errors.push((s, format!("{e:#}"))));
+        let (result, errors) = verification::traced(&RangeCompiler::new(&a).unwrap(), pc);
         let Ok(CompiledRange::Regions(body)) = result else {
             panic!("{name} {errors:?}")
         };
@@ -4071,7 +3242,6 @@ fn dynamic_cookie_regions_require_checked_size_and_anchored_return() {
 
 #[test]
 fn inline_stack_probe_requires_an_intact_frame_and_both_touches() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let tmp = tempfile::tempdir().unwrap();
     let bytes = cookie_tail_fixture(tmp.path());
     let a = Analyzer::new(&bytes).unwrap();
@@ -4083,10 +3253,7 @@ fn inline_stack_probe_requires_an_intact_frame_and_both_touches() {
         let s = a.map().headers.section(at).unwrap();
         (s.file_offset + at - s.rva) as usize
     };
-    let mut trace = vec![];
-    let result = RangeCompiler::new(&a)
-        .unwrap()
-        .compile_traced(pc, |s, e| trace.push((s, format!("{e:#}"))));
+    let (result, trace) = verification::traced(&RangeCompiler::new(&a).unwrap(), pc);
     let Ok(CompiledRange::Regions(body)) = result else {
         panic!("{trace:?}")
     };
@@ -4129,7 +3296,6 @@ fn inline_stack_probe_requires_an_intact_frame_and_both_touches() {
 
 #[test]
 fn relocated_tail_checks_cookie_and_release() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let tmp = tempfile::tempdir().unwrap();
     let bytes = cookie_tail_fixture(tmp.path());
     let a = Analyzer::new(&bytes).unwrap();
@@ -4174,7 +3340,6 @@ fn relocated_tail_checks_cookie_and_release() {
 
 #[test]
 fn joined_cookie_handler_preserves_record_and_checks_source() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let bytes = cookie_tail_fixture(dir);
@@ -4421,11 +3586,8 @@ fn joined_cookie_handler_preserves_record_and_checks_source() {
 
 #[test]
 fn joined_stack_origins_require_agreement_and_disjoint_writes() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    fs::write(
-        dir.join("origins.s"),
+    let data = assemble(
+        "origins",
         r#"
 .text
 .globl origin_root
@@ -4467,9 +3629,7 @@ origin_secondary:
 .rva origin_root,origin_child,origin_owner
 .rva origin_child,origin_end,origin_secondary
 "#,
-    )
-    .unwrap();
-    let data = assembly_image(dir, "origins");
+    );
     let a = Analyzer::new(&data).unwrap();
     let root = entry(&a, "origin_root");
     let child = a.map().lookup(root).unwrap().range.end_rva;
@@ -4535,32 +3695,20 @@ origin_secondary:
 
 #[test]
 fn source_placement_preserves_observed_return_pc() {
-    use volcanica::codegen::framed::RangeCompiler;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let mut asm = String::from(
         r#"
 .text
-.globl report_pc
-.seh_proc report_pc
-report_pc:
-.seh_endprologue
+seh_func report_pc, 0
 mov %r9,%rax
-ret
-.seh_endproc
-.globl pc_caller
-.seh_proc pc_caller
-pc_caller:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func pc_caller, 40
 nop
 call observe_pc
 .globl expected_pc
 expected_pc:
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#,
     );
     for (name, op) in [
@@ -4572,7 +3720,7 @@ ret
     ] {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\n{FRAME}\n.seh_endprologue\n{op}\ncall report_pc\nadd $40,%rsp\nret\n.seh_endproc").unwrap();
     }
-    fs::write(dir.join("pc.s"), asm).unwrap();
+    write_assembly(dir.join("pc.s"), asm).unwrap();
     fs::write(dir.join("pc.c"),"extern char expected_pc; extern void *pc_caller(void); int main(void){return pc_caller()!=&expected_pc;}").unwrap();
     gcc(
         dir,
@@ -4616,9 +3764,6 @@ ret
 
 #[test]
 fn delayed_home_save_requires_matching_state_on_both_paths() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     for (id, pre, target) in [
         ("valid", "mov %ecx,%eax", "1f"),
@@ -4628,11 +3773,8 @@ fn delayed_home_save_requires_matching_state_on_both_paths() {
         writeln!(
             asm,
             r#"
-.globl late_{id}
-.seh_proc late_{id}
-late_{id}:
-sub $40,%rsp
-.seh_stackalloc 40
+seh_func late_{id}
+seh_alloc 40
 test %edx,%edx
 je {target}
 {pre}
@@ -4642,51 +3784,22 @@ je {target}
 2: mov %ecx,%ebx
 mov %ebx,%eax
 mov 48(%rsp),%rbx
-add $40,%rsp
-ret
-.seh_endproc"#
+seh_return 40"#
         )
         .unwrap();
     }
-    for (id, pre, target, slot, restore) in [
-        (
-            "mixed",
-            "movaps %xmm0,%xmm1",
-            "1f",
-            32,
-            "movaps 32(%rsp),%xmm6",
-        ),
-        (
-            "xclobber",
-            "movaps %xmm0,%xmm6",
-            "1f",
-            32,
-            "movaps 32(%rsp),%xmm6",
-        ),
-        (
-            "xskip",
-            "movaps %xmm0,%xmm1",
-            "2f",
-            32,
-            "movaps 32(%rsp),%xmm6",
-        ),
-        (
-            "xslot",
-            "movaps %xmm0,%xmm1",
-            "1f",
-            16,
-            "movaps 32(%rsp),%xmm6",
-        ),
-        ("xrestore", "movaps %xmm0,%xmm1", "1f", 32, "nop"),
-    ] {
+    for (id, pre, target, slot, restore) in asm_cases! {
+        mixed => ("movaps %xmm0,%xmm1", "1f", 32, "movaps 32(%rsp),%xmm6"),
+        xclobber => ("movaps %xmm0,%xmm6", "1f", 32, "movaps 32(%rsp),%xmm6"),
+        xskip => ("movaps %xmm0,%xmm1", "2f", 32, "movaps 32(%rsp),%xmm6"),
+        xslot => ("movaps %xmm0,%xmm1", "1f", 16, "movaps 32(%rsp),%xmm6"),
+        xrestore => ("movaps %xmm0,%xmm1", "1f", 32, "nop"),
+    } {
         writeln!(
             asm,
             r#"
-.globl late_{id}
-.seh_proc late_{id}
-late_{id}:
-sub $56,%rsp
-.seh_stackalloc 56
+seh_func late_{id}
+seh_alloc 56
 mov %rbx,64(%rsp)
 .seh_savereg %rbx,64
 test %edx,%edx
@@ -4700,47 +3813,22 @@ mov %ecx,%ebx
 mov %ebx,%eax
 {restore}
 mov 64(%rsp),%rbx
-add $56,%rsp
-ret
-.seh_endproc"#
+seh_return 56"#
         )
         .unwrap();
     }
-    for (id, early, body, restore) in [
-        (
-            "local",
-            "xor %eax,%eax",
-            "mov %ecx,%ebx",
-            "mov 32(%rsp),%rbx",
-        ),
-        (
-            "early_clobber",
-            "xor %ebx,%ebx",
-            "mov %ecx,%ebx",
-            "mov 32(%rsp),%rbx",
-        ),
-        (
-            "overlap",
-            "xor %eax,%eax",
-            "mov %ecx,36(%rsp)",
-            "mov 32(%rsp),%rbx",
-        ),
-        ("local_missing", "xor %eax,%eax", "mov %ecx,%ebx", "nop"),
-        (
-            "exposed",
-            "xor %eax,%eax",
-            "lea 32(%rsp),%rax",
-            "mov 32(%rsp),%rbx",
-        ),
-    ] {
+    for (id, early, body, restore) in asm_cases! {
+        local => ("xor %eax,%eax", "mov %ecx,%ebx", "mov 32(%rsp),%rbx"),
+        early_clobber => ("xor %ebx,%ebx", "mov %ecx,%ebx", "mov 32(%rsp),%rbx"),
+        overlap => ("xor %eax,%eax", "mov %ecx,36(%rsp)", "mov 32(%rsp),%rbx"),
+        local_missing => ("xor %eax,%eax", "mov %ecx,%ebx", "nop"),
+        exposed => ("xor %eax,%eax", "lea 32(%rsp),%rax", "mov 32(%rsp),%rbx"),
+    } {
         writeln!(
             asm,
             r#"
-.globl late_{id}
-.seh_proc late_{id}
-late_{id}:
-sub $40,%rsp
-.seh_stackalloc 40
+seh_func late_{id}
+seh_alloc 40
 test %edx,%edx
 jne 1f
 {early}
@@ -4751,9 +3839,7 @@ ret
 .seh_endprologue
 {body}
 {restore}
-add $40,%rsp
-ret
-.seh_endproc"#
+seh_return 40"#
         )
         .unwrap();
     }
@@ -4764,12 +3850,9 @@ ret
         writeln!(
             asm,
             r#"
-.globl late_{id}
-.seh_proc late_{id}
-late_{id}:
+seh_func late_{id}
 mov %rsp,%rax
-sub $56,%rsp
-.seh_stackalloc 56
+seh_alloc 56
 {prep}
 movaps %xmm6,-24(%rax)
 .seh_savexmm %xmm6,32
@@ -4777,9 +3860,7 @@ movaps %xmm6,-24(%rax)
 mov $42,%eax
 movaps %xmm0,%xmm6
 movaps 32(%rsp),%xmm6
-add $56,%rsp
-ret
-.seh_endproc"#
+seh_return 56"#
         )
         .unwrap();
     }
@@ -4792,11 +3873,8 @@ ret
         writeln!(
             asm,
             r#"
-.globl late_{id}
-.seh_proc late_{id}
-late_{id}:
-sub $56,%rsp
-.seh_stackalloc 56
+seh_func late_{id}
+seh_alloc 56
 movaps %xmm6,32(%rsp)
 .seh_savexmm %xmm6,32
 .seh_endprologue
@@ -4805,13 +3883,11 @@ lea 56(%rsp),%r11
 movaps {disp}(%r11),%xmm6
 {intervene}
 mov %r11,%rsp
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.join("late.s"), asm).unwrap();
-    let data = assembly_image(dir, "late");
+    let data = assemble("late", asm);
     let a = Analyzer::new(&data).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (id, expected) in [
@@ -4845,19 +3921,14 @@ ret
 
 #[test]
 fn fh3_rebases_only_the_owner_state_map() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    fs::write(dir.join("cleanup.s"), r#"
+    let bytes = assemble(
+        "cleanup",
+        r#"
 .text
 .p2align 4
-.globl owner
-.seh_proc owner
-owner:
-push %rbp
-.seh_pushreg %rbp
-sub $48,%rsp
-.seh_stackalloc 48
+seh_func owner
+seh_push rbp
+seh_alloc 48
 lea 48(%rsp),%rbp
 .seh_setframe %rbp,48
 .seh_endprologue
@@ -4875,13 +3946,9 @@ owner_end:
 .text
 .seh_endproc
 .p2align 4
-.globl switched
-.seh_proc switched
-switched:
-push %rbp
-.seh_pushreg %rbp
-sub $48,%rsp
-.seh_stackalloc 48
+seh_func switched
+seh_push rbp
+seh_alloc 48
 lea 48(%rsp),%rbp
 .seh_setframe %rbp,48
 .seh_endprologue
@@ -4911,9 +3978,7 @@ table:
 .text
 .seh_endproc
 .p2align 4
-.globl adapter
-.seh_proc adapter
-adapter:
+seh_func adapter
 .byte 0x48,0x8b,0xc4,0x48,0x89,0x58,0x10,0x48,0x89,0x68,0x18,0x48,0x89,0x70,0x20,0x57,0x48,0x83,0xec,0x40,0x49,0x8b,0x59,0x08,0x49,0x8b,0xf9,0x49,0x8b,0xf0,0x48,0x89,0x50,0x08,0x48,0x8b,0xe9
 call tls_stub
 .byte 0x48,0x89,0x58,0x60,0x48,0x8b,0x5d,0x38
@@ -4925,17 +3990,11 @@ call dispatcher
 .byte 0x48,0x8b,0x5c,0x24,0x58,0x48,0x8b,0x6c,0x24,0x60,0x48,0x8b,0x74,0x24,0x68,0x48,0x83,0xc4,0x40,0x5f,0xc3
 .seh_endproc
 .p2align 4
-.seh_proc tls_stub
-tls_stub:
-.seh_endprologue
-ret
-.seh_endproc
+seh_func tls_stub, 0, local=1
+seh_return
 .p2align 4
-.seh_proc dispatcher
-dispatcher:
-.seh_endprologue
-ret
-.seh_endproc
+seh_func dispatcher, 0, local=1
+seh_return
 .section .rdata,"dr"
 .balign 4
 .globl info,ipmap,actions
@@ -4968,8 +4027,8 @@ switch_ips:
 .long 0
 .rva one
 .long -1
-"#).unwrap();
-    let bytes = assembly_image(dir, "cleanup");
+"#,
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let switched = entry(&a, "switched");
     let row = a.map().lookup(switched).unwrap().range;
@@ -5071,8 +4130,6 @@ switch_ips:
 
 #[test]
 fn masked_switch_callers_must_write_each_stack_argument() {
-    use volcanica::codegen::framed::CallerIndex;
-    let temp = tempfile::tempdir().unwrap();
     for (mask, second, expected) in [
         ("and $1,%ecx", "mov %rdx,32(%rsp)", None),
         ("and $1,%ecx", "nop", Some("missing outgoing bytes")),
@@ -5085,12 +4142,7 @@ fn masked_switch_callers_must_write_each_stack_argument() {
         let asm = format!(
             r#"
 .text
-.globl switch_caller
-.seh_proc switch_caller
-switch_caller:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func switch_caller, 40
 {mask}
 lea offsets(%rip),%r10
 movslq (%r10,%rcx,4),%rax
@@ -5104,27 +4156,18 @@ right:
 {second}
 call needs_fifth
 done:
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .balign 16,0xcc
-.seh_proc needs_fifth
-needs_fifth:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func needs_fifth, 40, local=1
 mov 80(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .section .rdata,"dr"
 .balign 4
 offsets:
 .long left-offsets,right-offsets
 "#
         );
-        fs::write(temp.path().join("cases.s"), asm).unwrap();
-        let data = assembly_image(temp.path(), "cases");
+        let data = assemble("cases", asm);
         let a = Analyzer::new(&data).unwrap();
         let caller = entry(&a, "switch_caller");
         let callee = a
@@ -5146,8 +4189,6 @@ offsets:
 
 #[test]
 fn adjacent_landing_requires_a_second_owner_and_an_exact_boundary() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut source = String::from(".section .landing,\"xr\"\n");
     for name in ["first_owner", "second_owner"] {
         source.push_str(&format!(
@@ -5172,8 +4213,7 @@ int3
 ret
 "#,
     );
-    fs::write(dir.path().join("adjacent.s"), &source).unwrap();
-    let bytes = assembly_image(dir.path(), "adjacent");
+    let bytes = assemble("adjacent", &source);
     let a = Analyzer::new(&bytes).unwrap();
     let first = entry(&a, "first_owner");
     let second = entry(&a, "second_owner");
@@ -5192,8 +4232,7 @@ ret
         "call leaf\nadd $40,%rsp\nret",
         "call leaf\nadd $40,%rsp\njmp preceding",
     );
-    fs::write(dir.path().join("retry.s"), &adapter).unwrap();
-    let image = assembly_image(dir.path(), "retry");
+    let image = assemble("retry", &adapter);
     let a = Analyzer::new(&image).unwrap();
     let owner = entry(&a, "second_owner");
     let mut stages = Vec::new();
@@ -5214,8 +4253,7 @@ ret
             .any(|(_, e)| e == "unverified direct call destination")
     );
     let single = adapter.replacen("call leaf", "call first_owner", 1);
-    fs::write(dir.path().join("single.s"), single).unwrap();
-    let image = assembly_image(dir.path(), "single");
+    let image = assemble("single", single);
     let a = Analyzer::new(&image).unwrap();
     let owner = entry(&a, "second_owner");
     assert!(RangeCompiler::new(&a).unwrap().compile(owner).is_err());
@@ -5233,8 +4271,7 @@ ret
         ("lock incq 40(%rsp)", None),
     ] {
         let variant = adapter.replace("call leaf", &format!("{ops}\ncall leaf"));
-        fs::write(dir.path().join("atomic.s"), variant).unwrap();
-        let image = assembly_image(dir.path(), "atomic");
+        let image = assemble("atomic", variant);
         let a = Analyzer::new(&image).unwrap();
         let owner = entry(&a, "second_owner");
         let mut errors = vec![];
@@ -5263,8 +4300,7 @@ ret
         "call leaf",
         "mov 32(%rsp),%rax\nlock decl 8(%rcx)\ncall leaf",
     );
-    fs::write(dir.path().join("paired_atomic.s"), variant).unwrap();
-    let image = assembly_image(dir.path(), "paired_atomic");
+    let image = assemble("paired_atomic", variant);
     let a = Analyzer::new(&image).unwrap();
     let owner = entry(&a, "second_owner");
     let CompiledRange::Independent(body, _) =
@@ -5285,8 +4321,7 @@ ret
             "call leaf",
             &format!("call leaf\n{prefix}test %eax,%eax\njne 1f\n{trap}\n1:"),
         );
-        fs::write(dir.path().join("breakpoint.s"), variant).unwrap();
-        let image = assembly_image(dir.path(), "breakpoint");
+        let image = assemble("breakpoint", variant);
         let a = Analyzer::new(&image).unwrap();
         let owner = entry(&a, "second_owner");
         let mut errors = vec![];
@@ -5319,8 +4354,7 @@ ret
             .replace(".fill 15", ".fill 14")
             .replace("leaf:", "nop\nleaf:"),
     ] {
-        fs::write(dir.path().join("negative.s"), &bad).unwrap();
-        let image = assembly_image(dir.path(), "negative");
+        let image = assemble("negative", &bad);
         let a = Analyzer::new(&image).unwrap();
         let owner = entry(&a, "second_owner");
         assert!(
@@ -5368,8 +4402,7 @@ ret
         ),
         (tail.replacen("call leaf", "call first_owner", 1), false),
     ] {
-        fs::write(dir.path().join("adapter.s"), &body).unwrap();
-        let image = assembly_image(dir.path(), "adapter");
+        let image = assemble("adapter", &body);
         let a = Analyzer::new(&image).unwrap();
         let owner = entry(&a, "second_owner");
         assert_eq!(
@@ -5382,8 +4415,6 @@ ret
 
 #[test]
 fn direct_landing_after_unrecorded_leaves_requires_a_complete_chain() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let source = r#"
 .section .leaves,"xr"
 .globl leaf_owner
@@ -5451,8 +4482,7 @@ ret
             false,
         ),
     ] {
-        fs::write(dir.path().join("chain.s"), assembly).unwrap();
-        let bytes = assembly_image(dir.path(), "chain");
+        let bytes = assemble("chain", assembly);
         let a = Analyzer::new(&bytes).unwrap();
         let owner = entry(&a, "leaf_owner");
         let compiler = RangeCompiler::new(&a).unwrap();
@@ -5474,7 +4504,6 @@ ret
 
 #[test]
 fn tail_target_inherits_only_verified_chained_frames() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     for (slot, count, expected) in [
         (48, 2, true),
         (40, 2, false),
@@ -5482,7 +4511,6 @@ fn tail_target_inherits_only_verified_chained_frames() {
         (48, 0, false),
         (48, 17, false),
     ] {
-        let dir = tempfile::tempdir().unwrap();
         let source = format!(
             r#"
 .text
@@ -5528,8 +4556,7 @@ child_info:
 .rva child,child_end,child_info
 "#
         );
-        fs::write(dir.path().join("inherit.s"), source).unwrap();
-        let bytes = assembly_image(dir.path(), "inherit");
+        let bytes = assemble("inherit", source);
         let a = Analyzer::new(&bytes).unwrap();
         let compiler = RangeCompiler::new(&a).unwrap();
         let mut trace = vec![];
@@ -5559,9 +4586,7 @@ fn probe_call_fixture(
     let source = format!(
         r#"
 .text
-.globl caller
-.seh_proc caller
-caller:
+seh_func caller
 {prefix}
 mov ${bytes},%eax
 call {helper}
@@ -5575,34 +4600,24 @@ mov %rbx,{save}(%rsp)
 {calls}
 call read_fifth
 mov 48(%rsp),%rbx
-add $4104,%rsp
-ret
-.seh_endproc
-.seh_proc read_fifth
-read_fifth:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return 4104
+seh_func read_fifth, 40, local=1
 mov 80(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 other:
 ret
 "#
     );
-    fs::write(dir.path().join("probe_calls.s"), source).unwrap();
+    write_assembly(dir.path().join("probe_calls.s"), source).unwrap();
     assembly_image(dir.path(), "probe_calls")
 }
 
 fn check_probe_call(data: &[u8], positive: bool, count: usize) {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let a = Analyzer::new(data).unwrap();
     let caller = entry(&a, "caller");
     let pc = a.map().lookup(caller).unwrap().range.end_rva;
     let compiler = RangeCompiler::new(&a).unwrap();
-    let mut trace = vec![];
-    let result = compiler.compile_traced(pc, |s, e| trace.push((s, format!("{e:#}"))));
+    let (result, trace) = verification::traced(&compiler, pc);
     if !positive {
         assert!(result.is_err(), "accepted invalid probe {trace:?}");
         return;
@@ -5683,8 +4698,6 @@ fn probed_caller_rejects_stale_setup_and_save_records() {
 
 #[test]
 fn probed_chain_replays_only_writes_after_allocation() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let dir = tempfile::tempdir().unwrap();
     for (bytes, store, written) in [
         (72, "mov %rcx,32(%rsp)", 8),
         (72, "mov %ecx,32(%rsp)", 4),
@@ -5732,8 +4745,7 @@ fifth_info:
 .rva read_fifth,done,fifth_info
 "#
         );
-        fs::write(dir.path().join("probed.s"), source).unwrap();
-        let data = assembly_image(dir.path(), "probed");
+        let data = assemble("probed", source);
         let a = Analyzer::new(&data).unwrap();
         let child = a
             .map()
@@ -5772,18 +4784,13 @@ fifth_info:
 
 #[test]
 fn recursive_home_prefix_requires_a_fresh_call_frame() {
-    use volcanica::codegen::framed::CallerIndex;
-    let dir = tempfile::tempdir().unwrap();
     for (edge, valid) in [("call recurse", true), ("jne recurse", false)] {
         let source = format!(
             r#"
 .text
-.globl recurse
-.seh_proc recurse
-recurse:
+seh_func recurse
 mov %rcx,8(%rsp)
-sub $40,%rsp
-.seh_stackalloc 40
+seh_alloc 40
 .seh_endprologue
 test %rcx,%rcx
 je done
@@ -5792,22 +4799,13 @@ dec %rcx
 done:
 mov %rdx,32(%rsp)
 call fifth
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc fifth
-fifth:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return 40
+seh_func fifth, 40, local=1
 mov 80(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#
         );
-        fs::write(dir.path().join("recursive.s"), source).unwrap();
-        let data = assembly_image(dir.path(), "recursive");
+        let data = assemble("recursive", source);
         let a = Analyzer::new(&data).unwrap();
         let (proof, body) = CallerIndex::build(&a)
             .unwrap()
@@ -5819,8 +4817,6 @@ ret
 
 #[test]
 fn scheduled_vector_restore_requires_unwind_slot_and_live_release_base() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     let cases = [
         ("scheduled", 32, "", true),
@@ -5843,14 +4839,10 @@ fn scheduled_vector_restore_requires_unwind_slot_and_live_release_base() {
         };
         asm.push_str(&format!(
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 mov %rbx,8(%rsp)
-push %rdi
-.seh_pushreg %rdi
-sub $48,%rsp
-.seh_stackalloc 48
+seh_push rdi
+seh_alloc 48
 .seh_savereg %rbx,64
 movaps %xmm6,32(%rsp)
 .seh_savexmm %xmm6,32
@@ -5870,20 +4862,12 @@ pop %rdi
     }
     asm.push_str(
         r#"
-.globl plain_tail
-.seh_proc plain_tail
-plain_tail:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func plain_tail, 40
 mov %rcx,%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#,
     );
-    fs::write(dir.path().join("scheduled.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "scheduled");
+    let bytes = assemble("scheduled", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, ok) in cases {
@@ -5896,8 +4880,6 @@ ret
 
 #[test]
 fn stack_index_requires_an_intact_image_base_and_mapped_table() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let tmp = tempfile::tempdir().unwrap();
     let source = r#"
 .data
 .balign 8
@@ -5939,8 +4921,7 @@ ret
         (source.replace("lea 48", "mov %r9b,%cl\nlea 48"), false),
         (source.replace("shr $6", "shr $5"), false),
     ] {
-        fs::write(tmp.path().join("bitmap.s"), &asm).unwrap();
-        let bytes = assembly_image(tmp.path(), "bitmap");
+        let bytes = assemble("bitmap", &asm);
         let a = Analyzer::new(&bytes).unwrap();
         let mut errors = Vec::new();
         let result = RangeCompiler::new(&a)
@@ -5954,57 +4935,40 @@ ret
 
 #[test]
 fn relays_preserve_checked_caller_bytes_and_biased_frame_coordinates() {
-    use volcanica::codegen::framed::CallerIndex;
     for (write, blocker) in [
         ("mov %rdx,-128(%rbp)", None),
         ("mov %edx,-128(%rbp)", Some("missing outgoing bytes")),
         ("mov %rdx,-120(%rbp)", Some("missing outgoing bytes")),
     ] {
-        let dir = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.globl relay_owner
-.seh_proc relay_owner
-relay_owner:
-push %rbp
-.seh_pushreg %rbp
+seh_func relay_owner
+seh_push rbp
 lea 112(%rsp),%rbp
-sub $48,%rsp
-.seh_stackalloc 48
+seh_alloc 48
 .seh_endprologue
 {write}
 call relay_first
 add $48,%rsp
 pop %rbp
-ret
-.seh_endproc
+seh_return
 .balign 16,0xcc
 .byte 0xcc
 relay_first:
 .byte 0xe9
 .long relay_reader - . - 4
 .balign 16,0xcc
-.globl other_owner
-.seh_proc other_owner
-other_owner:
-.seh_endprologue
+seh_func other_owner, 0
 jmp relay_reader
 .seh_endproc
 .balign 16,0xcc
-.seh_proc relay_reader
-relay_reader:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func relay_reader, 40, local=1
 mov 80(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#
         );
-        fs::write(dir.path().join("relay.s"), asm).unwrap();
-        let data = assembly_image(dir.path(), "relay");
+        let data = assemble("relay", asm);
         let a = Analyzer::new(&data).unwrap();
 
         let reader = a
@@ -6032,10 +4996,8 @@ fn chained_memory_fences_preserve_slots_and_effect_order() {
         codegen::framed::{CompiledRange, RangeCompiler},
         ir::{MemoryEffect, SystemBarrier},
     };
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    fs::write(
-        dir.join("barriers.s"),
+    let bytes = assemble(
+        "barriers",
         r#"
 .text
 .globl ordered
@@ -6064,9 +5026,7 @@ child_info:
 .rva ordered,child,parent_info
 .rva child,end_ordered,child_info
 "#,
-    )
-    .unwrap();
-    let bytes = assembly_image(dir, "barriers");
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let root = entry(&a, "ordered");
     let child = a.map().lookup(root).unwrap().range.end_rva;
@@ -6122,11 +5082,8 @@ child_info:
 
 #[test]
 fn chained_v2_epilogues_use_the_primary_pushes_and_local_end() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    fs::write(
-        dir.join("chained.s"),
+    let bytes = assemble(
+        "chained",
         r#"
 .text
 .globl shared_owner
@@ -6152,9 +5109,7 @@ child_info:
 .rva shared_owner,shared_child,owner_info
 .rva shared_child,shared_end,child_info
 "#,
-    )
-    .unwrap();
-    let bytes = assembly_image(dir, "chained");
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let root = entry(&a, "shared_owner");
     let child = a.map().lookup(root).unwrap().range.end_rva;
@@ -6187,7 +5142,6 @@ child_info:
 }
 #[test]
 fn hoisted_switch_caller_replays_bounds_and_stack_writes() {
-    use volcanica::codegen::framed::CallerIndex;
     for (guard, write, expected) in [
         ("cmp $1,%rcx", "mov %rdx,32(%rsp)", None),
         (
@@ -6201,16 +5155,10 @@ fn hoisted_switch_caller_replays_bounds_and_stack_writes() {
             Some("no independent direct caller"),
         ),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.globl hoisted
-.seh_proc hoisted
-hoisted:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func hoisted, 40
 lea table(%rip),%r10
 {guard}
 ja done
@@ -6226,27 +5174,18 @@ second:
 {write}
 call reader
 done:
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .balign 16,0xcc
-.seh_proc reader
-reader:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func reader, 40, local=1
 mov 80(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .section .rdata,"dr"
 .balign 4
 table:
 .long first-table,second-table
 "#
         );
-        fs::write(tmp.path().join("indexed.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "indexed");
+        let data = assemble("indexed", asm);
         let a = Analyzer::new(&data).unwrap();
         let reader = a
             .map()
@@ -6267,91 +5206,41 @@ table:
 
 #[test]
 fn aligned_frames() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
-    let cases = [
-        (
-            "normal",
-            "andq $-64,%rsp",
-            "vmovdqu %xmm0,(%rsp)",
-            "leaq 32(%rbp),%rsp",
-            true,
+    let cases = asm_cases! {
+        normal => ("andq $-64,%rsp", "vmovdqu %xmm0,(%rsp)", "leaq 32(%rbp),%rsp", true),
+        wrong_anchor => ("andq $-64,%rsp", "vmovdqu %xmm0,(%rsp)", "leaq 24(%rbp),%rsp", false),
+        bad_mask => ("andq $-48,%rsp", "vmovdqu %xmm0,(%rsp)", "leaq 32(%rbp),%rsp", false),
+        unwritten => ("andq $-64,%rsp", "vmovdqu %xmm0,16(%rsp)", "leaq 32(%rbp),%rsp", false),
+        overflow => (
+            "andq $-64,%rsp", "vmovdqu %xmm0,(%rsp)\nvmovdqu %xmm0,64(%rsp)", "leaq 32(%rbp),%rsp", false,
         ),
-        (
-            "wrong_anchor",
-            "andq $-64,%rsp",
-            "vmovdqu %xmm0,(%rsp)",
-            "leaq 24(%rbp),%rsp",
-            false,
-        ),
-        (
-            "bad_mask",
-            "andq $-48,%rsp",
-            "vmovdqu %xmm0,(%rsp)",
-            "leaq 32(%rbp),%rsp",
-            false,
-        ),
-        (
-            "unwritten",
-            "andq $-64,%rsp",
-            "vmovdqu %xmm0,16(%rsp)",
-            "leaq 32(%rbp),%rsp",
-            false,
-        ),
-        (
-            "overflow",
-            "andq $-64,%rsp",
-            "vmovdqu %xmm0,(%rsp)\nvmovdqu %xmm0,64(%rsp)",
-            "leaq 32(%rbp),%rsp",
-            false,
-        ),
-        (
-            "lost_anchor",
-            "andq $-64,%rsp",
-            "vmovdqu %xmm0,(%rsp)\nxorl %ebp,%ebp",
-            "leaq 32(%rbp),%rsp",
-            false,
-        ),
-        (
-            "index_ok",
+        lost_anchor => ("andq $-64,%rsp", "vmovdqu %xmm0,(%rsp)\nxorl %ebp,%ebp", "leaq 32(%rbp),%rsp", false),
+        index_ok => (
             "andq $-64,%rsp",
             "vmovdqu %xmm0,(%rsp)\nvmovdqu %xmm0,16(%rsp)\nandl $15,%ecx\nvmovdqu (%rsp,%rcx),%xmm1",
             "leaq 32(%rbp),%rsp",
             true,
         ),
-        (
-            "index_bad",
-            "andq $-64,%rsp",
-            "vmovdqu %xmm0,(%rsp)\nvmovdqu (%rsp,%rcx),%xmm1",
-            "leaq 32(%rbp),%rsp",
-            false,
+        index_bad => (
+            "andq $-64,%rsp", "vmovdqu %xmm0,(%rsp)\nvmovdqu (%rsp,%rcx),%xmm1", "leaq 32(%rbp),%rsp", false,
         ),
-        (
-            "index_gap",
+        index_gap => (
             "andq $-64,%rsp",
             "vmovdqu %xmm0,(%rsp)\nandl $15,%ecx\nvmovdqu (%rsp,%rcx),%xmm1",
             "leaq 32(%rbp),%rsp",
             false,
         ),
-        (
-            "one_arm",
-            "andq $-64,%rsp",
-            "testq %rcx,%rcx\nje 1f\nvmovdqu %xmm0,(%rsp)\n1:",
-            "leaq 32(%rbp),%rsp",
-            false,
+        one_arm => (
+            "andq $-64,%rsp", "testq %rcx,%rcx\nje 1f\nvmovdqu %xmm0,(%rsp)\n1:", "leaq 32(%rbp),%rsp", false,
         ),
-    ];
+    };
     for (name, align, op, restore, _) in cases {
         asm.push_str(&format!(
             ".globl {name}
-.seh_proc {name}
-{name}:
-pushq %rbp
-.seh_pushreg %rbp
-subq $32,%rsp
-.seh_stackalloc 32
+seh_func {name}, local=1
+seh_push rbp
+seh_alloc 32
 movq %rsp,%rbp
 .seh_setframe %rbp,0
 .seh_endprologue
@@ -6366,8 +5255,7 @@ popq %rbp
 "
         ));
     }
-    fs::write(dir.join("aligned.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "aligned");
+    let bytes = assemble("aligned", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let c = RangeCompiler::new(&a).unwrap();
     for (name, _, _, _, ok) in cases {
@@ -6385,16 +5273,10 @@ fn scheduled_dispatch_requires_an_intact_base_and_selector() {
         ("mov %dl,%cl", false),
         ("movq %xmm1,%rcx", false),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.globl hoisted
-.seh_proc hoisted
-hoisted:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func hoisted, 40
 lea table(%rip),%r10
 cmp $1,%rcx
 ja done
@@ -6407,17 +5289,14 @@ inc %eax
 second:
 dec %eax
 done:
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .section .rdata,"dr"
 .balign 4
 table:
 .long first-table,second-table
 "#
         );
-        fs::write(tmp.path().join("indexed.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "indexed");
+        let data = assemble("indexed", asm);
         let a = Analyzer::new(&data).unwrap();
         let g = a.at(entry(&a, "hoisted")).unwrap();
         let b = g
@@ -6432,22 +5311,15 @@ table:
 
 #[test]
 fn caller_binding_requires_unique_unclobbered_definition() {
-    use volcanica::codegen::framed::CallerIndex;
     for (setup, ok) in [
         ("mov %r10,%r11", true),
         ("mov %dl,%r10b\nmov %r10,%r11", false),
         ("mov %rdx,%r11", false),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.globl bound_owner
-.seh_proc bound_owner
-bound_owner:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func bound_owner, 40
 lea reader(%rip),%r10
 test %ecx,%ecx
 je done
@@ -6455,23 +5327,14 @@ je done
 mov %rdx,32(%rsp)
 call *%r11
 done:
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .balign 16,0xcc
-.seh_proc reader
-reader:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func reader, 40, local=1
 mov 80(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#
         );
-        fs::write(tmp.path().join("binding.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "binding");
+        let data = assemble("binding", asm);
         let a = Analyzer::new(&data).unwrap();
         let reader = a
             .map()
@@ -6489,39 +5352,27 @@ ret
 
 #[test]
 fn result_guard_only_licenses_matching_successor() {
-    use volcanica::codegen::framed::RangeCompiler;
     for (branch, ok) in [("je", true), ("jne", false)] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.seh_proc reader
-reader:
-.seh_endprologue
+seh_func reader, 0, local=1
 cmpq $7,(%rcx)
 mov (%rcx),%rax
-ret
-.seh_endproc
-.seh_proc writer
-writer:
-.seh_endprologue
+seh_return
+seh_func writer, 0, local=1
 test %edx,%edx
 je 1f
 movq $7,(%rcx)
 mov $1,%eax
 ret
 1: xor %eax,%eax
-ret
-.seh_endproc
-.globl guarded_consumer
-.seh_proc guarded_consumer
-guarded_consumer:
+seh_return
+seh_func guarded_consumer
 mov %rsp,%r11
 mov %rbx,8(%r11)
-push %rdi
-.seh_pushreg %rdi
-sub $48,%rsp
-.seh_stackalloc 48
+seh_push rdi
+seh_alloc 48
 .seh_savereg %rbx,64
 .seh_endprologue
 lea 32(%rsp),%rcx
@@ -6539,8 +5390,7 @@ int3
 .seh_endproc
 "#
         );
-        fs::write(tmp.path().join("guarded.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "guarded");
+        let data = assemble("guarded", asm);
         let a = Analyzer::new(&data).unwrap();
         let compiler = RangeCompiler::new(&a).unwrap();
         let mut trace = vec![];
@@ -6553,7 +5403,6 @@ int3
 
 #[test]
 fn private_pointer_reload_requires_disjoint_calls_and_full_initialization() {
-    use volcanica::codegen::framed::RangeCompiler;
     for (width, between, expected) in [
         ("q", "call leaf", true),
         ("q", "test %edx,%edx\nje 1f\ncall leaf\n1:", true),
@@ -6563,27 +5412,16 @@ fn private_pointer_reload_requires_disjoint_calls_and_full_initialization() {
         ("q", "call *%r10", false),
         ("q", "call stack_reader", false),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.seh_proc leaf
-leaf:
-.seh_endprologue
+seh_func leaf, 0, local=1
 xor %eax,%eax
-ret
-.seh_endproc
-.seh_proc stack_reader
-stack_reader:
-.seh_endprologue
+seh_return
+seh_func stack_reader, 0, local=1
 mov 40(%rsp),%rax
-ret
-.seh_endproc
-.seh_proc relay
-relay:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func relay, 40, local=1
 test %r8d,%r8d
 jne 2f
 nop
@@ -6593,18 +5431,12 @@ xor %ecx,%ecx
 mov 32(%rsp),%rdx
 cmpq $7,(%rdx)
 mov (%rdx),%rax
-add $40,%rsp
-ret
-.seh_endproc
-.globl spill_owner
-.seh_proc spill_owner
-spill_owner:
+seh_return 40
+seh_func spill_owner
 mov %rsp,%r11
 mov %rbx,8(%r11)
-push %rdi
-.seh_pushreg %rdi
-sub $48,%rsp
-.seh_stackalloc 48
+seh_push rdi
+seh_alloc 48
 .seh_savereg %rbx,64
 .seh_endprologue
 mov{width} $7,32(%rsp)
@@ -6618,8 +5450,7 @@ int3
 .seh_endproc
 "#
         );
-        fs::write(tmp.path().join("borrow.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "borrow");
+        let data = assemble("borrow", asm);
         let a = Analyzer::new(&data).unwrap();
         let compiler = RangeCompiler::new(&a).unwrap();
         let mut trace = vec![];
@@ -6632,42 +5463,27 @@ int3
 
 #[test]
 fn borrowed_incoming_argument_requires_every_caller_byte() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     for (width, init, ok) in [
         ("q", "", true),
         ("l", "", false),
         ("l", "movl $0,100(%rsp)", true),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.seh_proc reader
-reader:
-.seh_endprologue
+seh_func reader, 0, local=1
 cmpq $7,(%rcx)
 mov (%rcx),%rax
-ret
-.seh_endproc
-.globl supplier
-.seh_proc supplier
-supplier:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func supplier, 40
 mov{width} $7,32(%rsp)
 call borrower
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc borrower
-borrower:
+seh_return 40
+seh_func borrower, local=1
 mov %rsp,%r11
 mov %rbx,8(%r11)
-push %rdi
-.seh_pushreg %rdi
-sub $48,%rsp
-.seh_stackalloc 48
+seh_push rdi
+seh_alloc 48
 .seh_savereg %rbx,64
 .seh_endprologue
 {init}
@@ -6681,8 +5497,7 @@ int3
 .seh_endproc
 "#
         );
-        fs::write(tmp.path().join("arg.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "arg");
+        let data = assemble("arg", asm);
         let a = Analyzer::new(&data).unwrap();
         let borrower = a
             .map()
@@ -6704,7 +5519,6 @@ int3
 
 #[test]
 fn paired_frame_and_nested_reads_retain_their_witnesses() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     for (offset, nested) in [
         (104, false),
         (68, false),
@@ -6713,45 +5527,25 @@ fn paired_frame_and_nested_reads_retain_their_witnesses() {
         (32, true),
         (72, true),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.seh_proc reader
-reader:
-.seh_endprologue
+seh_func reader, 0, local=1
 cmpq $7,(%rcx)
 mov $0,%eax
-ret
-.seh_endproc
-.seh_proc relay
-relay:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func relay, 40, local=1
 call reader
-add $40,%rsp
-ret
-.seh_endproc
-.globl supplier
-.seh_proc supplier
-supplier:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return 40
+seh_func supplier, 40
 movl $7,32(%rsp)
 call borrower
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc borrower
-borrower:
+seh_return 40
+seh_func borrower, local=1
 mov %rsp,%r11
 mov %rbx,8(%r11)
-push %rdi
-.seh_pushreg %rdi
-sub $48,%rsp
-.seh_stackalloc 48
+seh_push rdi
+seh_alloc 48
 .seh_savereg %rbx,64
 .seh_endprologue
 {action}
@@ -6768,8 +5562,7 @@ int3
                 format!("mov {offset}(%rsp),%rax")
             }
         );
-        fs::write(tmp.path().join("arg.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "arg");
+        let data = assemble("arg", asm);
         let a = Analyzer::new(&data).unwrap();
         let borrower = a
             .map()
@@ -6800,7 +5593,6 @@ int3
 
 #[test]
 fn fixed_residual_reads_require_verified_stops_and_atomic_order() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     for (action, allowed) in [
         ("test %eax,%eax\njne 1f\nint3\n1:\nmov 72(%rsp),%rax", true),
         (
@@ -6810,29 +5602,18 @@ fn fixed_residual_reads_require_verified_stops_and_atomic_order() {
         ("mov 72(%rsp),%rax\nlock incl (%rcx)", true),
         ("lock incl (%rcx)\nmov 72(%rsp),%rax", false),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.globl supplier
-.seh_proc supplier
-supplier:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func supplier, 40
 movl $7,32(%rsp)
 call borrower
-add $40,%rsp
-ret
-.seh_endproc
-.seh_proc borrower
-borrower:
+seh_return 40
+seh_func borrower, local=1
 mov %rsp,%r11
 mov %rbx,8(%r11)
-push %rdi
-.seh_pushreg %rdi
-sub $48,%rsp
-.seh_stackalloc 48
+seh_push rdi
+seh_alloc 48
 .seh_savereg %rbx,64
 .seh_endprologue
 {action}
@@ -6844,8 +5625,7 @@ int3
 .seh_endproc
 "#
         );
-        fs::write(tmp.path().join("arg.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "arg");
+        let data = assemble("arg", asm);
         let a = Analyzer::new(&data).unwrap();
         let borrower = a
             .map()
@@ -6874,19 +5654,13 @@ int3
 
 #[test]
 fn fixed_stack_alias_requires_all_read_bytes() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     for width in ["q", "l"] {
-        let tmp = tempfile::tempdir().unwrap();
         let asm = format!(
             r#"
 .text
-.globl alias_owner
-.seh_proc alias_owner
-alias_owner:
-push %rdi
-.seh_pushreg %rdi
-sub $64,%rsp
-.seh_stackalloc 64
+seh_func alias_owner
+seh_push rdi
+seh_alloc 64
 .seh_endprologue
 lea 32(%rsp),%rdi
 mov{width} $7,8(%rdi)
@@ -6894,12 +5668,10 @@ mov 40(%rsp),%rax
 lock cmpxchgl %edx,(%rcx)
 add $64,%rsp
 pop %rdi
-ret
-.seh_endproc
+seh_return
 "#
         );
-        fs::write(tmp.path().join("alias.s"), asm).unwrap();
-        let data = assembly_image(tmp.path(), "alias");
+        let data = assemble("alias", asm);
         let a = Analyzer::new(&data).unwrap();
         let compiler = RangeCompiler::new(&a).unwrap();
         let mut trace = vec![];
@@ -6919,28 +5691,20 @@ ret
 
 #[test]
 fn source_pinned_blocks_leave_whole_range_rejected() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let tmp = tempfile::tempdir().unwrap();
-    fs::write(
-        tmp.path().join("pinned.s"),
+    let data = assemble(
+        "pinned",
         r#"
 .text
-.globl pinned
-.seh_proc pinned
-pinned:
-.seh_endprologue
+seh_func pinned, 0
 test %ecx,%ecx
 je 1f
 mov (%rsp),%rax
 ret
 1:
 mov %rdx,%rax
-ret
-.seh_endproc
+seh_return
 "#,
-    )
-    .unwrap();
-    let data = assembly_image(tmp.path(), "pinned");
+    );
     let a = Analyzer::new(&data).unwrap();
     let pc = entry(&a, "pinned");
     let compiler = RangeCompiler::new(&a).unwrap();
@@ -6955,39 +5719,25 @@ ret
 
 #[test]
 fn nested_readonly_calls_keep_isolated_spills() {
-    use volcanica::codegen::framed::RangeCompiler;
     for (action, ok) in [
         ("mov (%rcx),%eax", true),
         ("mov %eax,(%rcx)", false),
         ("mov %rbx,%rax", false),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(
-            tmp.path().join("tree.s"),
+        let data = assemble(
+            "tree",
             format!(
                 r#"
 .text
-.seh_proc leaf
-leaf:
-.seh_endprologue
+seh_func leaf, 0, local=1
 {action}
-ret
-.seh_endproc
-.seh_proc relay
-relay:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_return
+seh_func relay, 40, local=1
 call leaf
-add $40,%rsp
-ret
-.seh_endproc
-.globl owner
-.seh_proc owner
-owner:
+seh_return 40
+seh_func owner
 mov %rbx,8(%rsp)
-sub $56,%rsp
-.seh_stackalloc 56
+seh_alloc 56
 .seh_savereg %rbx,64
 .seh_endprologue
 lea 32(%rsp),%rbx
@@ -7002,9 +5752,7 @@ int3
 .seh_endproc
 "#
             ),
-        )
-        .unwrap();
-        let data = assembly_image(tmp.path(), "tree");
+        );
         let a = Analyzer::new(&data).unwrap();
         let compiler = RangeCompiler::new(&a).unwrap();
         let mut trace = vec![];
@@ -7016,7 +5764,6 @@ int3
 
 #[test]
 fn composed_blocks_preserve_source_and_reject_invalid_links() {
-    use volcanica::codegen::framed::RangeCompiler;
     for (code, ok, calls) in [
         (
             "test %ecx,%ecx\nje 1f\nmov (%rsp),%rax\nret\n1: mov %rdx,%rax\nret",
@@ -7033,35 +5780,27 @@ fn composed_blocks_preserve_source_and_reject_invalid_links() {
         ("test %ecx,%ecx\nje 1f\nsub $8,%rsp\n1: ret", false, 0),
         ("ret\n.byte 0x90\nret", false, 0),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let prologue = if code.contains(".seh_endprologue") {
             ""
         } else {
             ".seh_endprologue"
         };
-        fs::write(
-            tmp.path().join("compose.s"),
+        let data = assemble(
+            "compose",
             format!(
                 r#"
 .text
-.globl compose
-.seh_proc compose
-compose:
+seh_func compose
 {prologue}
 {code}
 .seh_endproc
 .p2align 4
-.seh_proc helper
-helper:
-.seh_endprologue
+seh_func helper, 0, local=1
 mov %ecx,%eax
-ret
-.seh_endproc
+seh_return
 "#
             ),
-        )
-        .unwrap();
-        let data = assembly_image(tmp.path(), "compose");
+        );
         let a = Analyzer::new(&data).unwrap();
         let pc = entry(&a, "compose");
         let compiler = RangeCompiler::new(&a).unwrap();
@@ -7091,40 +5830,26 @@ ret
 
 #[test]
 fn relocation_rejects_modified_slots_and_runtime_rows() {
-    use volcanica::codegen::framed::RangeCompiler;
-    let tmp = tempfile::tempdir().unwrap();
-    fs::write(
-        tmp.path().join("reloc.s"),
+    let data = assemble(
+        "reloc",
         r#"
 .text
-.globl reloc
-.seh_proc reloc
-reloc:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func reloc, 40
 test %ecx,%ecx
 je 1f
 call helper
 1:
 mov datum(%rip),%eax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .p2align 4
-.seh_proc helper
-helper:
-.seh_endprologue
+seh_func helper, 0, local=1
 mov %ecx,%eax
-ret
-.seh_endproc
+seh_return
 .data
 datum:
 .long 7
 "#,
-    )
-    .unwrap();
-    let data = assembly_image(tmp.path(), "reloc");
+    );
     let a = Analyzer::new(&data).unwrap();
     let pc = entry(&a, "reloc");
     let compiler = RangeCompiler::new(&a).unwrap();
@@ -7151,41 +5876,23 @@ datum:
 
 #[test]
 fn relocated_load_fence_preserves_order_and_stack_obligations() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    fs::write(
-        tmp.path().join("fences.s"),
+    let data = assemble(
+        "fences",
         r#"
 .text
-.globl ordered
-.seh_proc ordered
-ordered:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func ordered, 40
 mov %rcx,32(%rsp)
 lfence
 mov 32(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .p2align 4
-.globl partial
-.seh_proc partial
-partial:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func partial, 40
 mov %ecx,32(%rsp)
 lfence
 mov 32(%rsp),%rax
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#,
-    )
-    .unwrap();
-    let data = assembly_image(tmp.path(), "fences");
+    );
     let a = Analyzer::new(&data).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let pc = entry(&a, "ordered");
@@ -7217,7 +5924,6 @@ ret
 
 #[test]
 fn relocated_call_slots_need_definite_local_bytes_or_nonstack_base() {
-    use volcanica::codegen::framed::RangeCompiler;
     for (setup, ok) in [
         ("mov %rcx,32(%rsp)\ncall *32(%rsp)", true),
         ("mov %ecx,32(%rsp)\ncall *32(%rsp)", false),
@@ -7229,30 +5935,22 @@ fn relocated_call_slots_need_definite_local_bytes_or_nonstack_base() {
         ("mov %rcx,%rbp\ncall *(%rbp)", true),
         ("lea 32(%rsp),%rbp\ncall *(%rbp)", false),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(
-            tmp.path().join("slot.s"),
+        let data = assemble(
+            "slot",
             format!(
                 r#"
 .text
-.globl slot
-.seh_proc slot
-slot:
-push %rbp
-.seh_pushreg %rbp
-sub $48,%rsp
-.seh_stackalloc 48
+seh_func slot
+seh_push rbp
+seh_alloc 48
 .seh_endprologue
 {setup}
 add $48,%rsp
 pop %rbp
-ret
-.seh_endproc
+seh_return
 "#
             ),
-        )
-        .unwrap();
-        let data = assembly_image(tmp.path(), "slot");
+        );
         let a = Analyzer::new(&data).unwrap();
         let pc = entry(&a, "slot");
         let compiler = RangeCompiler::new(&a).unwrap();
@@ -7264,19 +5962,13 @@ ret
 
 #[test]
 fn joined_dispatch_intersects_bases_and_rechecks_case_edges() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    fs::write(
-        dir.join("joined_dispatch.s"),
+    let bytes = assemble(
+        "joined_dispatch",
         r#"
 .text
-.seh_proc choose
-choose:
-.seh_endprologue
+seh_func choose, 0, local=1
 mov %ecx,%eax
-ret
-.seh_endproc
+seh_return
 
 .macro joined name,variant
 .p2align 4,0xcc
@@ -7361,9 +6053,7 @@ joined poisoned_back_edge,3
 joined invalid_remap,4
 joined volatile_base,5
 "#,
-    )
-    .unwrap();
-    let bytes = assembly_image(dir, "joined_dispatch");
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for name in [
@@ -7404,83 +6094,41 @@ joined volatile_base,5
 
 #[test]
 fn relocated_tail_checks_guarded_frame_exits() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
-    let cases = [
-        ("guard_ok", "test %rcx,%rcx", "", "add $32,%rsp", "pop %rbx"),
-        (
-            "guard_short",
-            "test %rcx,%rcx",
-            "",
-            "add $24,%rsp",
-            "pop %rbx",
-        ),
-        (
-            "guard_register",
-            "test %rcx,%rcx",
-            "",
-            "add $32,%rsp",
-            "pop %rdi",
-        ),
-        (
-            "guard_early",
-            "test %rcx,%rcx",
-            "test %edx,%edx\nje 2f",
-            "add $32,%rsp",
-            "pop %rbx",
-        ),
-        (
-            "guard_reentry",
-            "test %rcx,%rcx",
-            "test %edx,%edx\nje 1b",
-            "add $32,%rsp",
-            "pop %rbx",
-        ),
-        (
-            "guard_read",
-            "cmpq $0,8(%rsp)",
-            "",
-            "add $32,%rsp",
-            "pop %rbx",
-        ),
-    ];
+    let cases = asm_cases! {
+        guard_ok => ("test %rcx,%rcx", "", "add $32,%rsp", "pop %rbx"),
+        guard_short => ("test %rcx,%rcx", "", "add $24,%rsp", "pop %rbx"),
+        guard_register => ("test %rcx,%rcx", "", "add $32,%rsp", "pop %rdi"),
+        guard_early => ("test %rcx,%rcx", "test %edx,%edx\nje 2f", "add $32,%rsp", "pop %rbx"),
+        guard_reentry => ("test %rcx,%rcx", "test %edx,%edx\nje 1b", "add $32,%rsp", "pop %rbx"),
+        guard_read => ("cmpq $0,8(%rsp)", "", "add $32,%rsp", "pop %rbx"),
+    };
     for (name, check, body, release, pop) in cases {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40
 add $40,%rsp
 .byte 0xe9
 .long {name}_target - . - 4
 .seh_endproc
-.seh_proc {name}_target
-{name}_target:
+seh_func {name}_target, local=1
 {check}
 je 2f
 1:
-push %rbx
-.seh_pushreg %rbx
-sub $32,%rsp
-.seh_stackalloc 32
+seh_push rbx
+seh_alloc 32
 .seh_endprologue
 mov %rcx,%rbx
 {body}
 {release}
 {pop}
 2:
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.path().join("guarded.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "guarded");
+    let bytes = assemble("guarded", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
@@ -7504,94 +6152,29 @@ ret
 
 #[test]
 fn relocated_guarded_probe_checks_both_paths() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\nfake_helper:\nret\n");
-    let cases = [
-        (
-            "guarded_ok",
-            "test %rcx,%rcx",
-            64,
-            "___chkstk_ms",
-            "",
-            "add $64,%rsp",
-            "pop %rbx",
+    let cases = asm_cases! {
+        guarded_ok => ("test %rcx,%rcx", 64, "___chkstk_ms", "", "add $64,%rsp", "pop %rbx"),
+        guarded_short => ("test %rcx,%rcx", 64, "___chkstk_ms", "", "add $56,%rsp", "pop %rbx"),
+        guarded_size => ("test %rcx,%rcx", 80, "___chkstk_ms", "", "add $64,%rsp", "pop %rbx"),
+        guarded_fake => ("test %rcx,%rcx", 64, "fake_helper", "", "add $64,%rsp", "pop %rbx"),
+        guarded_restore => ("test %rcx,%rcx", 64, "___chkstk_ms", "", "add $64,%rsp", "pop %rdi"),
+        guarded_enter => (
+            "test %rcx,%rcx", 64, "___chkstk_ms", "test %edx,%edx\nje 1b", "add $64,%rsp", "pop %rbx",
         ),
-        (
-            "guarded_short",
-            "test %rcx,%rcx",
-            64,
-            "___chkstk_ms",
-            "",
-            "add $56,%rsp",
-            "pop %rbx",
+        guarded_skip => (
+            "test %rcx,%rcx", 64, "___chkstk_ms", "test %edx,%edx\nje 2f", "add $64,%rsp", "pop %rbx",
         ),
-        (
-            "guarded_size",
-            "test %rcx,%rcx",
-            80,
-            "___chkstk_ms",
-            "",
-            "add $64,%rsp",
-            "pop %rbx",
-        ),
-        (
-            "guarded_fake",
-            "test %rcx,%rcx",
-            64,
-            "fake_helper",
-            "",
-            "add $64,%rsp",
-            "pop %rbx",
-        ),
-        (
-            "guarded_restore",
-            "test %rcx,%rcx",
-            64,
-            "___chkstk_ms",
-            "",
-            "add $64,%rsp",
-            "pop %rdi",
-        ),
-        (
-            "guarded_enter",
-            "test %rcx,%rcx",
-            64,
-            "___chkstk_ms",
-            "test %edx,%edx\nje 1b",
-            "add $64,%rsp",
-            "pop %rbx",
-        ),
-        (
-            "guarded_skip",
-            "test %rcx,%rcx",
-            64,
-            "___chkstk_ms",
-            "test %edx,%edx\nje 2f",
-            "add $64,%rsp",
-            "pop %rbx",
-        ),
-        (
-            "guarded_read",
-            "cmpq $0,8(%rsp)",
-            64,
-            "___chkstk_ms",
-            "",
-            "add $64,%rsp",
-            "pop %rbx",
-        ),
-    ];
+        guarded_read => ("cmpq $0,8(%rsp)", 64, "___chkstk_ms", "", "add $64,%rsp", "pop %rbx"),
+    };
     for (name, check, size, helper, body, release, pop) in cases {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 {check}
 je 2f
-push %rbx
-.seh_pushreg %rbx
+seh_push rbx
 mov ${size},%eax
 call {helper}
 1:
@@ -7603,13 +6186,11 @@ mov %rcx,%rbx
 {release}
 {pop}
 2:
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.path().join("guarded_probe.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "guarded_probe");
+    let bytes = assemble("guarded_probe", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
@@ -7630,8 +6211,6 @@ ret
 
 #[test]
 fn relocated_delayed_saves_check_live_body() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     let cases = [
         ("late_checked", "", 48, "mov 48(%rsp),%rbx"),
@@ -7650,9 +6229,7 @@ fn relocated_delayed_saves_check_live_body() {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 mov $72,%eax
 call ___chkstk_ms
 sub %rax,%rsp
@@ -7669,14 +6246,11 @@ mov %rbx,{offset}(%rsp)
 2:
 mov %rcx,%rbx
 {restore}
-add $72,%rsp
-ret
-.seh_endproc"#
+seh_return 72"#
         )
         .unwrap();
     }
-    fs::write(dir.path().join("late_probe.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "late_probe");
+    let bytes = assemble("late_probe", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
@@ -7697,7 +6271,6 @@ ret
 
 #[test]
 fn local_unwind_rebinds_only_a_proven_finally_exit() {
-    use volcanica::codegen::framed::RangeCompiler;
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::write(
@@ -7710,16 +6283,11 @@ fn local_unwind_rebinds_only_a_proven_finally_exit() {
         Path::new("dlltool"),
         &["-d", "runtime.def", "-l", "runtime.a"],
     );
-    fs::write(
+    write_assembly(
         dir.join("owner.s"),
         r#"
 .text
-.globl owner
-.seh_proc owner
-owner:
-sub $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func owner, 56
 mov %rsp,40(%rsp)
 movl $11,32(%rsp)
 test %ecx,%ecx
@@ -7743,19 +6311,16 @@ ret
 .text
 .seh_endproc
 .p2align 4
-.seh_proc cleanup
-cleanup:
+seh_func cleanup, local=1
 .byte 0x40,0x55
 .seh_pushreg rbp
-sub $32,%rsp
-.seh_stackalloc 32
+seh_alloc 32
 .seh_endprologue
 mov %rdx,%rbp
 addl $3,32(%rbp)
 add $32,%rsp
 pop %rbp
-ret
-.seh_endproc
+seh_return
 "#,
     )
     .unwrap();
@@ -7846,7 +6411,6 @@ ret
 
 #[test]
 fn returning_finally_moves_with_the_owner_and_its_scope_table() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::write(
@@ -7859,16 +6423,12 @@ fn returning_finally_moves_with_the_owner_and_its_scope_table() {
         Path::new("dlltool"),
         &["-d", "runtime.def", "-l", "runtime.a"],
     );
-    fs::write(
+    write_assembly(
         dir.join("group.s"),
         r#"
 .text
 .globl owner,cleanup
-.seh_proc owner
-owner:
-sub $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func owner, 56, local=1
 mov %rsp,40(%rsp)
 movl $11,32(%rsp)
 first:
@@ -7903,12 +6463,10 @@ ret
 .seh_endproc
 
 .p2align 4
-.seh_proc cleanup
-cleanup:
+seh_func cleanup, local=1
 .byte 0x40,0x55
 .seh_pushreg rbp
-sub $32,%rsp
-.seh_stackalloc 32
+seh_alloc 32
 .seh_endprologue
 .byte 0x48,0x8b,0xea
 incl 32(%rbp)
@@ -7922,19 +6480,16 @@ ret
 int3
 .seh_endproc
 .p2align 4
-.seh_proc plain
-plain:
+seh_func plain, local=1
 .byte 0x40,0x55
 .seh_pushreg rbp
-sub $32,%rsp
-.seh_stackalloc 32
+seh_alloc 32
 .seh_endprologue
 .byte 0x48,0x8b,0xea
 addl $3,32(%rbp)
 add $32,%rsp
 pop %rbp
-ret
-.seh_endproc
+seh_return
 "#,
     )
     .unwrap();
@@ -8033,56 +6588,31 @@ ret
 
 #[test]
 fn guarded_tail_requires_a_saved_home_on_every_framed_exit() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
-    let cases = [
-        ("saved_guard_ok", 48, "", "mov 48(%rsp),%rbx"),
-        ("saved_guard_wrong_unwind", 56, "", "mov 48(%rsp),%rbx"),
-        ("saved_guard_missing", 48, "", ""),
-        ("saved_guard_slot", 48, "", "mov 56(%rsp),%rbx"),
-        (
-            "saved_guard_alias",
-            48,
-            "movb $0,55(%rsp)",
-            "mov 48(%rsp),%rbx",
-        ),
-        (
-            "saved_guard_skip",
-            48,
-            "test %edx,%edx\nje 1f",
-            "mov 48(%rsp),%rbx",
-        ),
-        (
-            "saved_guard_bypass",
-            48,
-            "test %edx,%edx\nje 2f",
-            "mov 48(%rsp),%rbx",
-        ),
-    ];
+    let cases = asm_cases! {
+        saved_guard_ok => (48, "", "mov 48(%rsp),%rbx"),
+        saved_guard_wrong_unwind => (56, "", "mov 48(%rsp),%rbx"),
+        saved_guard_missing => (48, "", ""),
+        saved_guard_slot => (48, "", "mov 56(%rsp),%rbx"),
+        saved_guard_alias => (48, "movb $0,55(%rsp)", "mov 48(%rsp),%rbx"),
+        saved_guard_skip => (48, "test %edx,%edx\nje 1f", "mov 48(%rsp),%rbx"),
+        saved_guard_bypass => (48, "test %edx,%edx\nje 2f", "mov 48(%rsp),%rbx"),
+    };
     for (name, offset, body, restore) in cases {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40
 add $40,%rsp
 .byte 0xe9
 .long {name}_target - . - 4
 .seh_endproc
-.seh_proc {name}_target
-{name}_target:
+seh_func {name}_target, local=1
 test %rcx,%rcx
 je 2f
 mov %rbx,8(%rsp)
-push %rdi
-.seh_pushreg %rdi
-sub $32,%rsp
-.seh_stackalloc 32
+seh_push rdi
+seh_alloc 32
 .seh_savereg %rbx,{offset}
 .seh_endprologue
 mov %rcx,%rbx
@@ -8092,20 +6622,15 @@ mov %rcx,%rbx
 add $32,%rsp
 pop %rdi
 2:
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.path().join("saved_guard.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "saved_guard");
+    let bytes = assemble("saved_guard", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
-        let mut trace = vec![];
-        let result = index.compile_traced(entry(&a, name), |stage, e| {
-            trace.push((stage, format!("{e:#}")))
-        });
+        let (result, trace) = verification::traced(&index, entry(&a, name));
         if name == "saved_guard_ok" {
             let Ok(CompiledRange::Fixed(body)) = result else {
                 panic!("missing saved guarded tail {trace:?}")
@@ -8122,8 +6647,6 @@ ret
 
 #[test]
 fn tail_probe_checks_homes_continuation_and_bypass() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\nfake_helper:\nret\n");
     let target = r#"
 test %rcx,%rcx
@@ -8218,15 +6741,11 @@ add $40,%rsp
         )
         .unwrap();
     }
-    fs::write(dir.path().join("tail_probe.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "tail_probe");
+    let bytes = assemble("tail_probe", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, _, expected) in cases {
-        let mut trace = vec![];
-        let result = index.compile_traced(entry(&a, name), |stage, e| {
-            trace.push((stage, format!("{e:#}")))
-        });
+        let (result, trace) = verification::traced(&index, entry(&a, name));
         if expected {
             let Ok(CompiledRange::Fixed(body)) = result else {
                 panic!("{name}: {trace:?}")
@@ -8243,8 +6762,6 @@ add $40,%rsp
 
 #[test]
 fn chained_store_requires_a_heap_or_null_result_on_every_return() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\nopaque:\nret\n");
     let cases = [
         ("fresh", "HeapAlloc", "xor %eax,%eax", "", true),
@@ -8264,11 +6781,7 @@ fn chained_store_requires_a_heap_or_null_result_on_every_return() {
             asm,
             r#"
 .text
-.seh_proc {name}_helper
-{name}_helper:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}_helper, 40, local=1
 test %rcx,%rcx
 je 1f
 call *__imp_{import}(%rip)
@@ -8277,9 +6790,7 @@ jmp 2f
 1:
 {fallback}
 2:
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 .globl {name}
 {name}:
 sub $40,%rsp
@@ -8312,16 +6823,14 @@ ret
         )
         .unwrap();
     }
-    fs::write(dir.path().join("heap_chain.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "heap_chain");
+    let bytes = assemble("heap_chain", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     for (name, _, _, _, expected) in cases {
         let root = entry(&a, name);
         let child = a.map().lookup(root).unwrap().range.end_rva;
         for start in [root, child] {
-            let mut trace = vec![];
-            let result = compiler.compile_traced(start, |s, e| trace.push((s, format!("{e:#}"))));
+            let (result, trace) = verification::traced(&compiler, start);
             if expected {
                 assert!(
                     matches!(result, Ok(CompiledRange::Joined(_))),
@@ -8342,8 +6851,6 @@ ret
 
 #[test]
 fn relocated_tail_tracks_working_rbp_and_incoming_bytes() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     let cases = [
         ("working", "mov 16(%rbp),%rax", "pop %rbp"),
@@ -8358,36 +6865,26 @@ fn relocated_tail_tracks_working_rbp_and_incoming_bytes() {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40
 add $40,%rsp
 .byte 0xe9
 .long {name}_target - . - 4
 .seh_endproc
-.seh_proc {name}_target
-{name}_target:
+seh_func {name}_target, local=1
 mov %rcx,8(%rsp)
-push %rbp
-.seh_pushreg %rbp
+seh_push rbp
 1:
 mov %rsp,%rbp
-sub $32,%rsp
-.seh_stackalloc 32
+seh_alloc 32
 .seh_endprologue
 {body}
 add $32,%rsp
 {pop}
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.path().join("working.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "working");
+    let bytes = assemble("working", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
@@ -8411,8 +6908,6 @@ ret
 
 #[test]
 fn relocated_tail_checks_delayed_integer_saves_on_both_paths() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     let cases = [
         ("late", "", "", "mov 32(%rsp),%rbx"),
@@ -8426,22 +6921,14 @@ fn relocated_tail_checks_delayed_integer_saves_on_both_paths() {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40
 add $40,%rsp
 .byte 0xe9
 .long {name}_target - . - 4
 .seh_endproc
-.seh_proc {name}_target
-{name}_target:
-push %rdi
-.seh_pushreg %rdi
-sub $48,%rsp
-.seh_stackalloc 48
+seh_func {name}_target, local=1
+seh_push rdi
+seh_alloc 48
 test %rcx,%rcx
 jne 1f
 add $48,%rsp
@@ -8459,13 +6946,11 @@ mov %rbx,%rax
 {restore}
 add $48,%rsp
 pop %rdi
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.path().join("delayed.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "delayed");
+    let bytes = assemble("delayed", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
@@ -8489,8 +6974,6 @@ ret
 
 #[test]
 fn relocated_capture_survives_pushes_but_not_a_clobber_or_slot_conflict() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let dir = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
     let cases = [
         ("captured", "", 8, 48),
@@ -8504,16 +6987,12 @@ fn relocated_capture_survives_pushes_but_not_a_clobber_or_slot_conflict() {
         writeln!(
             asm,
             r#"
-.globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}
 mov %rsp,%rax
 mov %rbx,16(%rax)
 mov %r9d,32(%rax)
-push %rdi
-.seh_pushreg %rdi
-sub $32,%rsp
-.seh_stackalloc 32
+seh_push rdi
+seh_alloc 32
 .seh_savereg %rbx,56
 mov %ecx,%edi
 {before}
@@ -8527,13 +7006,11 @@ mov {slot}(%rsp),%r12
 mov 56(%rsp),%rbx
 add $32,%rsp
 pop %rdi
-ret
-.seh_endproc"#
+seh_return"#
         )
         .unwrap();
     }
-    fs::write(dir.path().join("captured.s"), asm).unwrap();
-    let bytes = assembly_image(dir.path(), "captured");
+    let bytes = assemble("captured", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let index = RangeCompiler::new(&a).unwrap();
     for (name, ..) in cases {
@@ -8551,7 +7028,6 @@ ret
 
 #[test]
 fn local_unwind_from_a_filter_landing_or_shared_loop_needs_a_proven_target() {
-    use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::write(
@@ -8564,16 +7040,12 @@ fn local_unwind_from_a_filter_landing_or_shared_loop_needs_a_proven_target() {
         Path::new("dlltool"),
         &["-d", "runtime.def", "-l", "runtime.a"],
     );
-    fs::write(
+    write_assembly(
         dir.join("resume.s"),
         r#"
 .text
 .globl landing_owner,loop_owner,filter,cleanup,again,returning,done
-.seh_proc landing_owner
-landing_owner:
-sub $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func landing_owner, 56, local=1
 mov %rsp,40(%rsp)
 movl $0,32(%rsp)
 protected:
@@ -8601,18 +7073,11 @@ ret
 .text
 .seh_endproc
 .p2align 4
-.seh_proc helper
-helper:
-.seh_endprologue
+seh_func helper, 0, local=1
 mov %ecx,%eax
-ret
-.seh_endproc
+seh_return
 .p2align 4
-.seh_proc loop_owner
-loop_owner:
-sub $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func loop_owner, 56, local=1
 mov %rsp,40(%rsp)
 movl $0,32(%rsp)
 jmp test_count
@@ -8647,12 +7112,10 @@ ret
 .seh_endproc
 .macro action name
 .p2align 4
-.seh_proc \name
-\name:
+seh_func \name, local=1
 .byte 0x40,0x55
 .seh_pushreg rbp
-sub $32,%rsp
-.seh_stackalloc 32
+seh_alloc 32
 .seh_endprologue
 .byte 0x48,0x8b,0xea
 .endm

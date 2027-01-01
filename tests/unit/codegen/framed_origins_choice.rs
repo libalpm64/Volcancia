@@ -1,4 +1,6 @@
 use super::*;
+use crate::fixtures::block;
+use crate::fixtures::unwind_code;
 
 #[test]
 fn input_origin_respects_partial_register_writes_and_selector() {
@@ -30,13 +32,7 @@ fn masked_pair_requires_owned_inputs_and_two_distinct_sinks() {
         saved: vec![5],
         frame_pointer: Some(-8),
         frame_offset: 0,
-        prologue: vec![Code {
-            end_offset: 13,
-            op: Operation::Save {
-                register: 3,
-                offset: 72,
-            },
-        }],
+        prologue: vec![unwind_code::save(13, 3, 72)],
     };
     let bytes = [
         0x8b, 0x45, 32, 0x48, 0x8d, 0x4d, 16, 0x48, 0xc1, 0xe0, 32, 0x48, 0x33, 0x45, 32, 0x48,
@@ -77,17 +73,9 @@ fn masked_pair_requires_owned_inputs_and_two_distinct_sinks() {
 #[test]
 fn choice_address_preserves_uncertainty_and_cannot_cross_saved_bytes() {
     let frame = Frame {
-        allocation: 48,
         saved: vec![3],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![Code {
-            end_offset: 10,
-            op: Operation::Save {
-                register: 6,
-                offset: 72,
-            },
-        }],
+        prologue: vec![unwind_code::save(10, 6, 72)],
+        ..crate::fixtures::frame(48)
     };
     assert_eq!(
         choice_address(&frame, -24, 1).unwrap(),
@@ -106,11 +94,8 @@ fn choice_address_preserves_uncertainty_and_cannot_cross_saved_bytes() {
 fn conditional_join_checks_every_origin() {
     use Origin::*;
     let frame = Frame {
-        allocation: 48,
         saved: vec![3],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(48)
     };
     let local = Stack(-24);
     assert_eq!(local.merge(Stack(-16), &frame, false), Mixed);
@@ -131,11 +116,8 @@ fn conditional_join_checks_every_origin() {
 #[test]
 fn paired_spill_comparisons_are_reads_only_on_external_bases() {
     let mut frame = Frame {
-        allocation: 48,
         saved: vec![5],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(48)
     };
     let check = |bytes: &[u8], frame: &Frame, origin| {
         let i = volcanica_x64::decode_typed(bytes, 0x1000).unwrap();
@@ -202,11 +184,9 @@ fn spill_summary_must_cover_implicit_frame_base_and_nonvolatile_aliases() {
 fn local_choices_keep_all_offsets_without_authorizing_a_store() {
     use Origin::*;
     let frame = Frame {
-        allocation: 96,
         saved: vec![5],
         frame_pointer: Some(-8),
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(96)
     };
     let range = Stack(-64).merge_local(Stack(-32), &frame);
     assert_eq!(range, LocalChoice(-64, -32));
@@ -227,19 +207,14 @@ fn local_choices_keep_all_offsets_without_authorizing_a_store() {
 fn carry_mask_selects_null_or_one_checked_pointer() {
     use Origin::*;
     let frame = Frame {
-        allocation: 96,
         saved: vec![5],
         frame_pointer: Some(-8),
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(96)
     };
     let check = |a: &[u8], b: &[u8], gap, origin| {
         let mut state = [Other; 16];
         state[1] = origin;
-        let loc = |bytes: &[u8], rva| cfg::Located {
-            rva,
-            instruction: volcanica_x64::decode_typed(bytes, rva).unwrap(),
-        };
+        let loc = |bytes: &[u8], rva| crate::fixtures::located(rva, bytes);
         masked_choice(&[loc(a, 0), loc(b, a.len() as u32 + gap)], &state, &frame)
     };
     let sbb = [0x48, 0x1b, 0xd2];
@@ -256,42 +231,16 @@ fn carry_mask_selects_null_or_one_checked_pointer() {
     assert_eq!(check(&[0x48, 0x1b, 0xd0], &and, 0, Stack(-40)), None);
 }
 
-fn block(start: u32, bytes: &[u8]) -> cfg::Block {
-    let mut pc = start;
-    let mut instructions = vec![];
-    while (pc - start) < bytes.len() as u32 {
-        let instruction = volcanica_x64::decode_typed(&bytes[(pc - start) as usize..], pc).unwrap();
-        let rva = pc;
-        pc += u32::from(instruction.len);
-        instructions.push(cfg::Located { rva, instruction });
-    }
-    cfg::Block {
-        begin_rva: start,
-        end_rva: pc,
-        instructions,
-        edges: vec![],
-    }
-}
 fn edge(from_rva: u32, kind: cfg::EdgeKind, to: u32) -> cfg::Edge {
-    cfg::Edge {
-        from_rva,
-        kind,
-        target_rva: Some(to.into()),
-        resolution: cfg::Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
-    }
+    crate::fixtures::edge(from_rva, kind, Some(to.into()), cfg::Resolution::Block)
 }
 
 #[test]
 fn local_cursor_requires_invariant_inputs_and_single_entry() {
     use cfg::EdgeKind;
     let frame = Frame {
-        allocation: 64,
         saved: vec![3],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(64)
     };
     let check = |count: u8, computed: bool, reset: bool, body: &[u8], bypass: bool| {
         // RBX starts at [RSP+32]. R12 counts down, R13 optionally holds R12-4.
@@ -338,18 +287,7 @@ fn local_cursor_requires_invariant_inputs_and_single_entry() {
         if bypass {
             exit.edges.push(edge(end, EdgeKind::Taken, latch.begin_rva));
         }
-        let g = cfg::Graph {
-            range: cfg::CodeRange {
-                begin_rva: pre.begin_rva,
-                end_rva: end + 1,
-                unwind_rva: None,
-            },
-            origin: cfg::Origin::Runtime,
-            blocks: vec![pre, head, latch, exit],
-            issues: vec![],
-            unvisited: vec![],
-            exception: None,
-        };
+        let g = crate::fixtures::graph(pre.begin_rva, end + 1, None, vec![pre, head, latch, exit]);
         let bodies = g
             .blocks
             .iter()
@@ -376,16 +314,10 @@ fn local_cursor_requires_invariant_inputs_and_single_entry() {
 #[test]
 fn local_repeat_needs_a_constant_contiguous_count_and_private_extent() {
     let frame = Frame {
-        allocation: 96,
         saved: vec![7],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(96)
     };
-    let decode = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: volcanica_x64::decode_typed(bytes, rva).unwrap(),
-    };
+    let decode = crate::fixtures::located;
     let mut code = [decode(32, &[0xb9, 64, 0, 0, 0]), decode(37, &[0xf3, 0xaa])];
     let mut state = [Origin::Other; 16];
     let mut spills = Spills::new();
@@ -425,17 +357,9 @@ fn local_repeat_needs_a_constant_contiguous_count_and_private_extent() {
 
 fn selector(bytes: &[u8], a: i32, b: Origin) -> Option<(usize, Origin)> {
     let frame = Frame {
-        allocation: 32,
         saved: vec![5],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![Code {
-            end_offset: 8,
-            op: Operation::Save {
-                register: 3,
-                offset: 56,
-            },
-        }],
+        prologue: vec![unwind_code::save(8, 3, 56)],
+        ..crate::fixtures::frame(32)
     };
     let mut state = [Origin::Other; 16];
     state[0] = Origin::Stack(a);
@@ -584,27 +508,13 @@ fn growth_path() -> cfg::Graph {
         ],
     ));
     blocks.push(block(0x1049, &[0xc3]));
-    cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x104a,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks,
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    }
+    crate::fixtures::graph(0x1000, 0x104a, None, blocks)
 }
 
 fn growth_offset(g: &cfg::Graph, origin: Origin, external: u32) -> Option<usize> {
     let frame = Frame {
-        allocation: 64,
         saved: vec![3],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(64)
     };
     let mut state = [Origin::Other; 16];
     state[2] = Origin::Stack(-40);
@@ -675,17 +585,8 @@ fn vector_bypass_keeps_the_whole_accumulator_observable() {
 #[test]
 fn vector_exit_requires_the_exact_unwind_save() {
     let frame = Frame {
-        allocation: 104,
-        saved: vec![],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![Code {
-            end_offset: 11,
-            op: Operation::SaveXmm {
-                register: 6,
-                offset: 80,
-            },
-        }],
+        prologue: vec![unwind_code::save_xmm(11, 6, 80)],
+        ..crate::fixtures::frame(104)
     };
     let bytes = [
         0x0f, 0x28, 0xc6, 0x0f, 0x28, 0x74, 0x24, 80, 0x48, 0x83, 0xc4, 104, 0xc3,
@@ -716,11 +617,8 @@ fn vector_exit_requires_the_exact_unwind_save() {
 fn cancelling_address_requires_a_matching_base_and_unclobbered_difference() {
     use Origin::*;
     let frame = Frame {
-        allocation: 64,
         saved: vec![3],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(64)
     };
     let decode = |bytes: &[u8]| volcanica_x64::decode_typed(bytes, 0).unwrap();
     let mut before = [Other; 16];
@@ -759,11 +657,8 @@ fn cancelling_address_requires_a_matching_base_and_unclobbered_difference() {
 fn increment_cursor_requires_zero_seed_and_no_counter_clobber() {
     use cfg::EdgeKind;
     let frame = Frame {
-        allocation: 64,
         saved: vec![7],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(64)
     };
     let check = |src, body: &[u8], limit| {
         let mut init = block(
@@ -793,18 +688,7 @@ fn increment_cursor_requires_zero_seed_and_no_counter_clobber() {
             edge(end - 2, EdgeKind::Taken, 10),
             edge(end - 2, EdgeKind::Fallthrough, end),
         ];
-        let g = cfg::Graph {
-            range: cfg::CodeRange {
-                begin_rva: 0,
-                end_rva: end + 1,
-                unwind_rva: None,
-            },
-            origin: cfg::Origin::Runtime,
-            issues: vec![],
-            unvisited: vec![],
-            exception: None,
-            blocks: vec![init, latch, block(end, &[0xc3])],
-        };
+        let g = crate::fixtures::graph(0, end + 1, None, vec![init, latch, block(end, &[0xc3])]);
         let bodies = g
             .blocks
             .iter()
@@ -825,10 +709,7 @@ fn increment_cursor_requires_zero_seed_and_no_counter_clobber() {
 
 #[test]
 fn shared_copy_requires_an_immediate_nonstack_destination() {
-    let loc = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: volcanica_x64::decode_typed(bytes, rva).unwrap(),
-    };
+    let loc = crate::fixtures::located;
     let mut state = [Origin::Other; 16];
     state[2] = Origin::Stack(40);
     let setup = loc(100, &[0x48, 0x89, 0xf1]);

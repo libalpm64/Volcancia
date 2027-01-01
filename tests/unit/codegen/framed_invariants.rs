@@ -1,4 +1,6 @@
 use super::*;
+use crate::fixtures::block;
+use crate::fixtures::unwind_code;
 use volcanica_x64::decode_typed;
 
 #[test]
@@ -99,39 +101,12 @@ fn working_base_after_home_needs_the_exact_pushed_register() {
             0x89, 0x54, 0x24, 0x10, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20,
         ],
     );
-    let g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: setup.begin_rva,
-            end_rva: setup.end_rva,
-            unwind_rva: Some(0x2000),
-        },
-        origin: cfg::Origin::Runtime,
-        blocks: vec![setup],
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    };
+    let g = crate::fixtures::graph(setup.begin_rva, setup.end_rva, Some(0x2000), vec![setup]);
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 12,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![
-            Code {
-                end_offset: 12,
-                op: Operation::Allocate { bytes: 32 },
-            },
-            Code {
-                end_offset: 5,
-                op: Operation::Push { register: 5 },
-            },
-        ],
+        codes: vec![unwind_code::allocate(12, 32), unwind_code::push(5, 5)],
         stack_bytes: 40,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     assert_eq!(
         homes::relocated_rbp(&g, &u).unwrap().frame_pointer,
@@ -141,43 +116,11 @@ fn working_base_after_home_needs_the_exact_pushed_register() {
     assert!(homes::relocated_rbp(&g, &u).is_none());
 }
 
-fn block(start: u32, bytes: &[u8]) -> cfg::Block {
-    let mut pc = start;
-    let mut instructions = Vec::new();
-    while let Some(rest) = bytes.get((pc - start) as usize..)
-        && !rest.is_empty()
-    {
-        let instruction = decode_typed(rest, pc).unwrap();
-        let rva = pc;
-        pc += u32::from(instruction.len);
-        instructions.push(cfg::Located { rva, instruction });
-    }
-    cfg::Block {
-        begin_rva: start,
-        end_rva: pc,
-        instructions,
-        edges: vec![],
-    }
-}
-
 #[test]
 fn checked_home_argument_needs_matching_call_edges() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 40,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(40);
     let mut setup = block(0, &[0x48, 0x8d, 0x4c, 0x24, 0x30, 0xe8, 0xf6, 0, 0, 0]);
-    let edge = |kind, resolution, to| cfg::Edge {
-        from_rva: 5,
-        kind,
-        resolution,
-        target_rva: Some(to),
-        target_owner_rva: None,
-        slot_rva: None,
-    };
+    let edge = |kind, resolution, to| crate::fixtures::edge(5, kind, Some(to), resolution);
     setup.edges = vec![
         edge(cfg::EdgeKind::Call, cfg::Resolution::OtherRange, 256),
         edge(cfg::EdgeKind::Continuation, cfg::Resolution::Block, 10),
@@ -277,13 +220,7 @@ fn checked_home_argument_needs_matching_call_edges() {
 
 #[test]
 fn paired_home_needs_the_exact_call_argument_on_every_arm() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 40,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(40);
     let target = |rva| ir::Target {
         rva,
         arguments: BTreeMap::new(),
@@ -392,13 +329,8 @@ fn paired_home_needs_the_exact_call_argument_on_every_arm() {
 // MOV ESI,start; loop: MOV EAX,[RSP+RSI+32]; ADD RSI,-8;
 // optional CMP RSI,sentinel; JNE loop; RET.
 fn descending(start: u8, sentinel: Option<u8>) -> Option<u64> {
-    let edge = |from_rva, kind, to: u32| cfg::Edge {
-        from_rva,
-        kind,
-        target_rva: Some(to.into()),
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
+    let edge = |from_rva, kind, to: u32| {
+        crate::fixtures::edge(from_rva, kind, Some(to.into()), Resolution::Block)
     };
     let mut head = block(0x1000, &[0xbe, start, 0, 0, 0]);
     head.edges.push(edge(0x1000, EdgeKind::Fallthrough, 0x1005));
@@ -412,18 +344,12 @@ fn descending(start: u8, sentinel: Option<u8>) -> Option<u64> {
     body.edges
         .push(edge(end - 2, EdgeKind::Taken, body.begin_rva));
     body.edges.push(edge(end - 2, EdgeKind::Fallthrough, end));
-    let g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: head.begin_rva,
-            end_rva: end + 1,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks: vec![head, body, block(end, &[0xc3])],
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    };
+    let g = crate::fixtures::graph(
+        head.begin_rva,
+        end + 1,
+        None,
+        vec![head, body, block(end, &[0xc3])],
+    );
     Bounds::default().at(&g, 0x1005)
 }
 
@@ -495,18 +421,7 @@ fn relocated_index_on_an_alternative_base_needs_reaching_bounds() {
     // AND ECX,7 followed by MOV EAX,[RSI+RCX*4].
     let run = |code: &[u8], pc| {
         let b = block(0, code);
-        let g = cfg::Graph {
-            range: cfg::CodeRange {
-                begin_rva: 0,
-                end_rva: b.end_rva,
-                unwind_rva: None,
-            },
-            origin: cfg::Origin::Runtime,
-            blocks: vec![b],
-            issues: vec![],
-            unvisited: vec![],
-            exception: None,
-        };
+        let g = crate::fixtures::graph(0, b.end_rva, None, vec![b]);
         Bounds::default().range(&g, pc, true)
     };
     assert_eq!(run(&[0x83, 0xe1, 7, 0x8b, 4, 0x8e], 3), Some((0, 7)));
@@ -530,14 +445,12 @@ fn countdown_keeps_body_and_exit_indexes_separate() {
         (EdgeKind::Taken, b.begin_rva),
         (EdgeKind::Fallthrough, b.end_rva),
     ] {
-        b.edges.push(cfg::Edge {
-            from_rva: b.end_rva - 2,
+        b.edges.push(crate::fixtures::edge(
+            b.end_rva - 2,
             kind,
-            target_rva: Some(pc.into()),
-            resolution: Resolution::Block,
-            target_owner_rva: None,
-            slot_rva: None,
-        });
+            Some(pc.into()),
+            Resolution::Block,
+        ));
     }
     let mut input = [None; 16];
     input[1] = Some(Span::one(3));
@@ -607,10 +520,7 @@ fn dword_load_bounds_exclude_partial_registers() {
 fn repeat_screen_accepts_only_trackable_frame_addresses() {
     let frame = Frame {
         saved: vec![7],
-        allocation: 64,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(64)
     };
     for (bytes, ok) in [
         (&[0x4c, 0x8d, 0x44, 0x24, 0x20][..], true), // lea r8,[rsp+32]
@@ -621,18 +531,7 @@ fn repeat_screen_accepts_only_trackable_frame_addresses() {
     ] {
         let code = [bytes, &[0xf3, 0xaa]].concat();
         let b = block(0, &code);
-        let g = cfg::Graph {
-            range: cfg::CodeRange {
-                begin_rva: 0,
-                end_rva: b.end_rva,
-                unwind_rva: None,
-            },
-            origin: cfg::Origin::Runtime,
-            blocks: vec![b],
-            issues: vec![],
-            unvisited: vec![],
-            exception: None,
-        };
+        let g = crate::fixtures::graph(0, b.end_rva, None, vec![b]);
         assert_eq!(repeat_frame(&g, &frame), ok, "{bytes:x?}");
     }
 }
@@ -644,13 +543,8 @@ fn spill_loop(
     clobber: &[u8],
     bypass: bool,
 ) -> (cfg::Graph, u32) {
-    let edge = |from_rva, kind, to: u32| cfg::Edge {
-        from_rva,
-        kind,
-        target_rva: Some(to.into()),
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
+    let edge = |from_rva, kind, to: u32| {
+        crate::fixtures::edge(from_rva, kind, Some(to.into()), Resolution::Block)
     };
     // Initialize a spilled dword, guard it with CMP and reload it with MOVSXD.
     let guard_len = if limit <= 127 { 7u8 } else { 10 };
@@ -697,18 +591,12 @@ fn spill_loop(
     ));
     body.edges
         .push(edge(end - 2, EdgeKind::Taken, guard.begin_rva));
-    let g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: head.begin_rva,
-            end_rva: end + 1,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks: vec![head, guard, body, block(end, &[0xc3])],
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    };
+    let g = crate::fixtures::graph(
+        head.begin_rva,
+        end + 1,
+        None,
+        vec![head, guard, body, block(end, &[0xc3])],
+    );
 
     (g, pc)
 }
@@ -843,14 +731,8 @@ fn dividend_schedule_requires_both_halves() {
 
 #[test]
 fn dividend_join_requires_zero_on_every_path() {
-    let edge = |pc, kind, to: u32| cfg::Edge {
-        from_rva: pc,
-        kind,
-        target_rva: Some(to.into()),
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
-    };
+    let edge =
+        |pc, kind, to: u32| crate::fixtures::edge(pc, kind, Some(to.into()), Resolution::Block);
     for (op, ok) in [
         ([0x29, 0xd2], true),
         ([0xb2, 0], false),
@@ -868,18 +750,12 @@ fn dividend_join_requires_zero_on_every_path() {
         right
             .edges
             .push(edge(0x1008, EdgeKind::Fallthrough, 0x100a));
-        let mut g = cfg::Graph {
-            range: cfg::CodeRange {
-                begin_rva: 0x1000,
-                end_rva: 0x100e,
-                unwind_rva: None,
-            },
-            origin: cfg::Origin::Runtime,
-            blocks: vec![first, left, right, block(0x100a, &[0x8b, 0xc3, 0xf7, 0xf1])],
-            issues: vec![],
-            unvisited: vec![],
-            exception: None,
-        };
+        let mut g = crate::fixtures::graph(
+            0x1000,
+            0x100e,
+            None,
+            vec![first, left, right, block(0x100a, &[0x8b, 0xc3, 0xf7, 0xf1])],
+        );
         assert_eq!(inherited_zero_high(&g, &g.blocks[3], 1), ok);
         for clobber in [&[0xfe, 0xc6][..], &[0xe8, 0, 0, 0, 0], &[0xf7, 0xe3]] {
             g.blocks[3] = block(0x100a, &[clobber, &[0xf7, 0xf1]].concat());
@@ -892,14 +768,8 @@ fn vector_loop(n: u8, stride: u8, body: &[u8]) -> cfg::Graph {
     // mov edx,count; lea r8d,[rdx + delta]; movups / add loop
     let mut setup = block(0x1000, &[0xba, n, 0, 0, 0, 0x44, 0x8d, 0x42, stride]);
     let head = setup.end_rva;
-    let edge = |pc, kind, to: u32| cfg::Edge {
-        from_rva: pc,
-        kind,
-        target_rva: Some(to.into()),
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
-    };
+    let edge =
+        |pc, kind, to: u32| crate::fixtures::edge(pc, kind, Some(to.into()), Resolution::Block);
     setup
         .edges
         .push(edge(head - 4, EdgeKind::Fallthrough, head));
@@ -918,18 +788,7 @@ fn vector_loop(n: u8, stride: u8, body: &[u8]) -> cfg::Graph {
         edge(end - 2, EdgeKind::Taken, head),
         edge(end - 2, EdgeKind::Fallthrough, end),
     ];
-    cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: end + 1,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks: vec![setup, b, block(end, &[0xc3])],
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    }
+    crate::fixtures::graph(0x1000, end + 1, None, vec![setup, b, block(end, &[0xc3])])
 }
 
 // movups xmm0,[rax]; add rax,r8; add rcx,r8; movups [rcx-16],xmm0
@@ -988,10 +847,7 @@ fn copy_span_checks_first_and_last_vector_and_preserves_gaps() {
     let plan = copy_loops(&g).unwrap()[&g.blocks[1].begin_rva];
     let frame = Frame {
         saved: vec![3],
-        allocation: 416,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(416)
     };
     assert_eq!(plan.span(&frame, 384), Some((0, 384)));
     assert_eq!(plan.span(&frame, 400), Some((16, 384)));
@@ -999,10 +855,7 @@ fn copy_span_checks_first_and_last_vector_and_preserves_gaps() {
         assert!(plan.span(&frame, bad).is_none());
     }
     for opcode in [0x10, 0x11] {
-        let loc = cfg::Located {
-            rva: 0x1000,
-            instruction: decode_typed(&[0x0f, opcode, 0x44, 0x24, 0x10], 0x1000).unwrap(),
-        };
+        let loc = crate::fixtures::located(0x1000, &[0x0f, opcode, 0x44, 0x24, 0x10]);
         let event = indexed::event(&frame, &loc, 0, 384).unwrap();
         assert_eq!(
             (event.bytes, event.read, event.write),
@@ -1013,13 +866,7 @@ fn copy_span_checks_first_and_last_vector_and_preserves_gaps() {
 
 #[test]
 fn checkpoint_home_import_requires_slot_and_live_address() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 40,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(40);
     let check = |middle: &[u8], known: bool, paired: bool| {
         let mut bytes = vec![0x48, 0x8d, 0x54, 0x24, 0x30]; // lea rdx,[rsp+48]
         bytes.extend_from_slice(middle);
@@ -1043,13 +890,7 @@ fn checkpoint_home_import_requires_slot_and_live_address() {
 
 #[test]
 fn checkpoint_home_needs_disjoint_words_on_every_path() {
-    let frame = Frame {
-        saved: vec![],
-        allocation: 40,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(40);
     let range = cfg::CodeRange {
         begin_rva: 0,
         end_rva: 21,
@@ -1149,13 +990,8 @@ fn checkpoint_home_needs_disjoint_words_on_every_path() {
 
 #[test]
 fn local_iteration_bounds_restart_and_merge_at_saturation() {
-    let edge = |from_rva, kind, to: u32| cfg::Edge {
-        from_rva,
-        kind,
-        target_rva: Some(to.into()),
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
+    let edge = |from_rva, kind, to: u32| {
+        crate::fixtures::edge(from_rva, kind, Some(to.into()), Resolution::Block)
     };
     let check = |limit: u8| {
         // Twelve iterations consume the global partitions. A separate
@@ -1179,18 +1015,12 @@ fn local_iteration_bounds_restart_and_merge_at_saturation() {
             edge(25, EdgeKind::Taken, 16),
             edge(25, EdgeKind::Fallthrough, 27),
         ];
-        let g = cfg::Graph {
-            range: cfg::CodeRange {
-                begin_rva: 0,
-                end_rva: 28,
-                unwind_rva: None,
-            },
-            origin: cfg::Origin::Runtime,
-            issues: vec![],
-            unvisited: vec![],
-            exception: None,
-            blocks: vec![init, first, setup, second, block(27, &[0xc3])],
-        };
+        let g = crate::fixtures::graph(
+            0,
+            28,
+            None,
+            vec![init, first, setup, second, block(27, &[0xc3])],
+        );
         assert_eq!(Bounds::new(false).local_iterations(&g, 16), None);
         let bounds = Bounds::new(true);
         assert_eq!(bounds.early_iterations(&g, 16), None);
@@ -1207,10 +1037,7 @@ fn local_iteration_bounds_restart_and_merge_at_saturation() {
 fn opaque_indexed_arrays_exclude_home_saves_and_definite_stores() {
     let frame = Frame {
         saved: vec![3],
-        allocation: 64,
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(64)
     };
     let load = decode_typed(&[0x8b, 0x4c, 0x94, 0x20], 0).unwrap();
     let store = decode_typed(&[0x89, 0x4c, 0x94, 0x20], 0).unwrap();
@@ -1359,27 +1186,19 @@ fn reverse_spill_bound(
         (EdgeKind::Taken, end),
         (EdgeKind::Fallthrough, body.begin_rva),
     ] {
-        guard.edges.push(cfg::Edge {
-            from_rva: guard.end_rva - 2,
+        guard.edges.push(crate::fixtures::edge(
+            guard.end_rva - 2,
             kind,
-            target_rva: Some(target.into()),
-            resolution: Resolution::Block,
-            target_owner_rva: None,
-            slot_rva: None,
-        });
+            Some(target.into()),
+            Resolution::Block,
+        ));
     }
-    let g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: guard.begin_rva,
-            end_rva: end + 1,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks: vec![guard, body, block(end, &[0xc3])],
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    };
+    let g = crate::fixtures::graph(
+        guard.begin_rva,
+        end + 1,
+        None,
+        vec![guard, body, block(end, &[0xc3])],
+    );
     Bounds::new(true).reloaded(&g, pc)
 }
 
@@ -1404,13 +1223,8 @@ fn reverse_index_requires_the_same_guarded_stack_word() {
 
 #[test]
 fn outer_index_and_addend_survive_an_inner_countdown() {
-    let edge = |from_rva, kind, to: u32| cfg::Edge {
-        from_rva,
-        kind,
-        target_rva: Some(to.into()),
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
+    let edge = |from_rva, kind, to: u32| {
+        crate::fixtures::edge(from_rva, kind, Some(to.into()), Resolution::Block)
     };
     let check = |seed, branch, limit| {
         // Independent R9 byte offset and EDX outer iteration counter.
@@ -1434,18 +1248,12 @@ fn outer_index_and_addend_survive_an_inner_countdown() {
             edge(31, EdgeKind::Taken, 5),
             edge(31, EdgeKind::Fallthrough, 33),
         ];
-        let g = cfg::Graph {
-            range: cfg::CodeRange {
-                begin_rva: 0,
-                end_rva: 34,
-                unwind_rva: None,
-            },
-            origin: cfg::Origin::Runtime,
-            issues: vec![],
-            unvisited: vec![],
-            exception: None,
-            blocks: vec![init, head, inner, latch, block(33, &[0xc3])],
-        };
+        let g = crate::fixtures::graph(
+            0,
+            34,
+            None,
+            vec![init, head, inner, latch, block(33, &[0xc3])],
+        );
         let bounds = Bounds::new(true);
         (
             bounds.outer_iterations(&g, 14),
@@ -1515,13 +1323,8 @@ fn checked_qword_index(
     before_load: &[u8],
     bypass: bool,
 ) -> Option<(u64, u64)> {
-    let edge = |from_rva, kind, to: u32| cfg::Edge {
-        from_rva,
-        kind,
-        target_rva: Some(to.into()),
-        resolution: Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
+    let edge = |from_rva, kind, to: u32| {
+        crate::fixtures::edge(from_rva, kind, Some(to.into()), Resolution::Block)
     };
     let mut entry = block(0, &[0x75, store.len() as u8]);
     let mut init = block(entry.end_rva, store);
@@ -1559,18 +1362,7 @@ fn checked_qword_index(
         blocks.push(entry);
     }
     blocks.extend([init, guard, skip, call, body]);
-    let g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: blocks[0].begin_rva,
-            end_rva: blocks.last()?.end_rva,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks,
-        issues: vec![],
-        unvisited: vec![],
-        exception: None,
-    };
+    let g = crate::fixtures::graph(blocks[0].begin_rva, blocks.last()?.end_rva, None, blocks);
     spills::guarded(&g, &BTreeMap::new())?.get(&pc).copied()
 }
 
@@ -1633,4 +1425,27 @@ fn qword_index_requires_full_width_and_preserves_high_bits() {
         checked_qword_index(&store, 0x72, 2, &[], false),
         Some((0x1_0000_0001, 0x1_0000_0001))
     );
+}
+
+#[test]
+fn widening_charges_only_changes_at_the_destination() {
+    let entry = |n| {
+        let mut regs = [None; 16];
+        regs[0] = Some(Span::one(n));
+        regs[1] = Some(Span::one(7));
+        Entry::new(regs)
+    };
+    let mut target = entry(0);
+    for n in 1..=256 {
+        assert!(target.merge(&entry(n)));
+        assert!(!target.merge(&entry(n)));
+    }
+    assert_eq!(target.revisions, 256);
+    assert_eq!(target.regs[0].unwrap().hi, 256);
+    assert!(target.merge(&entry(257)));
+    assert_eq!(target.regs[0], None);
+    assert_eq!(target.regs[1], Some(Span::one(7)));
+    let mut fresh = Entry::new(target.regs);
+    assert_eq!(fresh.revisions, 0);
+    assert!(!fresh.merge(&entry(258)));
 }

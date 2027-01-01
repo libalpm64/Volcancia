@@ -81,6 +81,39 @@ fn lock_order_preserves_both_forms_and_rejects_registers() {
 }
 
 #[test]
+fn immediate_shift_groups_and_vector_move_directions() {
+    for (opcode, names) in [
+        (0x71, ["", "", "psrlw", "", "psraw", "", "psllw", ""]),
+        (0x72, ["", "", "psrld", "", "psrad", "", "pslld", ""]),
+        (0x73, ["", "", "psrlq", "psrldq", "", "", "psllq", "pslldq"]),
+    ] {
+        for (field, name) in names.into_iter().enumerate() {
+            let bytes = [0x66, 0x0f, opcode, 0xc1 | (field as u8) << 3, 0xff];
+            let decoded = decode_typed(&bytes, 0);
+            if name.is_empty() {
+                assert!(decoded.is_err());
+            } else {
+                let i = decoded.unwrap();
+                assert_eq!(i.mnemonic, name);
+                assert_eq!(encode::encode(&i).is_err(), name == "pslldq");
+                assert_eq!(encode::selected(&i).unwrap().bytes, bytes);
+            }
+        }
+    }
+    for &(prefix, load, store, _, bits) in super::MOVES {
+        for (opcode, mem) in [(load, 1), (store, 0)] {
+            let mut bytes = vec![0x0f, opcode, 0x01];
+            if prefix != 0 {
+                bytes.insert(0, prefix);
+            }
+            let i = decode_typed(&bytes, 0).unwrap();
+            assert!(matches!(i.operands[mem], Operand::Memory { bits: b, .. } if b == bits));
+            assert_eq!(encode::encode(&i).unwrap().bytes, bytes);
+        }
+    }
+}
+
+#[test]
 fn selected_lane_forms_roundtrip() {
     for bytes in [
         &[0x66, 0x0f, 0x38, 0, 0xc1][..],

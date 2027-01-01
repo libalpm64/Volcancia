@@ -1,6 +1,6 @@
 //! Lower one formula result into ordinary typed SSA. The synthetic RVAs
 //! identify residual terms, never offsets in an input image.
-use super::{Binary, Expr, Formula, State, Type, Unary};
+use super::{Binary, Expr, Formula, Type, Unary};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -46,7 +46,7 @@ impl Formula {
         output: Option<&str>,
         bindings: &BTreeMap<String, serde_json::Value>,
     ) -> Result<Scalar> {
-        self.validate(bindings)?;
+        let mut state = self.state(bindings)?;
         let name = match output {
             Some(key) => key,
             None if self.columns.len() == 1 => self.columns.keys().next().unwrap(),
@@ -83,15 +83,8 @@ impl Formula {
             params.insert(loc, id);
             outputs.insert(loc, id);
         }
-        let mut state = State {
-            bindings,
-            nodes: &self.nodes,
-            cache: BTreeMap::new(),
-            terms: vec![],
-        };
         let root = state.visit(column, false, false)?;
-        let mut live = state.live(std::iter::once(&root));
-        live[root] = true; // Formula reports normally inline a literal output.
+        let live = state.live([root]);
         let mut definitions = vec![];
         let mut values = BTreeMap::new();
         let mut emit = |ty, rva, op| {

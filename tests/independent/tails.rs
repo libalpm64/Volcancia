@@ -121,31 +121,23 @@ fn tail_contracts_follow_chains_and_reject_unproved_exits() {
     let dir = tmp.path();
     let mut asm = String::from(".text\n");
     let mut exports = String::from("EXPORTS\n");
-    for (name, prologue, code) in [
-        ("six", "", "movq 48(%rsp),%rax\nret"),
-        ("forward", "", "jmp six"),
-        ("chain", "", "jmp forward"),
-        ("maybe", "", "testq %rcx,%rcx\njz 1f\njmp six\n1: ret"),
-        (
-            "bad_pop",
-            "pushq %rbx\n.seh_pushreg rbx",
-            "popq %rdi\njmp six",
-        ),
-        (
-            "bad_release",
-            "subq $40,%rsp\n.seh_stackalloc 40",
-            "addq $32,%rsp\njmp six",
-        ),
-        ("live_frame", "pushq %rbx\n.seh_pushreg rbx", "jmp six"),
-        ("alias", "", "movq %rax,8(%rsp,%rcx,8)\njmp six"),
-        ("clobber", "", "movq %rdx,(%rsp)\njmp six"),
-        ("indirect", "", "jmp *%rax"),
-        ("opaque", "", "jmp indirect"),
-        ("interior", "", "jmp six+5"),
-        ("conditional", "", "testq %rax,%rax\njnz six\nret"),
-        ("outside", "", "movq 136(%rsp),%rax\nret"),
-        ("too_wide", "", "jmp outside"),
-    ] {
+    for (name, prologue, code) in asm_cases! {
+        six => ("", "movq 48(%rsp),%rax\nret"),
+        forward => ("", "jmp six"),
+        chain => ("", "jmp forward"),
+        maybe => ("", "testq %rcx,%rcx\njz 1f\njmp six\n1: ret"),
+        bad_pop => ("pushq %rbx\n.seh_pushreg rbx", "popq %rdi\njmp six"),
+        bad_release => ("subq $40,%rsp\n.seh_stackalloc 40", "addq $32,%rsp\njmp six"),
+        live_frame => ("pushq %rbx\n.seh_pushreg rbx", "jmp six"),
+        alias => ("", "movq %rax,8(%rsp,%rcx,8)\njmp six"),
+        clobber => ("", "movq %rdx,(%rsp)\njmp six"),
+        indirect => ("", "jmp *%rax"),
+        opaque => ("", "jmp indirect"),
+        interior => ("", "jmp six+5"),
+        conditional => ("", "testq %rax,%rax\njnz six\nret"),
+        outside => ("", "movq 136(%rsp),%rax\nret"),
+        too_wide => ("", "jmp outside"),
+    } {
         writeln!(exports, "{name}").unwrap();
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\n{prologue}\n.seh_endprologue\n{code}\n.seh_endproc").unwrap();
     }
@@ -186,18 +178,13 @@ fn tail_contracts_follow_chains_and_reject_unproved_exits() {
 #[test]
 fn tail_index_guards_and_leaf_frames() {
     use volcanica::codegen::framed::{CompiledRange, RangeCompiler};
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(
         r#".text
 .globl inferred_sum
 inferred_sum:
 lea 7(%rcx),%rax
 ret
-.globl uses_sum
-.seh_proc uses_sum
-uses_sum:
-.seh_endprologue
+seh_func uses_sum, 0
 jmp inferred_sum
 .seh_endproc
 "#,
@@ -216,16 +203,11 @@ jmp inferred_sum
         writeln!(
             asm,
             r#"
-.globl root_{name}
-.seh_proc root_{name}
-root_{name}:
-.seh_endprologue
+seh_func root_{name}, 0
 jmp callee_{name}
 .seh_endproc
-.seh_proc callee_{name}
-callee_{name}:
-sub $72,%rsp
-.seh_stackalloc 72
+seh_func callee_{name}, local=1
+seh_alloc 72
 movapd %xmm6,48(%rsp)
 .seh_savexmm xmm6,48
 .seh_endprologue
@@ -234,14 +216,11 @@ shl $3,%rdx
 mov %rcx,16(%rsp,%rdx)
 1:
 movapd 48(%rsp),%xmm6
-add $72,%rsp
-ret
-.seh_endproc"#
+seh_return 72"#
         )
         .unwrap();
     }
-    fs::write(dir.join("bounds.s"), asm).unwrap();
-    let bytes = assembly_image(dir, "bounds");
+    let bytes = assemble("bounds", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compiler = RangeCompiler::new(&a).unwrap();
     let CompiledRange::Independent(leaf, _) = compiler.compile(entry(&a, "inferred_sum")).unwrap()
@@ -336,10 +315,8 @@ ret
     let index = RangeCompiler::new(&a).unwrap();
     let check =
         || {
-            let mut trace = Vec::new();
-            let result = index
-                .compile_traced(dest, |stage, e| trace.push((stage, format!("{e:#}"))))
-                .unwrap_or_else(|e| panic!("{e:#} {trace:?}"));
+            let (compiled, trace) = verification::traced(&index, dest);
+            let result = compiled.unwrap_or_else(|e| panic!("{e:#} {trace:?}"));
             let CompiledRange::Fixed(body) = result else {
                 panic!("expected fixed destination")
             };

@@ -151,7 +151,7 @@ pub(super) fn selected_return(
         [copy]
             if copy.instruction.mnemonic == "mov"
                 && copy.instruction.modifier.is_none()
-                && matches!(copy.instruction.operands.as_slice(), [Register {name:"rax",bits:64},from] if from == dst) =>
+                && matches!(copy.instruction.operands.as_slice(), [gpr::RAX, from] if from == dst) =>
             {}
         _ => return None,
     }
@@ -384,22 +384,6 @@ fn scalar_mix(
     {
         return None;
     }
-    let rax = Register {
-        name: "rax",
-        bits: 64,
-    };
-    let rcx = Register {
-        name: "rcx",
-        bits: 64,
-    };
-    let rbx = Register {
-        name: "rbx",
-        bits: 64,
-    };
-    let eax = Register {
-        name: "eax",
-        bits: 32,
-    };
     let plain = |l: &cfg::Located, op: &str, args: &[Operand]| {
         l.instruction.mnemonic == op && l.instruction.operands == args
     };
@@ -415,10 +399,10 @@ fn scalar_mix(
             frame.owns_local(at, end) || equivalence::paired_home(frame, at, end)
         })
     };
-    let sample = local(load, "mov", eax, 32)?;
+    let sample = local(load, "mov", gpr::EAX, 32)?;
     let literal = |l: &cfg::Located| {
         let [
-            d,
+            gpr::RCX,
             Immediate {
                 raw,
                 encoded_bits: 64,
@@ -428,24 +412,27 @@ fn scalar_mix(
         else {
             return None;
         };
-        (l.instruction.mnemonic == "mov" && *d == rcx).then_some(*raw)
+        (l.instruction.mnemonic == "mov").then_some(*raw)
     };
     if !owned(slot)
         || !owned(sample)
         || sample.abs_diff(slot) < 8
-        || local(address, "lea", rcx, 0)? != slot
+        || local(address, "lea", gpr::RCX, 0)? != slot
         || shift.instruction.mnemonic != "shl"
-        || !matches!(shift.instruction.operands.as_slice(),[d,Immediate{raw:32,..}] if *d==rax)
-        || local(high, "xor", rax, 64)? != sample
-        || local(low, "xor", rax, 64)? != slot
-        || !plain(mix, "xor", &[rax, rcx])
+        || !matches!(
+            shift.instruction.operands.as_slice(),
+            [gpr::RAX, Immediate { raw: 32, .. }]
+        )
+        || local(high, "xor", gpr::RAX, 64)? != sample
+        || local(low, "xor", gpr::RAX, 64)? != slot
+        || !plain(mix, "xor", &[gpr::RAX, gpr::RCX])
         || literal(mask)? != 0xffff_ffff_ffff
-        || !plain(apply, "and", &[rax, rcx])
+        || !plain(apply, "and", &[gpr::RAX, gpr::RCX])
         || literal(fallback)? > 0xffff_ffff_ffff
-        || !plain(compare, "cmp", &[rax, rbx])
-        || !plain(select, "cmove", &[rax, rcx])
+        || !plain(compare, "cmp", &[gpr::RAX, gpr::RBX])
+        || !plain(select, "cmove", &[gpr::RAX, gpr::RCX])
         || frame.home_restore(&restore.instruction) != Some(3)
-        || !plain(invert, "not", &[rax])
+        || !plain(invert, "not", &[gpr::RAX])
         || release.len() != 3
         || frame.saved.as_slice() != [5]
         || frame
@@ -460,10 +447,10 @@ fn scalar_mix(
         return None;
     }
     let sink = |l: &cfg::Located| {
-        let [base_mem!("rip", disp, 64), src] = l.instruction.operands.as_slice() else {
+        let [base_mem!("rip", disp, 64), gpr::RAX] = l.instruction.operands.as_slice() else {
             return None;
         };
-        if l.instruction.mnemonic != "mov" || *src != rax {
+        if l.instruction.mnemonic != "mov" {
             return None;
         }
         l.rva
@@ -561,10 +548,7 @@ fn private_fill_end(
     let i = &store.instruction;
     let width = i32::from(i.repeat_width()?);
     let [
-        Register {
-            name: "ecx",
-            bits: 32,
-        },
+        gpr::ECX,
         Operand::Immediate {
             raw,
             encoded_bits: 32,
@@ -1532,16 +1516,7 @@ fn transfer(
                 vectors.scalar_overwrite |= state[d] != Origin::Other;
                 Origin::Other
             }
-            (
-                "mov",
-                [
-                    _,
-                    Register {
-                        name: "rsp",
-                        bits: 64,
-                    },
-                ],
-            ) if bits == 64 => Origin::Stack(-frame.size()),
+            ("mov", [_, gpr::RSP]) if bits == 64 => Origin::Stack(-frame.size()),
             // The address, spill overlap and width checks above still apply.
             // Scalar conversion overwrites the full GPR (including a
             // zero-extended dword). It cannot preserve an old stack alias.
@@ -1723,10 +1698,9 @@ fn captured_byte_result(
     let mut observed = BTreeSet::new();
     while let Some(pc) = flow.pop() {
         let mut live = flow.state(pc);
-        let Ok(n) = g.blocks.binary_search_by_key(&pc, |b| b.begin_rva) else {
+        let Some(block) = g.block_at(pc) else {
             return BTreeSet::new();
         };
-        let block = &g.blocks[n];
         for loc in &block.instructions[bodies[&pc].clone()] {
             if live == Live::Overwritten {
                 break;
@@ -1744,17 +1718,13 @@ fn captured_byte_result(
                 live = Live::Overwritten;
                 continue;
             }
-            let al = Register {
-                name: "al",
-                bits: 8,
-            };
             let byte = match (i.mnemonic, i.operands.as_slice()) {
-                ("mov", [dst, src]) if *dst == al => {
+                ("mov", [gpr::AL, src]) => {
                     matches!(src, Operand::Immediate { .. })
                         || matches!(src,Register{bits:8,..} if reg(*src).is_some_and(|r|r!=0))
                 }
-                ("xor" | "sub", [dst, src]) => *dst == al && *src == al,
-                (name, [dst]) => *dst == al && name.starts_with("set"),
+                ("xor" | "sub", [gpr::AL, gpr::AL]) => true,
+                (name, [gpr::AL]) => name.starts_with("set"),
                 _ => false,
             };
             if byte {
@@ -2347,8 +2317,8 @@ fn output_proof(
                 else {
                     continue;
                 };
-                let pc = u32::try_from(edge.target_rva?).ok()?;
-                let test = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+                let pc = edge.target_u32()?;
+                let test = g.block_at(pc)?;
                 if pc == g.range.begin_rva
                     || g.edges()
                         .filter(|e| e.target_rva == Some(i64::from(pc)))
@@ -2396,14 +2366,7 @@ fn copy_consumer<'a>(code: &'a [cfg::Located], state: &State) -> Option<&'a Deco
         return None;
     };
     let i = &setup.instruction;
-    let [
-        Register {
-            name: "rcx",
-            bits: 64,
-        },
-        src @ Register { bits: 64, .. },
-    ] = i.operands.as_slice()
-    else {
+    let [gpr::RCX, src @ Register { bits: 64, .. }] = i.operands.as_slice() else {
         return None;
     };
     let r = reg(*src)?;
@@ -2522,11 +2485,7 @@ fn walk(
         ..Default::default()
     };
     while let Some(at) = flow.pop() {
-        let block = &g.blocks[g
-            .blocks
-            .binary_search_by_key(&at, |b| b.begin_rva)
-            .ok()
-            .context("missing stack block")?];
+        let block = g.block_at(at).context("missing stack block")?;
         let (mut state, mut spills, mut inputs, mut homes, lanes) = flow.state(at);
         vectors.lanes = lanes;
         vectors.cancelled = None;
@@ -2754,7 +2713,7 @@ fn walk(
                 && body.last().is_some_and(|l| {
                     l.rva.checked_add(u32::from(l.instruction.len)) == Some(edge.rva)
                 })
-                && let Ok(j) = g.blocks.binary_search_by_key(&edge.rva, |b| b.begin_rva)
+                && let Some(j) = g.block_index(edge.rva)
                 && let next = &g.blocks[j].instructions
                 && bodies[&edge.rva] == (0..next.len())
                 && let Some(call) = copy_consumer(next, &outgoing.0)
@@ -2779,7 +2738,10 @@ fn walk(
             ensure!(flow.get(edge.rva).1.len() <= 32, "spill join budget");
         }
     }
-    ensure!(flow.len() == g.blocks.len(), "unvisited stack provenance");
+    ensure!(
+        flow.reached_count() == g.blocks.len(),
+        "unvisited stack provenance"
+    );
     if let Some(replay) = vectors.buffers {
         ensure!(
             (vectors.pointer_load && frame.frame_pointer.is_some()) || !replay.disputed.is_empty(),
@@ -2859,21 +2821,7 @@ fn preserves_capture(i: &Decoded) -> bool {
     // can use the capture. The normal walk checks its effective address.
     i.modifier.is_none()
         && i.flow == Flow::Next
-        && matches!(
-            i.mnemonic,
-            "mov"
-                | "movaps"
-                | "movapd"
-                | "movsd"
-                | "movss"
-                | "xorps"
-                | "xorpd"
-                | "sub"
-                | "add"
-                | "test"
-                | "cmp"
-                | "nop"
-        )
+        && ops::Home::PreserveCapture.allows(i.mnemonic)
         && i.operands.iter().enumerate().all(|(n, op)| match op {
             Register { name, .. } => !matches!(*name, "rax" | "eax" | "ax" | "al" | "ah"),
             Memory {
@@ -2882,7 +2830,7 @@ fn preserves_capture(i: &Decoded) -> bool {
                 segment: None,
                 address_bits: 64,
                 ..
-            } => n == 0 && matches!(i.mnemonic, "mov" | "movaps" | "movapd" | "movss" | "movsd"),
+            } => n == 0 && ops::Home::CaptureStore.allows(i.mnemonic),
             Memory { base, index, .. } => ![base, index]
                 .iter()
                 .any(|r| matches!(r, Some("rax" | "eax"))),
@@ -2909,13 +2857,7 @@ fn vector_exit(code: &[cfg::Located], frame: &Frame) -> bool {
         && release.mnemonic == "add"
         && matches!(
             release.operands.as_slice(),
-            [
-                Register {
-                    name: "rsp",
-                    bits: 64
-                },
-                Operand::Immediate { .. }
-            ]
+            [gpr::RSP, Operand::Immediate { .. }]
         )
         && ret.mnemonic == "ret"
         && ret.operands.is_empty()

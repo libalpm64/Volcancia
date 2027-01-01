@@ -11,10 +11,7 @@ fn frame() -> Frame {
 }
 #[test]
 fn relocated_immediate_bits_retain_the_entire_word_footprint() {
-    let at = |code: &[u8]| cfg::Located {
-        rva: 0x1000,
-        instruction: volcanica_x64::decode_typed(code, 0x1000).unwrap(),
-    };
+    let at = |code: &[u8]| crate::fixtures::located(0x1000, code);
     for m in [0x24, 0x2c, 0x34, 0x3c] {
         let op = at(&[0x0f, 0xba, m, 0x24, 31]);
         assert!(fixed_access(&frame(), &op, 4).is_err());
@@ -40,10 +37,7 @@ fn locked_stack_zero_or_preserves_exact_width() {
         (&[0xf0, 0x83, 0x0c, 0x24, 0][..], 4),
         (&[0xf0, 0x48, 0x83, 0x0c, 0x24, 0][..], 8),
     ] {
-        let loc = cfg::Located {
-            rva: 0,
-            instruction: volcanica_x64::decode_typed(code, 0).unwrap(),
-        };
+        let loc = crate::fixtures::located(0, code);
         assert!(identity_barrier(&loc.instruction));
         let op = fixed_access(&frame(), &loc, 4).unwrap().unwrap();
         assert!(op.read && op.write && !op.preserves_bytes);
@@ -57,10 +51,7 @@ fn locked_stack_zero_or_preserves_exact_width() {
 }
 #[test]
 fn stack_mix_is_a_full_width_source_only() {
-    let at = |bytes: &[u8]| cfg::Located {
-        rva: 0,
-        instruction: volcanica_x64::decode_typed(bytes, 0).unwrap(),
-    };
+    let at = |bytes: &[u8]| crate::fixtures::located(0, bytes);
     let read = at(&[0x48, 0x31, 0xe0]); // xor rax,rsp
     assert!(fixed_access(&frame(), &read, 4).unwrap().is_none());
     assert!(access(&frame(), &read, 4, true, true).unwrap().is_none());
@@ -118,15 +109,9 @@ fn diamond() -> Function {
     }
 }
 
-#[test]
-fn locked_register_or_requires_zero_on_every_incoming_path() {
-    let mut f = diamond();
-    let loc = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: volcanica_x64::decode_typed(bytes, 0).unwrap(),
-    };
-    let mut g = cfg::Graph {
-        range: f.range,
+fn diamond_blocks(range: cfg::CodeRange) -> cfg::Graph {
+    cfg::Graph {
+        range,
         origin: cfg::Origin::Runtime,
         exception: None,
         issues: vec![],
@@ -139,7 +124,17 @@ fn locked_register_or_requires_zero_on_every_incoming_path() {
                 edges: vec![],
             })
             .collect(),
+    }
+}
+
+#[test]
+fn locked_register_or_requires_zero_on_every_incoming_path() {
+    let mut f = diamond();
+    let loc = |rva, bytes: &[u8]| cfg::Located {
+        rva,
+        instruction: volcanica_x64::decode_typed(bytes, 0).unwrap(),
     };
+    let mut g = diamond_blocks(f.range);
     g.blocks[0].instructions.push(loc(0, &[0x31, 0xdb])); // xor ebx,ebx
     g.blocks[1].instructions.push(loc(1, &[0xe8, 0, 0, 0, 0]));
     g.blocks[3]
@@ -169,25 +164,8 @@ fn locked_register_or_requires_zero_on_every_incoming_path() {
 #[test]
 fn home_and_needs_a_zero_source_on_every_path() {
     let mut f = diamond();
-    let loc = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: volcanica_x64::decode_typed(bytes, rva).unwrap(),
-    };
-    let mut g = cfg::Graph {
-        range: f.range,
-        origin: cfg::Origin::Runtime,
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-        blocks: (0..4)
-            .map(|pc| cfg::Block {
-                begin_rva: pc,
-                end_rva: pc + 1,
-                instructions: vec![],
-                edges: vec![],
-            })
-            .collect(),
-    };
+    let loc = crate::fixtures::located;
+    let mut g = diamond_blocks(f.range);
     g.blocks[0].instructions.push(loc(0, &[0x31, 0xdb]));
     g.blocks[1].instructions.push(loc(1, &[0xe8, 0, 0, 0, 0]));
     for opcode in [
@@ -256,10 +234,7 @@ fn protect_saves_return_address_and_argument_bounds() {
         (80, true),
         (81, false),
     ] {
-        let load = cfg::Located {
-            rva: 0,
-            instruction: volcanica_x64::decode_typed(&[0x48, 0x8b, 0x44, 0x24, offset], 0).unwrap(),
-        };
+        let load = crate::fixtures::located(0, &[0x48, 0x8b, 0x44, 0x24, offset]);
         assert_eq!(
             access(&frame(), &load, 5, false, false).is_ok(),
             valid,
@@ -270,10 +245,7 @@ fn protect_saves_return_address_and_argument_bounds() {
 
 #[test]
 fn identity_barrier_flags_survive_simd_and_partial_overwrites() {
-    let loc = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: volcanica_x64::decode_typed(bytes, rva).unwrap(),
-    };
+    let loc = crate::fixtures::located;
     let mut g = cfg::Graph {
         range: diamond().range,
         origin: cfg::Origin::Runtime,

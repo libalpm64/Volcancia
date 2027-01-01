@@ -89,6 +89,11 @@ pub(super) fn lift_relocated(g: &cfg::Graph) -> Result<Function> {
     ir::lift_processor_leaf(g)
 }
 
+fn immediate_rsp_adjustment(i: &Decoded) -> bool {
+    matches!(i.mnemonic, "add" | "sub")
+        && matches!(i.operands.as_slice(), [gpr::RSP, Operand::Immediate { .. }])
+}
+
 fn query_instruction(i: &Decoded, frame_base: bool) -> bool {
     if homes::copies_stack_base(i) {
         return frame_base;
@@ -119,19 +124,7 @@ fn query_instruction(i: &Decoded, frame_base: bool) -> bool {
             Operand::Register {
                 name: "rsp" | "esp" | "sp" | "spl",
                 ..
-            } => {
-                matches!(i.mnemonic, "add" | "sub")
-                    && matches!(
-                        i.operands.as_slice(),
-                        [
-                            Operand::Register {
-                                name: "rsp",
-                                bits: 64
-                            },
-                            Operand::Immediate { .. }
-                        ]
-                    )
-            }
+            } => immediate_rsp_adjustment(i),
             _ => true,
         })
 }
@@ -143,19 +136,7 @@ fn external_repeat_frame(i: &Decoded) -> bool {
         Operand::Register {
             name: "rsp" | "esp" | "sp" | "spl",
             ..
-        } => {
-            matches!(i.mnemonic, "add" | "sub")
-                && matches!(
-                    i.operands.as_slice(),
-                    [
-                        Operand::Register {
-                            name: "rsp",
-                            bits: 64
-                        },
-                        Operand::Immediate { .. }
-                    ]
-                )
-        }
+        } => immediate_rsp_adjustment(i),
         Operand::Memory { base, index, .. } if i.mnemonic == "lea" => ![base, index]
             .into_iter()
             .any(|r| matches!(r, Some("rsp" | "esp"))),
@@ -230,16 +211,7 @@ fn repeat_frame(g: &cfg::Graph, frame: &Frame) -> bool {
             if frame.frame_pointer.is_some() {
                 if n < prefix
                     && matches!(i.mnemonic, "mov" | "lea")
-                    && matches!(
-                        i.operands.as_slice(),
-                        [
-                            Operand::Register {
-                                name: "rbp",
-                                bits: 64
-                            },
-                            _
-                        ]
-                    )
+                    && matches!(i.operands.as_slice(), [gpr::RBP, _])
                 {
                     continue;
                 }
@@ -314,20 +286,7 @@ fn access(frame: &Frame, loc: &cfg::Located, argc: u8, slot_proof: bool) -> Resu
         if i.modifier == Some("lock")
             && !stack
             && matches!(i.operands.first(), Some(Operand::Memory { .. }))
-            && (i.locked_bit_update()
-                || matches!(
-                    i.mnemonic,
-                    "cmpxchg"
-                        | "xadd"
-                        | "add"
-                        | "sub"
-                        | "or"
-                        | "xor"
-                        | "and"
-                        | "inc"
-                        | "dec"
-                        | "xchg"
-                ))
+            && (i.locked_bit_update() || ops::Proof::Locked.allows(i.mnemonic))
         {
             if matches!(i.mnemonic, "xadd" | "xchg")
                 && let Some(reg) = i.operands.get(1).and_then(|r| reg_num(*r))
@@ -378,13 +337,7 @@ fn checked_call_slot(
     let mut view = loc.clone();
     view.instruction.flow = Flow::Next;
     view.instruction.mnemonic = "mov";
-    view.instruction.operands.insert(
-        0,
-        Operand::Register {
-            name: "rax",
-            bits: 64,
-        },
-    );
+    view.instruction.operands.insert(0, gpr::RAX);
     let op = access(frame, &view, argc, false)?.context("missing call slot read")?;
     ensure!(
         op.read
@@ -426,17 +379,9 @@ fn inherited_zero_high(g: &cfg::Graph, block: &cfg::Block, n: usize) -> bool {
     {
         return false;
     }
-    let mut incoming = BTreeMap::<_, Vec<_>>::new();
-    for b in &g.blocks {
-        for e in &b.edges {
-            if e.resolution == Resolution::Block && e.kind != EdgeKind::Call {
-                let Some(target) = e.target_rva.and_then(|x| u32::try_from(x).ok()) else {
-                    return false;
-                };
-                incoming.entry(target).or_default().push(b);
-            }
-        }
-    }
+    let Some(incoming) = g.local_predecessors() else {
+        return false;
+    };
     let mut todo = vec![(block, n)];
     let mut seen = BTreeSet::new();
     let mut producer = false;
@@ -577,77 +522,19 @@ fn bounded_access(
             let loc = &b.instructions[n];
             let i = &loc.instruction;
             let scalar = indexed::scalar_read(i);
-            if i.modifier.is_some()
-                || !(scalar
-                    || matches!(
-                        i.mnemonic,
-                        "mov"
-                            | "movzx"
-                            | "movsx"
-                            | "movsxd"
-                            | "cmp"
-                            | "test"
-                            | "and"
-                            | "or"
-                            | "xor"
-                            | "add"
-                            | "sub"
-                            | "inc"
-                            | "dec"
-                    )
-                    || slots::caller_vector_move(i.mnemonic))
+            if !(scalar
+                || matches!(i.mnemonic, "inc" | "dec")
+                || slots::indexed_operation(i.mnemonic))
             {
                 return None;
             }
-            let Operand::Memory {
-                base: Some(base @ ("rsp" | "rbp")),
-                index: Some(_),
-                address_bits: 64,
-                segment: None,
+            let slots::IndexedAddress {
+                rsp_offset,
                 bits,
                 scale,
-                displacement,
                 ..
-            } = slots::memory_operand(i)?
-            else {
-                return None;
-            };
-            let rsp_offset = match base {
-                "rsp" => displacement,
-                "rbp" => frame
-                    .frame_pointer?
-                    .checked_add(frame.size())?
-                    .checked_add(displacement)?,
-                _ => return None,
-            };
-            let direct = bounds.range(g, loc.rva, relocated);
-            let (lo, hi) =
-                if relocated && direct.is_none_or(|(_, hi)| hi > u64::from(frame.usable())) {
-                    let reload = bounds.reloaded(g, loc.rva);
-                    if reload.is_none_or(|(_, hi)| hi > u64::from(frame.usable())) {
-                        let early = bounds.early_iterations(g, loc.rva);
-                        if early.is_none_or(|(_, hi)| hi > u64::from(frame.usable())) {
-                            let previous = bounds
-                                .local_iterations(g, loc.rva)
-                                .or(early)
-                                .or(reload)
-                                .or(direct);
-                            if previous.is_none_or(|(_, hi)| hi > u64::from(frame.usable())) {
-                                bounds
-                                    .guarded(compiler.image_analyzer(), g, loc.rva)
-                                    .or(previous)?
-                            } else {
-                                previous?
-                            }
-                        } else {
-                            early?
-                        }
-                    } else {
-                        reload?
-                    }
-                } else {
-                    direct?
-                };
+            } = slots::indexed_address(frame, i)?;
+            let (lo, hi) = bounds.access_range(compiler, g, loc.rva, relocated, frame.usable())?;
             // A negative displacement can still address private bytes.
             // The ordinary path must prove the full normalized interval.
             if scalar || (!relocated && rsp_offset < 0) {
@@ -775,11 +662,7 @@ pub(super) fn verified_breakpoint(
     // An interior trap is terminal. Its following instruction must already
     // be a distinct verified leader, never an inferred fallthrough.
     if b.end_rva < g.range.end_rva {
-        return g
-            .blocks
-            .binary_search_by_key(&b.end_rva, |next| next.begin_rva)
-            .is_ok()
-            && f.blocks.contains_key(&b.end_rva);
+        return g.block_index(b.end_rva).is_some() && f.blocks.contains_key(&b.end_rva);
     }
     if b.end_rva != g.range.end_rva || pc != b.begin_rva {
         return false;
@@ -1032,18 +915,7 @@ pub(super) fn verify(
         && g.edges().all(|e| e.resolution == Resolution::Block)
         && g.instructions().all(|loc| {
             let i = &loc.instruction;
-            i.flow != Flow::Call
-                && (slots::identity_barrier(i)
-                    || i.operands.iter().all(|op| match op {
-                        Operand::Register {
-                            name: "rsp" | "esp" | "sp" | "spl",
-                            ..
-                        } => false,
-                        Operand::Memory { base, index, .. } => ![base, index]
-                            .into_iter()
-                            .any(|r| matches!(r, Some("rsp" | "esp"))),
-                        _ => true,
-                    }))
+            i.flow != Flow::Call && (slots::identity_barrier(i) || !slots::references_rsp(i))
         });
     // A SIB component or an exchange base can be a copy of RSP even
     // in a leaf without home saves. Require provenance for these forms.
@@ -2398,7 +2270,7 @@ fn scalar_overwrite(g: &cfg::Graph, frame: &Frame, block: u32, op: &Access) -> b
     if !op.write || g.exception.is_some() {
         return false;
     }
-    let Ok(n) = g.blocks.binary_search_by_key(&block, |b| b.begin_rva) else {
+    let Some(n) = g.block_index(block) else {
         return false;
     };
     let code = &g.blocks[n].instructions;
@@ -2581,7 +2453,7 @@ fn indirect_reads(
             }
             if op.write && matches!(op.bytes, 1 | 2 | 4) && start % 8 == 0 && g.exception.is_none()
             {
-                let b = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+                let b = g.block_at(pc)?;
                 let i = &b.instructions[b
                     .instructions
                     .binary_search_by_key(&op.source_rva, |l| l.rva)
@@ -2688,7 +2560,7 @@ fn indirect_reads(
                 flow.send(edge.rva, &(read, full));
             }
         }
-        if flow.len() != events.len() || !events.keys().all(|pc| flow.reached(*pc)) {
+        if flow.reached_count() != events.len() || !events.keys().all(|pc| flow.reached(*pc)) {
             return None;
         }
     }
@@ -2735,7 +2607,8 @@ fn incoming_reads(
             flow.send(e.rva, &written);
         }
     }
-    (flow.len() == events.len() && events.keys().all(|pc| flow.reached(*pc))).then_some(need)
+    (flow.reached_count() == events.len() && events.keys().all(|pc| flow.reached(*pc)))
+        .then_some(need)
 }
 
 #[cfg(test)]

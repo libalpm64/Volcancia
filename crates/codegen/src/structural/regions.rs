@@ -766,11 +766,7 @@ impl Image<'_, '_> {
             let mut leaders = roots.clone();
             for b in &graph.blocks {
                 if proofs.contains_key(&b.begin_rva) {
-                    leaders.extend(
-                        b.edges
-                            .iter()
-                            .filter_map(|e| u32::try_from(e.target_rva?).ok()),
-                    );
+                    leaders.extend(b.edges.iter().filter_map(|e| e.target_u32()));
                 }
             }
             let mut sites = Vec::new();

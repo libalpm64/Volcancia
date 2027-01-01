@@ -323,14 +323,12 @@ impl Query<'_, '_> {
                     Source::Slice(source, start)
                 }
                 Op::Insert { base, part, offset } => {
-                    let top = offset + ix.ty(part)?.bits();
-                    if start >= offset && end <= top {
-                        Source::Slice(part, start - offset)
-                    } else if end <= offset || start >= top {
-                        Source::Slice(base, start)
-                    } else {
+                    let Some((v, at)) =
+                        crate::ir::inserted_slice(base, part, offset, ix.ty(part)?, start..end)
+                    else {
                         break;
-                    }
+                    };
+                    Source::Slice(v, at)
                 }
                 Op::Not { source } if transforms => {
                     term.append(Xor(self.mask), self.mask)?;

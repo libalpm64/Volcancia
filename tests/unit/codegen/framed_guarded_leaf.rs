@@ -1,47 +1,18 @@
 use super::*;
+use crate::fixtures::unwind_code;
 #[test]
 fn guarded_leaf_keeps_only_recorded_shadow_accesses() {
     let mut pc = 0x1000u32;
-    let mut block = |mut bytes: &[u8], edges: &[(EdgeKind, i64)]| {
-        let begin_rva = pc;
-        let mut instructions = vec![];
-        while !bytes.is_empty() {
-            let instruction = volcanica_x64::decode_typed(bytes, pc).unwrap();
-            let rva = pc;
-            pc += u32::from(instruction.len);
-            bytes = &bytes[instruction.len as usize..];
-            instructions.push(cfg::Located { rva, instruction });
-        }
-        let from_rva = instructions.last().unwrap().rva;
-        let edges = edges
-            .iter()
-            .map(|&(kind, target)| cfg::Edge {
-                kind,
-                from_rva,
-                target_rva: Some(target),
-                resolution: Resolution::Block,
-                target_owner_rva: None,
-                slot_rva: None,
-            })
-            .collect();
-        cfg::Block {
-            begin_rva,
-            end_rva: pc,
-            instructions,
-            edges,
-        }
+    let mut block = |bytes: &[u8], edges: &[(EdgeKind, u32)]| {
+        let b = crate::fixtures::local_block(pc, bytes, edges);
+        pc = b.end_rva;
+        b
     };
-    let mut g = cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x1012,
-            unwind_rva: Some(0x2000),
-        },
-        origin: cfg::Origin::Runtime,
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-        blocks: vec![
+    let mut g = crate::fixtures::graph(
+        0x1000,
+        0x1012,
+        Some(0x2000),
+        vec![
             block(
                 &[0x85, 0xc0, 0x74, 13],
                 &[(EdgeKind::Taken, 0x1011), (EdgeKind::Fallthrough, 0x1004)],
@@ -54,25 +25,11 @@ fn guarded_leaf_keeps_only_recorded_shadow_accesses() {
             ),
             block(&[0xc3], &[]),
         ],
-    };
+    );
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 9,
-        frame_register: None,
-        frame_offset: 0,
-        stack_bytes: 0,
-        codes: vec![Code {
-            end_offset: 9,
-            op: Operation::Save {
-                register: 3,
-                offset: 8,
-            },
-        }],
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        codes: vec![unwind_code::save(9, 3, 8)],
+        ..crate::fixtures::unwind()
     };
     assert_eq!(guarded_home_leaf(&g, &u), Some(32));
     u.codes[0].end_offset = 8;

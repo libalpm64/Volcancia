@@ -74,21 +74,9 @@ fn epilogue(
         .context("indirect GS comparison")?;
     ensure!(
         load.instruction.mnemonic == "mov"
-            && matches!(load.instruction.operands.as_slice(),[Register{name:"rcx",bits:64},base_mem!("rbp",at,64)] if i64::from(*at)+i64::from(frame.frame_offset)==i64::from(c.slot))
+            && matches!(load.instruction.operands.as_slice(),[gpr::RCX,base_mem!("rbp",at,64)] if i64::from(*at)+i64::from(frame.frame_offset)==i64::from(c.slot))
             && mix.instruction.mnemonic == "xor"
-            && matches!(
-                mix.instruction.operands.as_slice(),
-                [
-                    Register {
-                        name: "rcx",
-                        bits: 64
-                    },
-                    Register {
-                        name: "rbp",
-                        bits: 64
-                    }
-                ]
-            )
+            && matches!(mix.instruction.operands.as_slice(), [gpr::RCX, gpr::RBP])
             && call.instruction.flow == Flow::Call
             && a.checked_cookie_slot(u32::try_from(target)?)? == c.cookie_rva
             && [load, mix, call]
@@ -117,7 +105,7 @@ fn buffer_base(
     saved: &BTreeSet<u8>,
     targets: &BTreeSet<i64>,
 ) -> Option<u32> {
-    let n = g.blocks.binary_search_by_key(&site, |b| b.begin_rva).ok()?;
+    let n = g.block_index(site)?;
     let b = &g.blocks[n];
     let (_, mut rest) = b.instructions.split_first()?;
     if let [zero, tail @ ..] = rest
@@ -170,10 +158,6 @@ fn inline_buffer(
     bias: i32,
     saved: &BTreeSet<u8>,
 ) -> Option<(u32, u32)> {
-    let eax = Register {
-        name: "eax",
-        bits: 32,
-    };
     for block in &g.blocks {
         for w in block.instructions.windows(4) {
             if w[0].rva < start
@@ -189,10 +173,7 @@ fn inline_buffer(
                 &w[3].instruction,
             );
             let [
-                Register {
-                    name: "rsp",
-                    bits: 64,
-                },
+                gpr::RSP,
                 Immediate {
                     raw, encoded_bits, ..
                 },
@@ -206,7 +187,10 @@ fn inline_buffer(
                 continue;
             };
             if before.mnemonic == "mov"
-                && matches!(before.operands.as_slice(),[r,base_mem!("rsp",0,32)] if *r==eax)
+                && matches!(
+                    before.operands.as_slice(),
+                    [gpr::EAX, base_mem!("rsp", 0, 32)]
+                )
                 && sub.mnemonic == "sub"
                 && matches!((encoded_bits, raw), (8, 16..=127) | (32, 16..=4096))
                 && raw.is_multiple_of(16)
@@ -214,7 +198,7 @@ fn inline_buffer(
                 && *off == bias
                 && reg_num(*dst).is_some_and(|r| r != 5 && saved.contains(&r))
                 && after.mnemonic == "mov"
-                && matches!(after.operands.as_slice(), [r,base_mem!(p,0,32)] if *r==eax && p==name)
+                && matches!(after.operands.as_slice(), [gpr::EAX,base_mem!(p,0,32)] if p==name)
                 && !g.edges().any(|e| {
                     e.from_rva >= w[1].rva
                         && e.resolution == cfg::Resolution::Block
@@ -292,26 +276,7 @@ pub(super) fn prove(
                     && i.flow == Flow::Next
                     && (i.mnemonic.starts_with("cmov")
                         || matches!(i.mnemonic, "not" | "setne" | "nop" | "shl")))
-                || matches!(
-                    i.mnemonic,
-                    "mov"
-                        | "lea"
-                        | "movsxd"
-                        | "movzx"
-                        | "cmp"
-                        | "test"
-                        | "add"
-                        | "and"
-                        | "sub"
-                        | "xor"
-                        | "inc"
-                        | "neg"
-                        | "sbb"
-                        | "sete"
-                        | "or"
-                        | "dec"
-                        | "cdqe"
-                ),
+                || ops::Proof::Dynamic.allows(i.mnemonic),
             "unverified dynamic effect {}",
             i.mnemonic
         );

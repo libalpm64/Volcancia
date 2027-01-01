@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixtures::unwind_code;
 use volcanica_x64::decode_typed;
 
 fn setup_blocks(blocks: &[&[u8]]) -> cfg::Graph {
@@ -6,36 +7,12 @@ fn setup_blocks(blocks: &[&[u8]]) -> cfg::Graph {
     let blocks = blocks
         .iter()
         .map(|bytes| {
-            let begin_rva = pc;
-            let mut bytes = *bytes;
-            let mut instructions = Vec::new();
-            while !bytes.is_empty() {
-                let instruction = decode_typed(bytes, pc).unwrap();
-                let rva = pc;
-                pc += u32::from(instruction.len);
-                bytes = &bytes[usize::from(instruction.len)..];
-                instructions.push(cfg::Located { rva, instruction });
-            }
-            cfg::Block {
-                begin_rva,
-                end_rva: pc,
-                instructions,
-                edges: vec![],
-            }
+            let b = crate::fixtures::block(pc, bytes);
+            pc = b.end_rva;
+            b
         })
         .collect();
-    cfg::Graph {
-        origin: cfg::Origin::Runtime,
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: pc,
-            unwind_rva: Some(0x2000),
-        },
-        blocks,
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-    }
+    crate::fixtures::graph(0x1000, pc, Some(0x2000), blocks)
 }
 
 #[test]
@@ -55,23 +32,11 @@ fn native_dispatch_argument_prefix_is_tied_to_the_v2_stack_record() {
             size: 6,
         }],
         prologue_size: 16,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![
-            Code {
-                end_offset: 16,
-                op: Operation::Allocate { bytes: 32 },
-            },
-            Code {
-                end_offset: 12,
-                op: Operation::Push { register: 3 },
-            },
-        ],
+        codes: vec![unwind_code::allocate(16, 32), unwind_code::push(12, 3)],
         stack_bytes: 40,
         exception_handler: true,
-        termination_handler: false,
         handler_rva: Some(0x3000),
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     assert!(v2_dispatch_prefix(&g, &u).is_some());
     let mut wrong_home = code;
@@ -96,20 +61,12 @@ fn cleanup_trailer_must_exactly_fill_the_declared_prologue() {
     let g = setup_blocks(&[&code]);
     let f = Frame::decode(g.instructions().map(|l| &l.instruction), 1).unwrap();
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 13,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![Code {
-            end_offset: 4,
-            op: Operation::Allocate { bytes: 56 },
-        }],
+        codes: vec![unwind_code::allocate(4, 56)],
         stack_bytes: 56,
-        exception_handler: false,
         termination_handler: true,
         handler_rva: Some(0x3000),
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     assert!(f.check_fixed_record(&u, Some(0x3000)).is_err());
     assert!(cleanup_trailer(&g, &f, &u, 40, 0x3000).is_ok());
@@ -154,40 +111,15 @@ fn nonvolatile_save_can_precede_a_disjoint_scalar_home() {
     ];
     let g = setup_blocks(&[&code]);
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 24,
-        frame_register: None,
-        frame_offset: 0,
         codes: vec![
-            Code {
-                end_offset: 24,
-                op: Operation::SaveXmm {
-                    register: 6,
-                    offset: 32,
-                },
-            },
-            Code {
-                end_offset: 16,
-                op: Operation::Save {
-                    register: 3,
-                    offset: 80,
-                },
-            },
-            Code {
-                end_offset: 16,
-                op: Operation::Allocate { bytes: 48 },
-            },
-            Code {
-                end_offset: 12,
-                op: Operation::Push { register: 7 },
-            },
+            unwind_code::save_xmm(24, 6, 32),
+            unwind_code::save(16, 3, 80),
+            unwind_code::allocate(16, 48),
+            unwind_code::push(12, 7),
         ],
         stack_bytes: 56,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let f = decode(&g, &u, None, false).unwrap();
     let b = &g.blocks[0];
@@ -213,20 +145,10 @@ fn scalar_homes_before_cleanup_use_original_allocation_pc() {
     ];
     let g = setup_blocks(&[&code]);
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 24,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![Code {
-            end_offset: 15,
-            op: Operation::Allocate { bytes: 56 },
-        }],
+        codes: vec![unwind_code::allocate(15, 56)],
         stack_bytes: 56,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let f = scalar_cleanup_prefix(&g, &u, None).unwrap();
     let b = &g.blocks[0];
@@ -256,30 +178,14 @@ fn post_push_capture_is_biased_by_verified_pushes() {
     ];
     let g = setup_blocks(&[&code]);
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 9,
-        frame_register: None,
-        frame_offset: 0,
         codes: vec![
-            Code {
-                end_offset: 9,
-                op: Operation::Allocate { bytes: 56 },
-            },
-            Code {
-                end_offset: 2,
-                op: Operation::Push { register: 5 },
-            },
-            Code {
-                end_offset: 1,
-                op: Operation::Push { register: 3 },
-            },
+            unwind_code::allocate(9, 56),
+            unwind_code::push(2, 5),
+            unwind_code::push(1, 3),
         ],
         stack_bytes: 72,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let frame = pushed_setup(&g, &u).unwrap();
     let first = &g.blocks[0];
@@ -300,13 +206,7 @@ fn post_push_capture_is_biased_by_verified_pushes() {
 
 #[test]
 fn outgoing_stack_copy_needs_a_bounded_store_and_direct_call() {
-    let frame = Frame {
-        allocation: 56,
-        saved: vec![],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
+    let frame = crate::fixtures::frame(56);
     let code = [
         0x48, 0x8b, 0xc4, // mov rax,rsp
         0x48, 0x8b, 0xca, // mov rcx,rdx
@@ -377,26 +277,10 @@ fn probe_immediate_must_repeat_the_loaded_size_and_unwind_amount() {
         bytes: 8192,
     };
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 18,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![
-            Code {
-                end_offset: 18,
-                op: Operation::Allocate { bytes: 8192 },
-            },
-            Code {
-                end_offset: 1,
-                op: Operation::Push { register: 5 },
-            },
-        ],
+        codes: vec![unwind_code::allocate(18, 8192), unwind_code::push(1, 5)],
         stack_bytes: 8200,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let g = setup_blocks(&[&prefix, &subtract]);
     let direct = |g: &cfg::Graph, size| {
@@ -432,33 +316,14 @@ fn captured_probe_checks_each_save_and_kills_the_rax_alias() {
     let subtract = [0x48, 0x2b, 0xe0];
     let g = setup_blocks(&[&prefix, &subtract]);
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 25,
-        frame_register: None,
-        frame_offset: 0,
         codes: vec![
-            Code {
-                end_offset: 25,
-                op: Operation::Save {
-                    register: 3,
-                    offset: 56,
-                },
-            },
-            Code {
-                end_offset: 25,
-                op: Operation::Allocate { bytes: 32 },
-            },
-            Code {
-                end_offset: 12,
-                op: Operation::Push { register: 7 },
-            },
+            unwind_code::save(25, 3, 56),
+            unwind_code::allocate(25, 32),
+            unwind_code::push(12, 7),
         ],
         stack_bytes: 40,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     assert_eq!(aliased_probe(&g, &u), Some(32));
     let first = &g.blocks[0];
@@ -499,26 +364,10 @@ fn cleanup_slot_uses_the_verified_working_rbp_bias() {
         0x48, 0xc7, 0x45, 0xf8, 0xfe, 0xff, 0xff, 0xff, // mov [rbp-8],-2
     ];
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 18,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![
-            Code {
-                end_offset: 10,
-                op: Operation::Allocate { bytes: 64 },
-            },
-            Code {
-                end_offset: 1,
-                op: Operation::Push { register: 5 },
-            },
-        ],
+        codes: vec![unwind_code::allocate(10, 64), unwind_code::push(1, 5)],
         stack_bytes: 72,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let g = setup_blocks(&[&code]);
     let f = working_cleanup_prefix(&g, &u).unwrap();
@@ -546,13 +395,8 @@ fn probed_region_requires_the_exact_continuation_and_early_release() {
         &[0x48, 0x81, 0xc4, 0, 0x20, 0, 0, 0x5b, 0xe9, 0, 1, 0, 0], // release and tail
         &[0x0f, 0x29, 0x74, 0x24, 32],                  // movaps [rsp+32],xmm6
     ]);
-    let edge = |from_rva, kind, target, resolution| cfg::Edge {
-        from_rva,
-        kind,
-        target_rva: Some(target),
-        resolution,
-        target_owner_rva: None,
-        slot_rva: None,
+    let edge = |from_rva, kind, target, resolution| {
+        crate::fixtures::edge(from_rva, kind, Some(target), resolution)
     };
     let p = allocate::Probe {
         call: 0x1006,
@@ -569,33 +413,14 @@ fn probed_region_requires_the_exact_continuation_and_early_release() {
     ];
     g.blocks[2].edges = vec![edge(0x101a, EdgeKind::Jump, 0x111f, Resolution::OtherRange)];
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 36,
-        frame_register: None,
-        frame_offset: 0,
         codes: vec![
-            Code {
-                end_offset: 36,
-                op: Operation::SaveXmm {
-                    register: 6,
-                    offset: 32,
-                },
-            },
-            Code {
-                end_offset: 14,
-                op: Operation::Allocate { bytes: 8192 },
-            },
-            Code {
-                end_offset: 1,
-                op: Operation::Push { register: 3 },
-            },
+            unwind_code::save_xmm(36, 6, 32),
+            unwind_code::allocate(14, 8192),
+            unwind_code::push(1, 3),
         ],
         stack_bytes: 8200,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let prove = |g: &cfg::Graph| split_region(g, &u, Some(p));
     prove(&g).unwrap();
@@ -624,33 +449,14 @@ fn verified_probe_allows_scheduled_work_before_checked_vector_saves() {
     ]; // movaps [rsp+32],xmm6
     let g = setup_blocks(&[&header, &body]);
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 29,
-        frame_register: None,
-        frame_offset: 0,
         codes: vec![
-            Code {
-                end_offset: 29,
-                op: Operation::SaveXmm {
-                    register: 6,
-                    offset: 32,
-                },
-            },
-            Code {
-                end_offset: 14,
-                op: Operation::Allocate { bytes: 8192 },
-            },
-            Code {
-                end_offset: 1,
-                op: Operation::Push { register: 3 },
-            },
+            unwind_code::save_xmm(29, 6, 32),
+            unwind_code::allocate(14, 8192),
+            unwind_code::push(1, 3),
         ],
         stack_bytes: 8200,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let p = allocate::Probe {
         call: 0x1006,
@@ -678,11 +484,8 @@ fn verified_probe_allows_scheduled_work_before_checked_vector_saves() {
 #[test]
 fn cleanup_state_uses_the_completed_frame_coordinates() {
     let frame = Frame {
-        allocation: 56,
-        saved: vec![],
         frame_pointer: Some(-16),
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(56)
     };
     let state = |address: &[u8], value: u8| {
         let mut bytes = address.to_vec();
@@ -760,54 +563,28 @@ fn cleanup_without_landing_pad_still_needs_complete_setup() {
 
 #[test]
 fn relocated_packed_double_save_must_match_slot_and_register() {
-    let g = cfg::Graph {
-        origin: cfg::Origin::Runtime,
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x100a,
-            unwind_rva: Some(0x2000),
-        },
-        blocks: vec![cfg::Block {
+    let g = crate::fixtures::graph(
+        0x1000,
+        0x100a,
+        Some(0x2000),
+        vec![cfg::Block {
             begin_rva: 0x1000,
             end_rva: 0x100a,
             edges: vec![],
             instructions: vec![
-                cfg::Located {
-                    rva: 0x1000,
-                    instruction: decode_typed(&[0x48, 0x83, 0xec, 0x38], 0x1000).unwrap(),
-                },
-                cfg::Located {
-                    rva: 0x1004,
-                    instruction: decode_typed(&[0x66, 0x0f, 0x11, 0x74, 0x24, 0x20], 0x1004)
-                        .unwrap(),
-                },
+                crate::fixtures::located(0x1000, &[0x48, 0x83, 0xec, 0x38]),
+                crate::fixtures::located(0x1004, &[0x66, 0x0f, 0x11, 0x74, 0x24, 0x20]),
             ],
         }],
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-    };
+    );
     let record = |register, offset| UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 10,
-        frame_register: None,
-        frame_offset: 0,
         codes: vec![
-            Code {
-                end_offset: 10,
-                op: Operation::SaveXmm { register, offset },
-            },
-            Code {
-                end_offset: 4,
-                op: Operation::Allocate { bytes: 56 },
-            },
+            unwind_code::save_xmm(10, register, offset),
+            unwind_code::allocate(4, 56),
         ],
         stack_bytes: 56,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     assert!(delayed::decode_split(&g, &record(6, 32)).is_err());
     for (r, off, ok) in [(6, 32, true), (7, 32, false), (6, 16, false)] {
@@ -837,13 +614,7 @@ fn delayed_division_tracks_implicit_writes_only() {
 
 #[test]
 fn captured_stores_require_entry_base_exact_depth_and_saved_source() {
-    let c = Code {
-        end_offset: 11,
-        op: Operation::Save {
-            register: 3,
-            offset: 32,
-        },
-    };
+    let c = unwind_code::save(11, 3, 32);
     let store = decode_typed(&[0x49, 0x89, 0x5b, 0xf8], 0).unwrap();
     assert!(delayed::captured_store(&store, &c, Some("r11"), 40));
     assert!(!delayed::captured_store(&store, &c, None, 40));
@@ -856,26 +627,14 @@ fn captured_stores_require_entry_base_exact_depth_and_saved_source() {
 #[test]
 fn cookie_prefix_requires_matching_xmm_save_pc_and_source() {
     let frame = Frame {
-        allocation: 72,
-        saved: vec![],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![Code {
-            end_offset: 9,
-            op: Operation::SaveXmm {
-                register: 6,
-                offset: 48,
-            },
-        }],
+        prologue: vec![unwind_code::save_xmm(9, 6, 48)],
+        ..crate::fixtures::frame(72)
     };
     assert!(frame.cookie_slot_available(40));
     for slot in [24, 41, 48, 56, 72, u32::MAX] {
         assert!(!frame.cookie_slot_available(slot));
     }
-    let save = |modrm| cfg::Located {
-        rva: 0x1004,
-        instruction: decode_typed(&[0x0f, 0x29, modrm, 0x24, 48], 0x1004).unwrap(),
-    };
+    let save = |modrm| crate::fixtures::located(0x1004, &[0x0f, 0x29, modrm, 0x24, 48]);
     assert!(frame.vector_save_at(0x1000, &save(0x74)));
     assert!(!frame.vector_save_at(0x1001, &save(0x74)));
     assert!(!frame.vector_save_at(0x1000, &save(0x7c)));
@@ -933,62 +692,19 @@ fn release_scheduling_checks_views_and_addresses() {
 
 #[test]
 fn scalar_first_prefix_tracks_physical_offsets_and_only_written_bytes() {
-    let block = |begin: u32, mut bytes: &[u8]| {
-        let mut instructions = Vec::new();
-        let mut rva = begin;
-        while !bytes.is_empty() {
-            let instruction = decode_typed(bytes, rva).unwrap();
-            let len = instruction.len;
-            instructions.push(cfg::Located { rva, instruction });
-            rva += u32::from(len);
-            bytes = &bytes[usize::from(len)..];
-        }
-        cfg::Block {
-            begin_rva: begin,
-            end_rva: rva,
-            instructions,
-            edges: vec![],
-        }
-    };
+    use crate::fixtures::block;
     let mut prefix = [
         0xf3, 0x0f, 0x11, 0x44, 0x24, 8, // movss [rsp+8], xmm0
         0xf2, 0x0f, 0x11, 0x4c, 0x24, 16, // movsd [rsp+16], xmm1
         0x4c, 0x89, 0x44, 0x24, 24, // mov [rsp+24], r8
         0x53, 0x48, 0x83, 0xec, 32, // push rbx, sub rsp, 32
     ];
-    let mut g = cfg::Graph {
-        origin: cfg::Origin::Runtime,
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x1016,
-            unwind_rva: Some(0x2000),
-        },
-        blocks: vec![block(0x1000, &prefix)],
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-    };
+    let mut g = crate::fixtures::graph(0x1000, 0x1016, Some(0x2000), vec![block(0x1000, &prefix)]);
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 22,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![
-            Code {
-                end_offset: 22,
-                op: Operation::Allocate { bytes: 32 },
-            },
-            Code {
-                end_offset: 18,
-                op: Operation::Push { register: 3 },
-            },
-        ],
+        codes: vec![unwind_code::allocate(22, 32), unwind_code::push(18, 3)],
         stack_bytes: 40,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let frame = scalar_setup(&g, &u, None).unwrap();
     let b = &g.blocks[0];
@@ -1029,19 +745,14 @@ fn scalar_first_prefix_tracks_physical_offsets_and_only_written_bytes() {
         ),
         block(0x1010, &[0x48, 0x2b, 0xe0]),
     ];
-    g.blocks[0].edges.push(cfg::Edge {
-        from_rva: 0x100b,
-        kind: cfg::EdgeKind::Continuation,
-        target_rva: Some(0x1010),
-        resolution: cfg::Resolution::Block,
-        target_owner_rva: None,
-        slot_rva: None,
-    });
+    g.blocks[0].edges.push(crate::fixtures::edge(
+        0x100b,
+        cfg::EdgeKind::Continuation,
+        Some(0x1010),
+        cfg::Resolution::Block,
+    ));
     u.prologue_size = 19;
-    u.codes = vec![Code {
-        end_offset: 19,
-        op: Operation::Allocate { bytes: 40 },
-    }];
+    u.codes = vec![unwind_code::allocate(19, 40)];
     let probe = allocate::Probe {
         call: 0x100b,
         subtract: 0x1010,
@@ -1058,33 +769,13 @@ fn scalar_first_prefix_tracks_physical_offsets_and_only_written_bytes() {
 fn scoped_release_needs_all_homes_in_one_return_block() {
     let frame = Frame {
         saved: vec![7],
-        allocation: 48,
-        frame_pointer: None,
-        frame_offset: 0,
         prologue: vec![
-            Code {
-                end_offset: 5,
-                op: Operation::Save {
-                    register: 3,
-                    offset: 64,
-                },
-            },
-            Code {
-                end_offset: 10,
-                op: Operation::Save {
-                    register: 6,
-                    offset: 80,
-                },
-            },
-            Code {
-                end_offset: 11,
-                op: Operation::Push { register: 7 },
-            },
-            Code {
-                end_offset: 15,
-                op: Operation::Allocate { bytes: 48 },
-            },
+            unwind_code::save(5, 3, 64),
+            unwind_code::save(10, 6, 80),
+            unwind_code::push(11, 7),
+            unwind_code::allocate(15, 48),
         ],
+        ..crate::fixtures::frame(48)
     };
     let code = [
         0x4c, 0x8d, 0x5c, 0x24, 0x30, // lea r11,[rsp+48]
@@ -1115,20 +806,10 @@ fn outgoing_prefix_accepts_only_positional_scalar_homes_before_allocation() {
         0xc3,
     ];
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 15,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![Code {
-            end_offset: 15,
-            op: Operation::Allocate { bytes: 56 },
-        }],
+        codes: vec![unwind_code::allocate(15, 56)],
         stack_bytes: 56,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let run = |bytes: &[u8]| linear(&setup_blocks(&[bytes]), &u, None);
     let frame = run(&code).unwrap();
@@ -1163,20 +844,12 @@ fn low_fh3_slot_requires_a_complete_call_free_frame() {
     let g = setup_blocks(&[&code]);
     let f = Frame::decode(g.instructions().map(|l| &l.instruction), 1).unwrap();
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 12,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![Code {
-            end_offset: 4,
-            op: Operation::Allocate { bytes: 24 },
-        }],
+        codes: vec![unwind_code::allocate(4, 24)],
         stack_bytes: 24,
-        exception_handler: false,
         termination_handler: true,
         handler_rva: Some(0x3000),
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     assert!(cleanup_trailer(&g, &f, &u, 0, 0x3000).is_ok());
     assert!(!f.cookie_slot_available(0));
@@ -1228,20 +901,12 @@ fn c_dispatch_requires_one_complete_release_before_the_shared_return() {
     ];
     g.blocks[1].edges = vec![edge(0x100f, EdgeKind::Fallthrough, 0x1013)];
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 13,
-        frame_register: None,
-        frame_offset: 0,
-        codes: vec![Code {
-            end_offset: 13,
-            op: Operation::Allocate { bytes: 72 },
-        }],
+        codes: vec![unwind_code::allocate(13, 72)],
         stack_bytes: 72,
         exception_handler: true,
-        termination_handler: false,
         handler_rva: Some(0x3000),
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let mut r = cfg::ProtectedRange {
         start_offset: 13,
@@ -1294,26 +959,12 @@ fn release_arithmetic_preserves_both_stack_bases() {
 fn release_local_moves_respect_allocation_and_save_slots() {
     let frame = Frame {
         saved: vec![7],
-        allocation: 64,
-        frame_pointer: None,
-        frame_offset: 0,
         prologue: vec![
-            Code {
-                end_offset: 1,
-                op: Operation::Push { register: 7 },
-            },
-            Code {
-                end_offset: 5,
-                op: Operation::Allocate { bytes: 64 },
-            },
-            Code {
-                end_offset: 10,
-                op: Operation::SaveXmm {
-                    register: 6,
-                    offset: 32,
-                },
-            },
+            unwind_code::push(1, 7),
+            unwind_code::allocate(5, 64),
+            unwind_code::save_xmm(10, 6, 32),
         ],
+        ..crate::fixtures::frame(64)
     };
     let lea = [0x4c, 0x8d, 0x5c, 0x24, 0x40]; // lea r11,[rsp+64]
     let exit = [0x41, 0x0f, 0x28, 0x73, 0xe0, 0x49, 0x8b, 0xe3, 0x5f, 0xc3]; // restore xmm6, rsp, rdi
@@ -1353,13 +1004,8 @@ fn early_tail_checks_prefix_homes_and_deferred_registers() {
         ],
         &[0x48, 0x89, 0x5c, 0x24, 48],
     ]);
-    let edge = |from_rva, kind, target, resolution| cfg::Edge {
-        from_rva,
-        kind,
-        target_rva: Some(target),
-        resolution,
-        target_owner_rva: None,
-        slot_rva: None,
+    let edge = |from_rva, kind, target, resolution| {
+        crate::fixtures::edge(from_rva, kind, Some(target), resolution)
     };
     g.blocks[0].edges = vec![
         edge(0x100e, EdgeKind::Taken, 0x101f, Resolution::Block),
@@ -1367,40 +1013,15 @@ fn early_tail_checks_prefix_homes_and_deferred_registers() {
     ];
     g.blocks[1].edges = vec![edge(0x101a, EdgeKind::Jump, 0x111f, Resolution::OtherRange)];
     let u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 36,
-        frame_register: None,
-        frame_offset: 0,
         codes: vec![
-            Code {
-                end_offset: 36,
-                op: Operation::Save {
-                    register: 3,
-                    offset: 48,
-                },
-            },
-            Code {
-                end_offset: 10,
-                op: Operation::Save {
-                    register: 5,
-                    offset: 56,
-                },
-            },
-            Code {
-                end_offset: 10,
-                op: Operation::Allocate { bytes: 32 },
-            },
-            Code {
-                end_offset: 6,
-                op: Operation::Push { register: 6 },
-            },
+            unwind_code::save(36, 3, 48),
+            unwind_code::save(10, 5, 56),
+            unwind_code::allocate(10, 32),
+            unwind_code::push(6, 6),
         ],
         stack_bytes: 40,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
+        ..crate::fixtures::unwind()
     };
     let prove = |graph: &cfg::Graph| split_region(graph, &u, None);
     prove(&g).unwrap();
@@ -1429,36 +1050,14 @@ fn scheduled_rbp_argument_needs_a_completed_save_and_an_unchanged_source() {
         0x0f, 0x29, 0x74, 0x24, 32, // save xmm6
     ];
     let mut u = UnwindInfo {
-        version: 1,
-        epilogues: vec![],
         prologue_size: 17,
-        frame_register: None,
-        frame_offset: 0,
         stack_bytes: 56,
-        exception_handler: false,
-        termination_handler: false,
-        handler_rva: None,
-        chain: None,
         codes: vec![
-            Code {
-                end_offset: 17,
-                op: Operation::SaveXmm {
-                    register: 6,
-                    offset: 32,
-                },
-            },
-            Code {
-                end_offset: 9,
-                op: Operation::Save {
-                    register: 5,
-                    offset: 64,
-                },
-            },
-            Code {
-                end_offset: 9,
-                op: Operation::Allocate { bytes: 56 },
-            },
+            unwind_code::save_xmm(17, 6, 32),
+            unwind_code::save(9, 5, 64),
+            unwind_code::allocate(9, 56),
         ],
+        ..crate::fixtures::unwind()
     };
     let g = setup_blocks(&[&code]);
     let frame = decode(&g, &u, None, true).unwrap();

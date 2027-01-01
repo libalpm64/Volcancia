@@ -190,7 +190,7 @@ fn liveness(g: &Graph) -> Result<Vec<Live>> {
         transfer.push((uses, defs));
         let mut outside = b.edges.is_empty() || g.exception.is_some();
         for edge in &b.edges {
-            if edge.resolution != Resolution::Block || edge.kind == EdgeKind::Call {
+            if !edge.is_local_successor() {
                 outside = true;
                 continue;
             }
@@ -364,8 +364,7 @@ fn padding_call(a: &Analyzer<'_>, g: &Graph, roots: &BTreeSet<u32>) -> Result<Op
     {
         return Ok(None);
     }
-    Ok(padding_site(a, g, roots)?
-        .and_then(|(site, call)| Some((site, u32::try_from(call.target_rva?).ok()?))))
+    Ok(padding_site(a, g, roots)?.and_then(|(site, call)| Some((site, call.target_u32()?))))
 }
 
 fn resume_padding(a: &Analyzer<'_>, g: &Graph, roots: &BTreeSet<u32>) -> Result<Option<u32>> {
@@ -1349,11 +1348,7 @@ impl<'a, 'data> Image<'a, 'data> {
         reached.extend(catches);
         let mut pending = VecDeque::from_iter(reached.iter().copied());
         while let Some(pc) = pending.pop_front() {
-            let i = graph
-                .blocks
-                .binary_search_by_key(&pc, |b| b.begin_rva)
-                .ok()
-                .context("missing chain leader")?;
+            let i = graph.block_index(pc).context("missing chain leader")?;
             let b = &graph.blocks[i];
             if resumes.contains(&b.end_rva) && reached.insert(b.end_rva) {
                 ensure!(
@@ -1537,9 +1532,7 @@ impl<'a, 'data> Image<'a, 'data> {
             ensure!(
                 mode == Landings::Relocated
                     && dispatch_proofs.is_empty()
-                    && graph
-                        .edges()
-                        .all(|e| e.kind != EdgeKind::Call && e.resolution == Resolution::Block),
+                    && graph.edges().all(|e| e.is_local_successor()),
                 "open string comparison layout"
             );
         }
@@ -2199,10 +2192,7 @@ impl StructuralIr<'_> {
                         let local = self.owns_pc(old);
                         let target = if local {
                             ensure!(
-                                self.graph
-                                    .blocks
-                                    .binary_search_by_key(&old, |b| b.begin_rva)
-                                    .is_ok(),
+                                self.graph.block_index(old).is_some(),
                                 "non-block local target"
                             );
                             begin_rva + self.placement_offset(old)?
@@ -2350,13 +2340,7 @@ impl StructuralIr<'_> {
                 let start = (site - range.begin_rva) as usize;
                 let word = &mut out.bytes[start..start + 4];
                 let old = u32::from_le_bytes(word[..].try_into()?);
-                ensure!(
-                    self.graph
-                        .blocks
-                        .binary_search_by_key(&old, |b| b.begin_rva)
-                        .is_ok(),
-                    "missing RVA case"
-                );
+                ensure!(self.graph.block_index(old).is_some(), "missing RVA case");
                 let target = old.checked_add(delta).context("RVA case overflow")?;
                 word.copy_from_slice(&target.to_le_bytes());
                 out.changed += usize::from(delta != 0);

@@ -71,6 +71,32 @@ fn check_three_operand_form(map: u8, pp: u8, op: u8, name: &str, scalar_width: O
 }
 
 #[test]
+fn vex_selection_keeps_decode_only_forms_and_ignored_w_distinct() {
+    for &(op, digit, name, selected) in super::SHIFTS {
+        let bytes = [0xc5, 0xed, op, 0xc1 | (digit << 3), 7];
+        let i = decode_typed(&bytes, 0).unwrap();
+        assert_eq!(i.mnemonic, name);
+        assert_eq!(selected, !matches!(name, "vpsrlw" | "vpsraw"));
+        assert_eq!(
+            encode::selected(&i).ok().map(|x| x.bytes),
+            selected.then(|| bytes.to_vec())
+        );
+    }
+    for (op, pp, name) in [(0x5b, 1, "vcvtps2dq"), (0x12, 3, "vmovddup")] {
+        let i = decode_typed(&[0xc5, 0xfc | pp, op, 0xc1], 0).unwrap();
+        assert_eq!(i.mnemonic, name);
+        assert!(encode::selected(&i).is_err());
+    }
+    let i = decode_typed(&[0xc4, 0xe1, 0xfe, 0xe6, 0x01], 0).unwrap();
+    assert_eq!(i.mnemonic, "vcvtdq2pd");
+    assert!(matches!(i.operands[1], Operand::Memory { bits: 128, .. }));
+    assert_eq!(
+        encode::selected(&i).unwrap().bytes,
+        [0xc5, 0xfe, 0xe6, 0x01]
+    );
+}
+
+#[test]
 fn mixed_width_and_fused_operations_preserve_operand_types() {
     let xmm = |name| Operand::Register { name, bits: 128 };
     let ymm = |name| Operand::Register { name, bits: 256 };

@@ -302,11 +302,7 @@ fn check_dispatch_scratch(
         .map(|&pc| (pc, (1u64 << r) | DISPATCH_FLAGS))
         .collect();
     while let Some((pc, dirty)) = pending.pop_first() {
-        let n = g
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .ok()
-            .context("missing switch case")?;
+        let n = g.block_index(pc).context("missing switch case")?;
         let block = &g.blocks[n];
         let (last, prefix) = block
             .instructions
@@ -570,11 +566,7 @@ pub(super) fn verify_relocation(
         a.preserved_dispatch_bytes(g, proofs)?;
         let mut expected = raw.to_vec();
         for (&site, &p) in proofs {
-            let b = &g.blocks[g
-                .blocks
-                .binary_search_by_key(&site, |b| b.begin_rva)
-                .ok()
-                .context("missing relocation dispatch")?];
+            let b = g.block_at(site).context("missing relocation dispatch")?;
             let load = p
                 .image_load
                 .context("unsupported relocation table format")?;
@@ -597,9 +589,7 @@ pub(super) fn verify_relocation(
                     && b.edges.len() == targets.len()
                     && b.edges.iter().all(|e| e.kind == cfg::EdgeKind::Jump
                         && e.resolution == cfg::Resolution::Block
-                        && e.target_rva
-                            .and_then(|t| u32::try_from(t).ok())
-                            .is_some_and(|t| targets.contains(&t))),
+                        && e.target_u32().is_some_and(|t| targets.contains(&t))),
                 "relocation dispatch mismatch"
             );
             let plan = repair::plan(index, layout, b, load, &targets)?;

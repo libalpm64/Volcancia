@@ -27,78 +27,7 @@ pub(in crate::ir) fn inputs(
     };
     let all = u64::MAX;
     match op {
-        Op::MaskedBytes {
-            address,
-            data,
-            fallback,
-            mask,
-            ..
-        } => {
-            if let Some(v) = address {
-                push(v, all)
-            }
-            push(data, all);
-            push(fallback, all);
-            push(mask, all);
-        }
-        Op::SimdLane { inputs, .. } => {
-            for v in inputs {
-                push(v, all);
-            }
-        }
-        Op::ScalarFloat { lhs, rhs, .. } => {
-            push(lhs, all);
-            push(rhs, all);
-        }
-        Op::ScanLast { scan } => push(scan, all),
-        Op::ScanString {
-            dst,
-            source,
-            count,
-            backwards,
-            ..
-        }
-        | Op::RepeatString {
-            dst,
-            source,
-            count,
-            backwards,
-            ..
-        } => {
-            for v in [dst, source, count, backwards] {
-                push(v, all);
-            }
-        }
-        Op::ProcessorRead { selector, .. } => {
-            if let Some(value) = selector {
-                push(value, all);
-            }
-        }
-        Op::WriteCr8 { source } | Op::WriteMxcsr { source } => push(source, all),
-        Op::ProcessorWrite {
-            selector,
-            low,
-            high,
-        } => {
-            for v in [selector, low, high] {
-                push(v, all);
-            }
-        }
-        Op::PortIo { port, output } => {
-            push(port, all);
-            if let Some(value) = output {
-                push(value, all);
-            }
-        }
-        Op::ProcessorQuery { leaf, selector, .. } => {
-            if let Some(value) = leaf {
-                push(value, all);
-            }
-            push(selector, all);
-        }
-        Op::Constant { .. } | Op::Undefined | Op::LFence | Op::SystemBarrier { .. } => {}
         Op::Store { source, .. } => push(source, mask),
-        Op::Load { address, .. } | Op::Prefetch { address, .. } => push(address, all),
         Op::Extract { source, offset } => push(source, mask << offset),
         Op::Insert { base, part, offset } => {
             push(base, mask & !(ty(part).mask() << offset));
@@ -138,7 +67,6 @@ pub(in crate::ir) fn inputs(
         }
         Op::Parity { source } => push(source, 255),
         Op::ByteSwap { source } => push(source, mask.swap_bytes() >> (64 - ty(source).bits())),
-        Op::Count { source, .. } => push(source, all),
         Op::KnownPrefix { source } => push(source, low),
         Op::FlagPreserve {
             input,
@@ -158,16 +86,9 @@ pub(in crate::ir) fn inputs(
             push(saved, lanes.into());
             push(overflow, (mask >> 11) & 1);
         }
-        Op::Divide {
-            high, low, divisor, ..
-        } => {
-            push(high, all);
-            push(low, all);
-            push(divisor, all);
-        }
         Op::Binary { kind, lhs, rhs } => {
             use Binary::*;
-            if lhs == rhs && matches!(kind, Eq | Sub | Xor | Ult) {
+            if lhs == rhs && kind.same_input_result().is_some() {
                 return;
             }
             let (left, right) = match kind {
@@ -232,5 +153,8 @@ pub(in crate::ir) fn inputs(
             push(lhs, left);
             push(rhs, right);
         }
+        // Without a narrower transfer rule, demand every bit of each
+        // operand. The shared traversal also handles nullary operations.
+        mut other => other.operands(|v| push(*v, all)),
     }
 }

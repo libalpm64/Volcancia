@@ -469,11 +469,7 @@ pub(super) fn verify_links(
     let mut release_vectors = BTreeMap::new();
     let mut calls = 0;
     while let Some(pc) = pending.pop() {
-        let n = g
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .ok()
-            .context("missing composed successor")?;
+        let n = g.block_index(pc).context("missing composed successor")?;
         let b = &g.blocks[n];
         let ir = f.blocks.get(&pc).context("missing composed SSA block")?;
         let mut depth = depths[&pc];

@@ -51,11 +51,11 @@ impl Builder {
     }
 
     fn bit(&mut self, source: Value, offset: u8) -> Value {
-        self.emit(I1, Op::Extract { source, offset })
+        self.extract(I1, source, offset)
     }
 
     fn select_bit(&mut self, condition: Value, yes: Value, no: Value) -> Value {
-        self.emit(I1, Op::Select { condition, yes, no })
+        self.select(I1, condition, yes, no)
     }
 
     pub(super) fn sign_extend_accumulator(&mut self, name: &str) -> Result<()> {
@@ -74,13 +74,7 @@ impl Builder {
                 (Rdx, self.bit(a, ty.bits() - 1))
             }
         };
-        let value = self.emit(
-            ty,
-            Op::Extend {
-                source,
-                signed: true,
-            },
-        );
+        let value = self.extend(ty, source, true);
         self.write(low(dst, ty), value)
     }
 
@@ -108,13 +102,7 @@ impl Builder {
         let upper = self.binary(ty, if signed { SMulHigh } else { UMulHigh }, lhs, rhs);
         let expected = if signed {
             let sign = self.bit(product, ty.bits() - 1);
-            self.emit(
-                ty,
-                Op::Extend {
-                    source: sign,
-                    signed: true,
-                },
-            )
+            self.extend(ty, sign, true)
         } else {
             self.constant(ty, 0)
         };
@@ -197,13 +185,7 @@ impl Builder {
                 let full = if ty == I8 {
                     source
                 } else {
-                    self.emit(
-                        ty,
-                        Op::Extend {
-                            source,
-                            signed: false,
-                        },
-                    )
+                    self.extend(ty, source, false)
                 };
                 let mask = self.constant(ty, mask);
                 Count::Variable(self.binary(ty, Binary::And, full, mask))
@@ -235,13 +217,7 @@ impl Builder {
         let mut result = self.rotate_data(ty, input, n, ring, left);
         let carry = if through {
             let source = self.read(Cf);
-            let extended = self.emit(
-                ty,
-                Op::Extend {
-                    source,
-                    signed: false,
-                },
-            );
+            let extended = self.extend(ty, source, false);
             let offset = if left { n - 1 } else { ty.bits() - n };
             let inserted = if offset == 0 {
                 extended
@@ -313,14 +289,7 @@ impl Builder {
             for _ in 0..(31 / (ty.bits() + 1)) {
                 let condition = self.binary(I1, Ult, n, ring);
                 let no = self.binary(ty, Sub, n, ring);
-                n = self.emit(
-                    ty,
-                    Op::Select {
-                        condition,
-                        yes: n,
-                        no,
-                    },
-                );
+                n = self.select(ty, condition, n, no);
             }
         } else if ty.bits() < 32 {
             let mask = self.constant(ty, u64::from(top));
@@ -334,13 +303,7 @@ impl Builder {
         let carry = if through {
             let prior_count = self.binary(ty, Sub, n, one);
             let prior = self.binary(ty, forward, input, prior_count);
-            let initial = self.emit(
-                ty,
-                Op::Extend {
-                    source: old_cf,
-                    signed: false,
-                },
-            );
+            let initial = self.extend(ty, old_cf, false);
             let position = if left {
                 prior_count
             } else {
@@ -404,23 +367,9 @@ impl Builder {
         let mut shifted = self.binary(ty, Or, a, b);
         if let Some(condition) = invalid {
             let yes = self.emit(ty, Op::Undefined);
-            shifted = self.emit(
-                ty,
-                Op::Select {
-                    condition,
-                    yes,
-                    no: shifted,
-                },
-            );
+            shifted = self.select(ty, condition, yes, shifted);
         }
-        let result = self.emit(
-            ty,
-            Op::Select {
-                condition: unchanged,
-                yes: input,
-                no: shifted,
-            },
-        );
+        let result = self.select(ty, unchanged, input, shifted);
         let flags = self.result_flags(ty, shifted);
         let top = ty.bits() - 1;
         let prior = self.binary(ty, Sub, n, one);

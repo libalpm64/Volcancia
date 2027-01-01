@@ -33,7 +33,7 @@ fn a_late_conflict_crosses_a_back_edge_but_an_unseeded_cycle_stays_unknown() {
 
 #[test]
 fn a_pending_block_is_coalesced_but_an_active_block_can_be_rescheduled() {
-    let mut work = Worklist::default();
+    let mut work = Worklist::coalesced();
     for id in [1, 2, 1] {
         work.schedule(id);
     }

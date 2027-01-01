@@ -174,10 +174,7 @@ fn implicit_word_store_needs_an_external_destination_on_every_path() {
 
 #[test]
 fn external_qword_fill_needs_a_local_count_and_non_frame_inputs() {
-    let located = |rva, bytes: &[u8]| cfg::Located {
-        rva,
-        instruction: decode_typed(bytes, rva).unwrap(),
-    };
+    let located = crate::fixtures::located;
     let prefix = [
         located(0, &[0x48, 0x8d, 0x7e, 32]), // lea rdi,[rsi+32]
         located(4, &[0xb9, 12, 0, 0, 0]),    // mov ecx,12
@@ -222,10 +219,7 @@ fn cache_hints_and_compare_exchange_preserve_unrelated_origins() {
         (&[0x48, 0x0f, 0xb1, 0xd3], &[0, 3]),    // cmpxchg rbx,rdx
         (&[0x40, 0x0f, 0xb0, 0xd5], &[0, 5]),    // cmpxchg bpl,dl
     ] {
-        let loc = cfg::Located {
-            rva: 0,
-            instruction: decode_typed(bytes, 0).unwrap(),
-        };
+        let loc = crate::fixtures::located(0, bytes);
         state.step(&loc, None, None).unwrap();
         for &id in killed {
             expected[id] = None;
@@ -249,10 +243,7 @@ fn interleaved_writes_require_a_saved_destination() {
         (&[0x66, 0x0f, 0x51, 0xf0], false), // pending XMM6
         (&[0x66, 0x0f, 0x51, 0xc6], true),  // XMM6 source
     ] {
-        let loc = cfg::Located {
-            rva: 10,
-            instruction: decode_typed(bytes, 10).unwrap(),
-        };
+        let loc = crate::fixtures::located(10, bytes);
         assert_eq!(
             origins.transparent(
                 &loc,
@@ -351,10 +342,7 @@ fn joined_barriers_preserve_only_unaffected_registers() {
     let mut state = State([Some(32); 16]);
     let mut nl = NonLocal::entry();
     for bytes in [&[0x0f, 0xae, 0xe8][..], &[0x0f, 0x31]] {
-        let loc = cfg::Located {
-            rva: 0,
-            instruction: decode_typed(bytes, 0).unwrap(),
-        };
+        let loc = crate::fixtures::located(0, bytes);
         state.step(&loc, None, None).unwrap();
         nl.step(&loc.instruction);
         assert_eq!(state.0[3], Some(32));
@@ -370,10 +358,7 @@ fn joined_barriers_preserve_only_unaffected_registers() {
     };
     let pending = Saves::from([(22, (32, 16))]);
     for (modrm, allowed) in [(0xf0, false), (0xc6, true)] {
-        let loc = cfg::Located {
-            rva: 0,
-            instruction: decode_typed(&[0x66, 0x0f, 0x3a, 0x0c, modrm, 1], 0).unwrap(),
-        };
+        let loc = crate::fixtures::located(0, &[0x66, 0x0f, 0x3a, 0x0c, modrm, 1]);
         assert_eq!(
             origins.transparent(&loc, &pending, &BTreeSet::from([32, 40]), 64),
             allowed
@@ -383,10 +368,7 @@ fn joined_barriers_preserve_only_unaffected_registers() {
 
 #[test]
 fn joined_probe_preserves_only_existing_argument_facts_at_the_proved_call() {
-    let call = cfg::Located {
-        rva: 0x1005,
-        instruction: decode_typed(&[0xe8, 0, 0, 0, 0], 0x1005).unwrap(),
-    };
+    let call = crate::fixtures::located(0x1005, &[0xe8, 0, 0, 0, 0]);
     let probe = allocate::Probe {
         call: 0x1005,
         subtract: 0x100a,

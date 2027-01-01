@@ -3,11 +3,9 @@ use super::*;
 #[test]
 fn paired_seed_requires_a_complete_local_store() {
     let mut frame = Frame {
-        allocation: 96,
         saved: vec![5],
         frame_pointer: Some(-8),
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(96)
     };
     let check = |f: &Frame, bytes: &[u8], at| {
         seed_width(&volcanica_x64::decode_typed(bytes, 0).unwrap(), f, at)
@@ -29,11 +27,9 @@ fn paired_seed_requires_a_complete_local_store() {
 #[test]
 fn paired_seed_requires_exact_argument_and_unconditional_clear() {
     let frame = Frame {
-        allocation: 96,
         saved: vec![5],
         frame_pointer: Some(-8),
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(96)
     };
     let decode = |bytes: &[u8]| volcanica_x64::decode_typed(bytes, 0).unwrap();
     let arg = decode(&[0x48, 0x8d, 0x4d, 0xe0]);

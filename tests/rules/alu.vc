@@ -1,0 +1,61 @@
+// One rule pair per register instruction. Results model the whole RAX.
+// The comparison checks architectural RFLAGS positions for each defined flag.
+fn common(r: u64, top: u64) {
+    let nibble = (r ^ (r >> 4)) & 15
+    let parity = (u64(0x9669) >> nibble) & 1
+    let zero = u64(1) ^ ((r | -r) >> 63)
+    return (parity << 2) | (zero << 6) | ((r >> top) << 7)
+}
+
+// Each set bit in chain is a carry or borrow leaving that column.
+// Signed overflow is the difference between carry into and out of the sign.
+fn status(r: u64, chain: u64, top: u64) {
+    let cf = (chain >> top) & 1
+    let af = (chain >> 3) & 1
+    let of = cf ^ ((chain >> (top - 1)) & 1)
+    return common(r, top) | cf | (af << 4) | (of << 11)
+}
+fn carries(a: u64, b: u64, r: u64) { return (a & b) | ((a | b) & ~r) }
+fn borrows(a: u64, b: u64, r: u64) { return (~a & b) | ((~a | b) & r) }
+
+let x = symbolic<u64>("x")
+let y = symbolic<u64>("y")
+let top = symbolic<u64>("top")
+let flags = symbolic<u64>("flags")
+let mask = u64(-1) >> (u64(63) - top)
+let a = x & mask
+let b = y & mask
+// Byte and word operations keep unmodified bits. Dword writes clear them.
+let keep = x & ~mask & u64((i64(top) - 16) >> 63)
+let cf = flags & 1
+let df = flags & 0x400
+let sum = (a + b) & mask
+let plus = (a + b + cf) & mask
+let overflow_sum = (a + b + ((flags >> 11) & 1)) & mask
+let diff = (a - b) & mask
+let minus = (a - b - cf) & mask
+let up = (a + 1) & mask
+let down = (a - 1) & mask
+let negative = -a & mask
+let compare = df | status(diff, borrows(a, b, diff), top)
+let tested = df | common(a & b, top)
+
+emit {
+    add: keep | sum, add_flags: df | status(sum, carries(a, b, sum), top),
+    adc: keep | plus, adc_flags: df | status(plus, carries(a, b, plus), top),
+    adcx: plus, adcx_flags: (flags & ~u64(1)) | ((carries(a,b,plus) >> top) & 1),
+    adox: overflow_sum,
+    adox_flags: (flags & ~u64(0x800)) | (((carries(a,b,overflow_sum) >> top) & 1) << 11),
+    sub: keep | diff, sub_flags: compare,
+    sbb: keep | minus, sbb_flags: df | status(minus, borrows(a, b, minus), top),
+    cmp: x, cmp_flags: compare,
+    test: x, test_flags: tested,
+    and: keep | (a & b), and_flags: tested,
+    or: keep | (a | b), or_flags: df | common(a | b, top),
+    xor: keep | (a ^ b), xor_flags: df | common(a ^ b, top),
+    inc: keep | up, inc_flags: df | cf | (status(up, carries(a, 1, up), top) & ~u64(1)),
+    dec: keep | down, dec_flags: df | cf | (status(down, borrows(a, 1, down), top) & ~u64(1)),
+    neg: keep | negative, neg_flags: df | status(negative, borrows(0, a, negative), top),
+    not: keep | (~a & mask), not_flags: flags,
+    mov: keep | b, mov_flags: flags
+}

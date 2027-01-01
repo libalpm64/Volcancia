@@ -1,6 +1,11 @@
 //! Source-owned callers only. Relink their generated fragments against the
 //! original separately compiled object and import library.
 #![cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
+#[path = "../native/assembly.rs"]
+mod assembly;
+#[path = "../common/verification.rs"]
+mod verification;
+use assembly::{entry, run, write_assembly};
 use std::{fmt::Write, fs, path::Path, process::Command};
 use volcanica::{
     cfg::Analyzer,
@@ -13,19 +18,14 @@ use volcanica::{
     x64::register_name,
 };
 
-fn run(dir: &Path, program: &Path, args: &[&str]) {
-    let out = Command::new(program)
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{program:?} {args:?} {} {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
+// The label doubles as the exported assembler symbol and the diagnostic
+// name. Keep the remaining fields typed by the test that consumes the row.
+macro_rules! asm_cases {
+    ($($label:ident => ($($field:expr),+ $(,)?)),+ $(,)?) => {
+        [$( (stringify!($label), $($field),+) ),+]
+    };
 }
+
 fn gcc(dir: &Path, args: &[&str]) {
     run(dir, Path::new("gcc"), args);
 }
@@ -49,13 +49,11 @@ fn assembly_image(dir: &Path, stem: &str) -> Vec<u8> {
     fs::read(dir.join(dll)).unwrap()
 }
 
-fn entry(a: &Analyzer<'_>, name: &str) -> u32 {
-    *a.map()
-        .exports
-        .iter()
-        .find(|(_, names)| names.iter().any(|s| s == name))
-        .unwrap_or_else(|| panic!("missing fixture export {name}"))
-        .0
+/// Build one temporary image for tests that only inspect the resulting bytes.
+fn assemble(stem: &str, source: impl AsRef<[u8]>) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    write_assembly(dir.path().join(format!("{stem}.s")), source).unwrap();
+    assembly_image(dir.path(), stem)
 }
 
 fn emit(name: &str, body: &Independent, local: u32, out: &mut String) {
@@ -333,31 +331,18 @@ fn opaque_calls_require_valid_frames_and_invalidate_shadow_storage() {
     let dir = tmp.path();
     let mut asm = String::from(".text\n");
     let mut exports = String::from("EXPORTS\n");
-    for (name, size, code) in [
-        ("short_home", 24, "call *%rcx"),
-        ("bad_alignment", 32, "call *%rcx"),
-        (
-            "lost_home",
-            40,
-            "movq %rdx, 24(%rsp)\ncall *%rcx\nmovq 24(%rsp), %rax",
-        ),
-        (
-            "own_slot",
-            40,
-            "movq %rdx, 32(%rsp)\ncall *%rcx\nmovq 32(%rsp), %rax",
-        ),
-        (
-            "recur",
-            40,
-            "testq %rcx,%rcx\nje 1f\ndecq %rcx\ncall recur\n1:",
-        ),
-    ] {
+    for (name, size, code) in asm_cases! {
+        short_home => (24, "call *%rcx"),
+        bad_alignment => (32, "call *%rcx"),
+        lost_home => (40, "movq %rdx, 24(%rsp)\ncall *%rcx\nmovq 24(%rsp), %rax"),
+        own_slot => (40, "movq %rdx, 32(%rsp)\ncall *%rcx\nmovq 32(%rsp), %rax"),
+        recur => (40, "testq %rcx,%rcx\nje 1f\ndecq %rcx\ncall recur\n1:"),
+    } {
         writeln!(exports, "{name}").unwrap();
         writeln!(
             asm,
             ".globl {name}
-.seh_proc {name}
-{name}:
+seh_func {name}, local=1
 subq ${size},%rsp
 .seh_stackalloc {size}
 .seh_endprologue
@@ -368,7 +353,7 @@ ret
         )
         .unwrap();
     }
-    fs::write(dir.join("frames.s"), asm).unwrap();
+    write_assembly(dir.join("frames.s"), asm).unwrap();
     fs::write(dir.join("frames.def"), exports).unwrap();
     gcc(
         dir,
@@ -413,13 +398,9 @@ fn infer_private_arguments_and_relink_native_callee() {
     let dir = tmp.path();
     let callers = r#"
 .text
-.globl offset_path
-.seh_proc offset_path
-offset_path:
-pushq %rbp
-.seh_pushreg rbp
-subq $80,%rsp
-.seh_stackalloc 80
+seh_func offset_path
+seh_push rbp
+seh_alloc 80
 leaq 64(%rsp),%rbp
 .seh_setframe rbp,64
 .seh_endprologue
@@ -428,15 +409,9 @@ movl %edx,-24(%rbp)
 call combine
 addq $80,%rsp
 popq %rbp
-ret
-.seh_endproc
+seh_return
 
-.globl joined_path
-.seh_proc joined_path
-joined_path:
-subq $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func joined_path, 56
 testb $1,%cl
 jz 1f
 movq %rcx,32(%rsp)
@@ -449,24 +424,18 @@ movl %eax,36(%rsp)
 2:
 movl %edx,40(%rsp)
 call combine
-addq $56,%rsp
-ret
-.seh_endproc
+seh_return 56
 "#;
     let callee = r#"
 .text
-.globl combine
-.seh_proc combine
-combine:
-.seh_endprologue
+seh_func combine, 0
 movl 48(%rsp),%eax
 xorq 40(%rsp),%rax
-ret
-.seh_endproc
+seh_return
 "#;
     fs::write(dir.join("paths.def"), "EXPORTS\noffset_path\njoined_path\n").unwrap();
-    fs::write(dir.join("paths.s"), callers).unwrap();
-    fs::write(dir.join("combine.s"), callee).unwrap();
+    write_assembly(dir.join("paths.s"), callers).unwrap();
+    write_assembly(dir.join("combine.s"), callee).unwrap();
     let build = || {
         gcc(
             dir,
@@ -521,7 +490,7 @@ int main(void) {
     .unwrap();
     gcc(dir, &["-O2", "check.c", "paths.a", "-o", "check.exe"]);
     run(dir, &dir.join("check.exe"), &[]);
-    fs::write(dir.join("combine.s"), asm).unwrap();
+    write_assembly(dir.join("combine.s"), asm).unwrap();
     build();
     let linked = fs::read(dir.join("paths.dll")).unwrap();
     let output = Analyzer::new(&linked).unwrap();
@@ -555,44 +524,29 @@ fn reject_unsupported_incoming_stack_claims() {
     let dir = tmp.path();
     let mut asm = String::from(".text\n");
     let mut exports = String::from("EXPORTS\n");
-    for (name, setup) in [
-        ("short_write", "movl %ecx,32(%rsp)"),
-        (
-            "skipped_write",
-            "testq %rcx,%rcx\njz 1f\nmovq %rcx,32(%rsp)\n1:",
-        ),
-        ("stale", "movq %rcx,32(%rsp)\ncall *%rax"),
-        (
-            "loop_path",
-            "movq %rcx,32(%rsp)\n1: testq %rdx,%rdx\njz 2f\ncall *%rax\njmp 1b\n2:",
-        ),
-        ("bad_base", "movq %rcx,32(%rsp)\nmovq %rax,%rsp"),
-        ("partial_alias", "movq %rcx,32(%rsp)\nmovq %rdx,(%r8)"),
-        ("public_path", "movq %rcx,32(%rsp)"),
-        ("two_sites", "movq %rcx,32(%rsp)\ncall callee_two_sites"),
-        ("tail_path", "movq %rcx,32(%rsp)"),
-        ("forward", "movq %rcx,32(%rsp)"),
-        ("partial_forward", "movq %rcx,32(%rsp)"),
-        ("conflict", "movl %ecx,32(%rsp)"),
-    ] {
+    for (name, setup) in asm_cases! {
+        short_write => ("movl %ecx,32(%rsp)"),
+        skipped_write => ("testq %rcx,%rcx\njz 1f\nmovq %rcx,32(%rsp)\n1:"),
+        stale => ("movq %rcx,32(%rsp)\ncall *%rax"),
+        loop_path => ("movq %rcx,32(%rsp)\n1: testq %rdx,%rdx\njz 2f\ncall *%rax\njmp 1b\n2:"),
+        bad_base => ("movq %rcx,32(%rsp)\nmovq %rax,%rsp"),
+        partial_alias => ("movq %rcx,32(%rsp)\nmovq %rdx,(%r8)"),
+        public_path => ("movq %rcx,32(%rsp)"),
+        two_sites => ("movq %rcx,32(%rsp)\ncall callee_two_sites"),
+        tail_path => ("movq %rcx,32(%rsp)"),
+        forward => ("movq %rcx,32(%rsp)"),
+        partial_forward => ("movq %rcx,32(%rsp)"),
+        conflict => ("movl %ecx,32(%rsp)"),
+    } {
         writeln!(exports, "{name}").unwrap();
         writeln!(
             asm,
             ".globl {name}
-.seh_proc {name}
-{name}:
-subq $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func {name}, 40, local=1
 {setup}
 call callee_{name}
-addq $40,%rsp
-ret
-.seh_endproc
-.globl callee_{name}
-.seh_proc callee_{name}
-callee_{name}:
-.seh_endprologue
+seh_return 40
+seh_func callee_{name}, 0
 movq 40(%rsp),%rax
 ret
 .seh_endproc"
@@ -610,28 +564,21 @@ ret
             asm,
             ".seh_proc root_{name}
 root_{name}:
-subq $40,%rsp
-.seh_stackalloc 40
+seh_alloc 40
 .seh_endprologue
 {store},32(%rsp)
 call first_{name}
-addq $40,%rsp
-ret
-.seh_endproc
-.seh_proc first_{name}
-first_{name}:
-.seh_endprologue
+seh_return 40
+seh_func first_{name}, 0, local=1
 jmp second_{name}
 .seh_endproc
-.seh_proc second_{name}
-second_{name}:
-.seh_endprologue
+seh_func second_{name}, 0, local=1
 jmp callee_{name}
 .seh_endproc"
         )
         .unwrap();
     }
-    fs::write(dir.join("negative.s"), asm).unwrap();
+    write_assembly(dir.join("negative.s"), asm).unwrap();
     fs::write(dir.join("negative.def"), exports).unwrap();
     gcc(
         dir,
@@ -710,8 +657,6 @@ mod origins;
 fn memory_equivalence_keeps_unknown_bytes_and_aliases() {
     use ir::Location::*;
     use volcanica::codegen::framed::CallerIndex;
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
     let mut asm = String::from(".text\n");
     for (name, op) in [
         (
@@ -724,8 +669,7 @@ fn memory_equivalence_keeps_unknown_bytes_and_aliases() {
     ] {
         writeln!(asm,".globl {name}\n.seh_proc {name}\n{name}:\nsub $40,%rsp\n.seh_stackalloc 40\n.seh_endprologue\n{op}\nadd $40,%rsp\nret\n.seh_endproc").unwrap();
     }
-    fs::write(dir.join("pairs.s"), asm).unwrap();
-    let image = assembly_image(dir, "pairs");
+    let image = assemble("pairs", asm);
     let a = Analyzer::new(&image).unwrap();
     let index = CallerIndex::build(&a).unwrap();
     let compile = |name| index.compile_with_boundaries(entry(&a, name));
@@ -774,14 +718,10 @@ mod functions;
 mod partial;
 
 const HOME_READER: &str = r#"
-.globl read_home
-.seh_proc read_home
-read_home:
-.seh_endprologue
+seh_func read_home, 0
 mov %cl,10(%rsp)
 mov 8(%rsp),%rax
-ret
-.seh_endproc
+seh_return
 "#;
 
 #[test]
@@ -792,20 +732,13 @@ fn native_home_bytes_survive_a_partial_store() {
     // Seed the caller-owned outgoing area before the call. The reader
     // observes eight arbitrary bytes and changes only byte two.
     let wrapper = r#".text
-.globl seeded
-.seh_proc seeded
-seeded:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func seeded, 40
 mov %rdx,(%rsp)
 call read_home
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#;
     let reader = HOME_READER;
-    fs::write(dir.join("seed.s"), format!("{wrapper}{reader}")).unwrap();
+    write_assembly(dir.join("seed.s"), format!("{wrapper}{reader}")).unwrap();
     fs::write(
         dir.join("check.c"),
         r#"
@@ -835,7 +768,7 @@ int main(void) {
     assert_eq!(body.memory_equivalence.as_ref().unwrap().reads.len(), 1);
     let mut asm = wrapper.to_owned();
     emit("read_home", &body, 0, &mut asm);
-    fs::write(dir.join("rebuilt.s"), asm).unwrap();
+    write_assembly(dir.join("rebuilt.s"), asm).unwrap();
     fs::rename(dir.join("seed.dll"), dir.join("original.dll")).unwrap();
     link_assembly(dir, &["rebuilt.s"], "seed.dll", None);
     run(dir, &dir.join("check.exe"), &[]);

@@ -174,9 +174,13 @@ fn cli_program_mode_and_explicit_inputs() {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
+#[path = "native/oracle.rs"]
+mod oracle;
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "gnu"))]
 #[test]
 fn fixed_native_procedures_agree_with_cpp() {
-    use std::{fmt::Write, fs};
+    use std::fmt::Write;
     // Only this built-in test program is linked. No user script or image.
     let (source, body) = pair(
         r#"
@@ -208,7 +212,6 @@ fn fixed_native_procedures_agree_with_cpp() {
     );
     let checked = body.check(&source).unwrap();
     checked.compare(&[15, 100, 6], 1000).unwrap();
-    let temp = tempfile::tempdir().unwrap();
     let rules = lang::compile_pass(RULES).unwrap();
     let optimized = program::compile_optimized(&source, Some(&rules), Default::default()).unwrap();
     let repeat = lang::compile_program(include_str!("../examples/programs/reuse.vc")).unwrap();
@@ -228,37 +231,11 @@ fn fixed_native_procedures_agree_with_cpp() {
             writeln!(asm, ".byte {byte}").unwrap();
         }
     }
-    fs::write(temp.path().join("fixture.s"), asm).unwrap();
-    fs::write(
-        temp.path().join("oracle.cpp"),
+    oracle::check(
+        &asm,
         include_str!("native/program.cpp"),
-    )
-    .unwrap();
-    let exe = temp.path().join("oracle.exe");
-    let built = Command::new("g++")
-        .current_dir(temp.path())
-        .args([
-            "-std=c++17",
-            "-O2",
-            "-static",
-            "oracle.cpp",
-            "fixture.s",
-            "-o",
-        ])
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let out = Command::new(exe).current_dir(temp.path()).output().unwrap();
-    assert!(
-        out.status.success(),
-        "native check failed {:?} {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
+        ["oracle.cpp", "fixture.s"],
+        "oracle.exe",
     );
     println!("16384 native procedure return checks passed");
     println!("32768 optimized native procedure return checks passed");

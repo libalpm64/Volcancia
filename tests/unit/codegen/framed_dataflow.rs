@@ -88,7 +88,7 @@ fn rebinding_aliases_is_order_independent_and_unknown_is_not_empty() {
 
 #[test]
 fn pending_call_states_merge_before_budget_charge_and_reopen_on_backedge() {
-    let mut flow = Worklist::new((1, 0), 7u16, intersect).coalesced();
+    let mut flow = Worklist::coalesced((1, 0), 7u16, intersect);
     assert_eq!(flow.pop(), Some((1, 0)));
     flow.send((2, 0), &7);
     flow.send((2, 0), &3);
@@ -102,4 +102,35 @@ fn pending_call_states_merge_before_budget_charge_and_reopen_on_backedge() {
     assert_eq!(flow.state((2, 1)), 4);
     flow.send((2, 0), &7);
     assert_eq!(flow.pop(), None);
+}
+
+#[test]
+fn local_predecessors_keep_parallel_paths_and_reject_invalid_targets() {
+    use crate::fixtures::{block, edge, graph, local_block};
+    use volcanica_core::cfg::{EdgeKind::*, Resolution};
+    let mut first = local_block(10, &[0x75, 0], &[(Taken, 12), (Fallthrough, 12)]);
+    first
+        .edges
+        .push(edge(10, Call, Some(12), Resolution::Block));
+    first
+        .edges
+        .push(edge(10, Jump, Some(12), Resolution::OtherRange));
+    let second = local_block(12, &[0x90], &[(Continuation, 12)]);
+    let mut g = graph(10, 15, None, vec![first, second, block(14, &[0xc3])]);
+    for at in [9, 11, 13, 15] {
+        assert!(g.block_at(at).is_none());
+    }
+    assert_eq!(g.block_index(14), Some(2));
+    let incoming = g.local_predecessors().unwrap();
+    assert_eq!(
+        incoming[&12]
+            .iter()
+            .map(|b| b.begin_rva)
+            .collect::<Vec<_>>(),
+        [10, 10, 12]
+    );
+    for invalid in [None, Some(-1), Some(1 << 32)] {
+        g.blocks[0].edges[0].target_rva = invalid;
+        assert!(g.local_predecessors().is_none());
+    }
 }

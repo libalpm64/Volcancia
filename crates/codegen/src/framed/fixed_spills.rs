@@ -404,7 +404,7 @@ fn solve_inner(
         // the back edge tests a quotient instead of an immediate limit.
         .unwrap_or(20)
         .clamp(16, 512);
-    let mut flow = Worklist::new(
+    let mut flow = Worklist::coalesced(
         (g.range.begin_rva, Phase::default()),
         Facts::default(),
         |a, b| {
@@ -416,8 +416,7 @@ fn solve_inner(
                 ),
             )
         },
-    )
-    .coalesced();
+    );
     let mut budget = SOLVE_BUDGET;
     // Join all visits, including an unknown result from any one path.
     // A budget failure discards the entire map before publication.
@@ -472,10 +471,7 @@ fn solve_inner(
         if matches!(mode, Partition::Guarded) {
             state.widen_guard(b);
         }
-        for e in &b.edges {
-            if e.resolution != Resolution::Block || e.kind == EdgeKind::Call {
-                continue;
-            }
+        for e in b.local_edges() {
             budget = budget.checked_sub(16 + state.slots.len())?;
             let mut next = state.clone();
             next.revisions = 0;
@@ -488,7 +484,7 @@ fn solve_inner(
                 span.step = u64::from(span.lo != span.hi);
             }
             if constrain(b, e.kind, &mut next.regs, &prior, true) {
-                let target = u32::try_from(e.target_rva?).ok()?;
+                let target = e.target_u32()?;
                 let phase = match mode {
                     Partition::Outer
                         if pass.visits > 0

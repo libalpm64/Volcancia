@@ -47,14 +47,7 @@ fn maximum<'a>(code: impl Iterator<Item = &'a cfg::Located>, cap: u8) -> Option<
         }
         let out = reg(*dst)?;
         let limit = match (i.mnemonic, dst, src) {
-            (
-                "movsxd",
-                Register { bits: 64, .. },
-                Register {
-                    name: "r8d",
-                    bits: 32,
-                },
-            ) if incoming => Some(cap),
+            ("movsxd", Register { bits: 64, .. }, &gpr::R8D) if incoming => Some(cap),
             ("mov", Register { bits: 64, .. }, Register { bits: 64, .. }) => max[reg(*src)?],
             ("cmovb", Register { bits: 64, .. }, Register { bits: 64, .. }) => {
                 let (left, right) = prior?;
@@ -122,19 +115,7 @@ fn case(mut bytes: &[u8], n: u8) -> Option<usize> {
         if read == full
             && written == full
             && i.mnemonic == "mov"
-            && matches!(
-                i.operands.as_slice(),
-                [
-                    Register {
-                        name: "rcx",
-                        bits: 64
-                    },
-                    Register {
-                        name: "r11",
-                        bits: 64
-                    }
-                ]
-            )
+            && matches!(i.operands.as_slice(), [gpr::RCX, gpr::R11])
         {
             continue;
         }

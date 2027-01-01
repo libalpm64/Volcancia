@@ -257,7 +257,7 @@ fn check(
             if edge.resolution != Resolution::Block {
                 return None;
             }
-            let to = u32::try_from(edge.target_rva?).ok()?;
+            let to = edge.target_u32()?;
             if to == root {
                 return None;
             }

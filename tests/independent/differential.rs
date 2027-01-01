@@ -466,43 +466,24 @@ fn execution_pilot_integers() {
 // positive cases use the same ABI as the linked integer batch.
 #[test]
 fn execution_pilot_requires_stack_and_dividend_proofs() {
-    let temp = tempfile::tempdir().unwrap();
     let mut asm = String::from(".text\n");
-    for (name, body) in [
-        ("bad_byte", "xor %edx,%edx\ndivb %cl"),
-        ("bad_word", "cbw\nidivw %cx"),
-        ("stale_high", "cwd\nmovb %cl,%dh\nidivw %cx"),
-        ("twice", "movzbl %al,%eax\ndivb %cl\ndivb %cl"),
-        ("rotate_save", "rclq %cl,%rbx"),
-        ("atomic_pc", "lock xaddq %rax,(%rsp)"),
-        ("atomic_unset", "lock cmpxchgl %r10d,8(%rsp)"),
-        ("atomic_short", "movl %ecx,8(%rsp)\nlock xaddq %rax,8(%rsp)"),
-        ("atomic_save", "movq %rcx,8(%rsp)\nlock xaddq %rbx,8(%rsp)"),
-        (
-            "bits_missing",
-            "movq %rax,16(%rsp)\nandl $127,%edx\nsubq $64,%rdx\nbtcq %rdx,16(%rsp)",
-        ),
-        (
-            "bits_pc",
-            "movq %rax,8(%rsp)\nandl $127,%edx\nsubq $64,%rdx\nbtcq %rdx,8(%rsp)",
-        ),
-        (
-            "bits_alias",
-            "andl $127,%ecx\nsubq $64,%rdx\nbtcq %rdx,16(%rsp)",
-        ),
-        (
-            "bits_unsigned",
-            "andl $127,%edx\nsubl $64,%edx\nbtcq %rdx,16(%rsp)",
-        ),
-        (
-            "bits_unbounded",
-            "andl $-1,%edx\nsubq $64,%rdx\nbtcq %rdx,16(%rsp)",
-        ),
-        (
-            "bits_ok",
-            "movq %rcx,16(%rsp)\nmovq %rcx,24(%rsp)\nandl $127,%r8d\nsubq $64,%r8\nbtsq %r8,24(%rsp)",
-        ),
-    ] {
+    for (name, body) in asm_cases! {
+        bad_byte => ("xor %edx,%edx\ndivb %cl"),
+        bad_word => ("cbw\nidivw %cx"),
+        stale_high => ("cwd\nmovb %cl,%dh\nidivw %cx"),
+        twice => ("movzbl %al,%eax\ndivb %cl\ndivb %cl"),
+        rotate_save => ("rclq %cl,%rbx"),
+        atomic_pc => ("lock xaddq %rax,(%rsp)"),
+        atomic_unset => ("lock cmpxchgl %r10d,8(%rsp)"),
+        atomic_short => ("movl %ecx,8(%rsp)\nlock xaddq %rax,8(%rsp)"),
+        atomic_save => ("movq %rcx,8(%rsp)\nlock xaddq %rbx,8(%rsp)"),
+        bits_missing => ("movq %rax,16(%rsp)\nandl $127,%edx\nsubq $64,%rdx\nbtcq %rdx,16(%rsp)"),
+        bits_pc => ("movq %rax,8(%rsp)\nandl $127,%edx\nsubq $64,%rdx\nbtcq %rdx,8(%rsp)"),
+        bits_alias => ("andl $127,%ecx\nsubq $64,%rdx\nbtcq %rdx,16(%rsp)"),
+        bits_unsigned => ("andl $127,%edx\nsubl $64,%edx\nbtcq %rdx,16(%rsp)"),
+        bits_unbounded => ("andl $-1,%edx\nsubq $64,%rdx\nbtcq %rdx,16(%rsp)"),
+        bits_ok => ("movq %rcx,16(%rsp)\nmovq %rcx,24(%rsp)\nandl $127,%r8d\nsubq $64,%r8\nbtsq %r8,24(%rsp)"),
+    } {
         writeln!(
             asm,
             ".globl {name}\n.seh_proc {name}\n{name}:\n.seh_endprologue\n{body}\nret\n.seh_endproc"
@@ -528,8 +509,7 @@ ret
         )
         .unwrap();
     }
-    fs::write(temp.path().join("proofs.s"), asm).unwrap();
-    let bytes = assembly_image(temp.path(), "proofs");
+    let bytes = assemble("proofs", asm);
     let a = Analyzer::new(&bytes).unwrap();
     let compile = |name| compile_independent(&a, entry(&a, name), 4);
     for name in ["bad_byte", "bad_word", "stale_high", "twice"] {

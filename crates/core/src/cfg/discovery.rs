@@ -225,7 +225,7 @@ impl Discovery {
                 "instruction boundary index limit exceeded"
             );
             for edge in g.edges() {
-                let Some(at) = edge.target_rva.and_then(|v| u32::try_from(v).ok()) else {
+                let Some(at) = edge.target_u32() else {
                     continue;
                 };
                 // Incoming destinations can split reached blocks, never seed the target walk.
@@ -641,7 +641,7 @@ impl Discovery {
             {
                 return Ok(Origin::ImportThunk);
             }
-            if let Some(target) = edge.target_rva.and_then(|v| u32::try_from(v).ok())
+            if let Some(target) = edge.target_u32()
                 && self.classify(analyzer.map(), target).0 == Resolution::OtherRange
             {
                 return Ok(Origin::JumpThunk);

@@ -306,21 +306,8 @@ impl Analyzer<'_> {
     ) -> Result<(Graph, BTreeSet<u32>)> {
         let graph = self.walk_split(rows, &BTreeSet::new(), decode)?;
         let mut resumes = BTreeSet::new();
-        for gap in &graph.unvisited {
-            let (lo, hi) = (gap.begin_rva, gap.end_rva);
-            if !(1..=255).contains(&hi.saturating_sub(lo))
-                || !rows.iter().any(|r| r.begin_rva < lo && hi <= r.end_rva)
-            {
-                continue;
-            }
-            let Ok(n) = graph.blocks.binary_search_by_key(&lo, |b| b.end_rva) else {
-                continue;
-            };
-            if graph.blocks[n].instructions.last().is_some_and(|l| {
-                l.instruction.flow == Flow::Trap
-                    && l.instruction.mnemonic == "int3"
-                    && l.instruction.len == 1
-            }) && !self.referenced_span(lo, hi)?
+        for (_, lo, hi) in graph.breakpoint_gaps(rows) {
+            if !self.referenced_span(lo, hi)?
                 && self
                     .indirect_targets()
                     .entries
@@ -445,26 +432,15 @@ impl Analyzer<'_> {
         // each row to its share of the joint instruction budget. Splitting
         // per row also forces a leader on a physically adjacent transition.
         let index = self.discovery()?;
-        let mut graph = Graph {
-            range: CodeRange {
+        let mut graph = Graph::empty(
+            CodeRange {
                 end_rva: end,
                 ..first.into()
             },
-            origin: Origin::Runtime,
-            exception: None,
-            blocks: vec![],
-            issues: vec![],
-            unvisited: vec![],
-        };
+            Origin::Runtime,
+        );
         for (i, &row) in rows.iter().enumerate() {
-            let mut part = Graph {
-                range: row.into(),
-                origin: Origin::Runtime,
-                exception: None,
-                blocks: vec![],
-                issues: vec![],
-                unvisited: vec![],
-            };
+            let mut part = Graph::empty(row.into(), Origin::Runtime);
             part.walk(code[i], &self.map, Some(index), &roots, counts[i], decode);
             ensure!(
                 part.issues.is_empty() && part.instructions().all(|l| seen.remove(&l.rva)),
@@ -477,7 +453,7 @@ impl Analyzer<'_> {
         self.classify_edges(&mut graph, index);
         let starts: BTreeSet<_> = graph.blocks.iter().map(|b| b.begin_rva).collect();
         for edge in graph.blocks.iter_mut().flat_map(|b| &mut b.edges) {
-            if let Some(target) = edge.target_rva.and_then(|t| u32::try_from(t).ok())
+            if let Some(target) = edge.target_u32()
                 && member(rows, target).is_some()
             {
                 ensure!(starts.contains(&target), "missing split leader");

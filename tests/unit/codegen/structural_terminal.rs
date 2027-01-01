@@ -1,16 +1,8 @@
 use super::*;
 use volcanica_core::cfg::Located;
 
-fn decode_body(mut code: &[u8], mut rva: u32) -> Vec<Located> {
-    let mut prior = vec![];
-    while !code.is_empty() {
-        let instruction = decode_typed(code, rva).unwrap();
-        code = &code[usize::from(instruction.len)..];
-        let next = rva + u32::from(instruction.len);
-        prior.push(Located { rva, instruction });
-        rva = next;
-    }
-    prior
+fn decode_body(code: &[u8], rva: u32) -> Vec<Located> {
+    crate::fixtures::block(rva, code).instructions
 }
 
 fn assignments(code: &[u8]) -> bool {

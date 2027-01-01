@@ -3,7 +3,7 @@
 mod expr;
 mod formula;
 pub mod lifted;
-pub use formula::{Argument, Evaluation, Formula, Scalar};
+pub use formula::{Argument, Evaluation, Scalar};
 mod parse;
 mod pass;
 pub mod program;
@@ -14,36 +14,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub use expr::Type;
-use expr::{Id, Node};
+use expr::{Field, Id, Node, Source};
+pub use expr::{Formula, Type};
 pub use parse::script;
 pub use parse::{compile, compile_formula, compile_pass, compile_program};
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Source {
-    Definitions,
-    Loads,
-    Stores,
-    Accesses,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Field {
-    Rva,
-    Block,
-    Id,
-    Bits,
-    Op,
-    Kind,
-    Expression,
-    Stack,
-    StackOffset,
-    Provenance,
-    Confidence,
-    ProvenBytes,
-    Uses,
-    UseCount,
-}
 
 /// A type-checked projection over one collection. Bindings share expression IDs.
 #[derive(Debug)]

@@ -23,14 +23,23 @@ const GPR32: [&str; 16] = [
     "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d",
     "r13d", "r14d", "r15d",
 ];
-const YMM: [&str; 16] = [
-    "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10",
-    "ymm11", "ymm12", "ymm13", "ymm14", "ymm15",
-];
-const XMM: [&str; 16] = [
-    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
-    "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
-];
+// The legacy and VEX encodings address the low 16 registers. EVEX can
+// address the full bank, with the same names for the low half.
+macro_rules! vector_names {
+    ($($n:literal),+) => {
+        const VECTORS: [[&str; 32]; 3] = [
+            [$(concat!("xmm", $n)),+],
+            [$(concat!("ymm", $n)),+],
+            [$(concat!("zmm", $n)),+],
+        ];
+    };
+}
+vector_names!(
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31
+);
+const XMM: [&str; 16] = *VECTORS[0].first_chunk().unwrap();
+const YMM: [&str; 16] = *VECTORS[1].first_chunk().unwrap();
 
 pub fn register_name(number: u8) -> Option<&'static str> {
     GPR64.get(number as usize).copied()

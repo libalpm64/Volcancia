@@ -100,22 +100,17 @@ fn isolated_tail_must_skip_to_a_separate_interval() {
 
 #[test]
 fn inherited_base_needs_a_unique_linear_boundary() {
-    use volcanica_core::cfg::{Block, Edge, Located};
+    use volcanica_core::cfg::Block;
     let mut blocks = [Block {
         begin_rva: 10,
         end_rva: 11,
-        instructions: vec![Located {
-            rva: 10,
-            instruction: decode_typed(&[0x90], 10).unwrap(),
-        }],
-        edges: vec![Edge {
-            from_rva: 10,
-            kind: EdgeKind::Fallthrough,
-            target_rva: Some(11),
-            resolution: Resolution::Block,
-            target_owner_rva: None,
-            slot_rva: None,
-        }],
+        instructions: vec![crate::fixtures::located(10, &[0x90])],
+        edges: vec![crate::fixtures::edge(
+            10,
+            EdgeKind::Fallthrough,
+            Some(11),
+            Resolution::Block,
+        )],
     }];
     assert!(sole_fallthrough(&blocks, 11));
     assert!(!sole_fallthrough(&blocks, 12));
@@ -142,35 +137,20 @@ fn v2_cookie_load_is_bound_to_its_original_global() {
 
 #[test]
 fn guarded_switch_requires_one_uninterrupted_selector_across_the_row() {
-    use volcanica_core::cfg::{Block, CodeRange, Edge, Located};
     let block = |start, code: &[u8], kind| {
-        let mut pc = start;
-        let mut instructions = Vec::new();
-        while pc - start < code.len() as u32 {
-            let instruction = decode_typed(&code[(pc - start) as usize..], pc).unwrap();
-            let rva = pc;
-            pc += u32::from(instruction.len);
-            instructions.push(Located { rva, instruction });
-        }
+        let mut b = crate::fixtures::block(start, code);
         let jump = kind == EdgeKind::Jump;
-        let edge = Edge {
-            from_rva: instructions.last().unwrap().rva,
+        b.edges.push(crate::fixtures::edge(
+            b.instructions.last().unwrap().rva,
             kind,
-            target_rva: (!jump).then_some(i64::from(pc)),
-            resolution: if jump {
+            (!jump).then_some(i64::from(b.end_rva)),
+            if jump {
                 Resolution::Indirect
             } else {
                 Resolution::Block
             },
-            target_owner_rva: None,
-            slot_rva: None,
-        };
-        Block {
-            begin_rva: start,
-            end_rva: pc,
-            instructions,
-            edges: vec![edge],
-        }
+        ));
+        b
     };
     let guard = block(0x1000, &[0x83, 0xf8, 7, 0x77, 0x30], EdgeKind::Fallthrough);
     let extend = block(0x1005, &[0x48, 0x98], EdgeKind::Fallthrough);
@@ -183,18 +163,7 @@ fn guarded_switch_requires_one_uninterrupted_selector_across_the_row() {
         ],
         EdgeKind::Jump,
     );
-    let mut g = Graph {
-        range: CodeRange {
-            begin_rva: 0x1000,
-            end_rva: 0x1100,
-            unwind_rva: None,
-        },
-        origin: Origin::Runtime,
-        blocks: vec![guard, extend, lookup],
-        unvisited: vec![],
-        exception: None,
-        issues: vec![],
-    };
+    let mut g = crate::fixtures::graph(0x1000, 0x1100, None, vec![guard, extend, lookup]);
     let rows = BTreeSet::from([0x1007]);
     let prove = |g: &Graph, cases: &BTreeSet<u32>, base, clear| {
         let b = row_dispatch(g, &g.blocks[2], &rows, cases)?;
@@ -583,7 +552,7 @@ fn leaf_call_requires_synchronized_traps_without_a_left_tiling() {
 
 #[test]
 fn runtime_table_base_is_rechecked_on_new_case_edges() {
-    use volcanica_core::cfg::{Block, CodeRange, Edge, Located};
+    use volcanica_core::cfg::{Block, CodeRange, Located};
     let make = |pc: u32, code: &[u8], next: Option<u32>| {
         let instruction = decode_typed(code, pc).unwrap();
         let end_rva = pc + u32::from(instruction.len);
@@ -594,22 +563,20 @@ fn runtime_table_base_is_rechecked_on_new_case_edges() {
                 rva: pc,
                 instruction,
             }],
-            edges: vec![Edge {
-                from_rva: pc,
-                kind: if next.is_some() {
+            edges: vec![crate::fixtures::edge(
+                pc,
+                if next.is_some() {
                     EdgeKind::Fallthrough
                 } else {
                     EdgeKind::Jump
                 },
-                resolution: if next.is_some() {
+                next.map(i64::from),
+                if next.is_some() {
                     Resolution::Block
                 } else {
                     Resolution::Indirect
                 },
-                target_rva: next.map(i64::from),
-                target_owner_rva: None,
-                slot_rva: None,
-            }],
+            )],
         }
     };
     let g = Graph {

@@ -333,7 +333,7 @@ impl TerminalPadding {
             if !seen.insert(pc) {
                 continue;
             }
-            let b = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+            let b = g.block_at(pc)?;
             let last = b.instructions.last()?;
             if b.edges.is_empty() {
                 if matches!(
@@ -358,7 +358,7 @@ impl TerminalPadding {
             // continuation if the preceding call independently cannot
             // return. Another edge into that breakpoint still fails.
             if last.instruction.flow == Flow::Call
-                && let Ok(next) = g.blocks.binary_search_by_key(&b.end_rva, |b| b.begin_rva)
+                && let Some(next) = g.block_index(b.end_rva)
                 && g.blocks[next]
                     .instructions
                     .first()
@@ -378,7 +378,7 @@ impl TerminalPadding {
                     continue;
                 }
                 if edge.resolution == Resolution::Block {
-                    pending.push(u32::try_from(edge.target_rva?).ok()?);
+                    pending.push(edge.target_u32()?);
                     continue;
                 }
                 let target = match (edge.kind, edge.resolution) {
@@ -387,7 +387,7 @@ impl TerminalPadding {
                         Resolution::OtherRange
                         | Resolution::InferredEntry
                         | Resolution::ExecutableGap,
-                    ) => u32::try_from(edge.target_rva?).ok()?,
+                    ) => edge.target_u32()?,
                     (EdgeKind::Continuation, Resolution::RangeEnd)
                         if last.instruction.flow == Flow::Call =>
                     {
@@ -454,7 +454,7 @@ pub(super) fn check(
     } else {
         ProofUse::Padding
     };
-    let Some(entry) = call.target_rva.and_then(|v| u32::try_from(v).ok()) else {
+    let Some(entry) = call.target_u32() else {
         let [.., caller, _] = g.blocks.as_slice() else {
             return Ok(None);
         };

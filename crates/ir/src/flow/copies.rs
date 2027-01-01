@@ -340,11 +340,13 @@ impl<'a> Copies<'a> {
                         }
                         Op::Extract { source, offset } => pending.push((source, bit + offset)),
                         Op::Insert { base, part, offset } => {
-                            if bit >= offset && bit - offset < self.ty(part)?.bits() {
-                                pending.push((part, bit - offset));
-                            } else {
-                                pending.push((base, bit))
-                            }
+                            pending.push(crate::ir::inserted_slice(
+                                base,
+                                part,
+                                offset,
+                                self.ty(part)?,
+                                bit..bit + 1,
+                            )?)
                         }
                         Op::Extend { source, .. } if bit < self.ty(source)?.bits() => {
                             pending.push((source, bit))

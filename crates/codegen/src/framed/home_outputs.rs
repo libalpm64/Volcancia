@@ -37,16 +37,7 @@ fn output(a: &Analyzer<'_>, b: &cfg::Block, frame: &Frame) -> Option<(u32, Optio
             return None;
         }
         match (i.mnemonic, i.operands.as_slice()) {
-            (
-                "lea",
-                [
-                    Register {
-                        name: "rcx",
-                        bits: 64,
-                    },
-                    base_mem!(base, disp, _),
-                ],
-            ) => {
+            ("lea", [gpr::RCX, base_mem!(base, disp, _)]) => {
                 let start = frame.entry_base(base)?.checked_add(*disp)?;
                 let bytes = mask(frame, start, 8)?;
                 return Some((bytes, n.checked_sub(1).map(|i| setup[i].rva)));
@@ -129,7 +120,7 @@ fn covered_on_every_path(f: &Function, transfers: &BTreeMap<u32, (u32, u32)>) ->
             flow.send(edge.rva, &(incoming | out));
         }
     }
-    flow.len() == f.blocks.len()
+    flow.reached_count() == f.blocks.len()
 }
 
 // Find the precise starts of home objects passed to a paired call. A
@@ -189,21 +180,7 @@ pub(super) fn passed_starts(
         if i.flow != Flow::Next
             || i.modifier.is_some()
             || i.repeat_width().is_some()
-            || !matches!(
-                i.mnemonic,
-                "lea"
-                    | "mov"
-                    | "movzx"
-                    | "movsx"
-                    | "movsxd"
-                    | "xor"
-                    | "and"
-                    | "or"
-                    | "add"
-                    | "sub"
-                    | "inc"
-                    | "dec"
-            )
+            || !ops::Proof::HomeOutput.allows(i.mnemonic)
         {
             break;
         }
@@ -320,10 +297,9 @@ pub(super) fn paired_homes(
         before != *old
     });
     while let Some(at) = flow.pop() {
-        let Ok(idx) = g.blocks.binary_search_by_key(&at, |b| b.begin_rva) else {
+        let Some(b) = g.block_at(at) else {
             return false;
         };
-        let b = &g.blocks[idx];
         let (mut bytes, starts) = flow.state(at);
         for loc in &b.instructions {
             let Some(op) = needed.get(&loc.rva) else {
@@ -361,5 +337,5 @@ pub(super) fn paired_homes(
             flow.send(edge.rva, &out);
         }
     }
-    found.len() == needed.len() && flow.len() == f.blocks.len()
+    found.len() == needed.len() && flow.reached_count() == f.blocks.len()
 }

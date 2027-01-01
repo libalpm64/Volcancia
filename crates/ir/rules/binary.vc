@@ -1,0 +1,216 @@
+// The compiler expands helpers for element arithmetic. Operations spanning
+// elements or using comparisons and shifts retain specialized lowering.
+fn and_not(a: u64, b: u64) { return ~a & b }
+fn equal(v: u64) { return ((v | -v) >> 63) - 1 }
+fn left(v: u64, n: u64) { return (v << (n & 63)) & equal(n >> 6) }
+fn right(v: u64, n: u64) { return (v >> (n & 63)) & equal(n >> 6) }
+fn arithmetic(v: i64, n: u64) { return v >> ((n | ~equal(n >> 6)) & 63) }
+
+// Inputs are at most 32 bits, so all differences fit in i64.
+fn greater(a: i64, b: i64) { return (b - a) >> 63 }
+fn minimum(a: i64, b: i64) { return b + ((a - b) & greater(b, a)) }
+fn maximum(a: i64, b: i64) { return a - ((a - b) & greater(b, a)) }
+fn sat8(v: i64) { return maximum(-128, minimum(127, v)) }
+fn sat16(v: i64) { return maximum(-32768, minimum(32767, v)) }
+fn usat8(v: i64) { return maximum(0, minimum(255, v)) }
+fn usat16(v: i64) { return maximum(0, minimum(65535, v)) }
+
+// Every shuffle and pack restarts at the next 128-bit group.
+fn choose(a: u64, b: u64, index: u64) { return a ^ ((a ^ b) & -(index & 1)) }
+fn at(a: u64, b: u64, pos: u64) { return choose(a, b, pos >> 6) >> (pos & 63) }
+fn dword(a: u64, b: u64, pos: u64, ctl: u64) {
+    return at(a, b, ((ctl >> (pos >> 4)) & 3) << 5)
+}
+fn word(v: u64, pos: u64, ctl: u64) {
+    return v >> (((ctl >> ((pos & 63) >> 3)) & 3) << 4)
+}
+
+fn zip(a: u64, b: u64, pos: u64, width: u64) {
+    return choose(a, b, pos / width) >> ((pos / (2 * width)) * width)
+}
+fn gap(a: u64, b: u64) {
+    let delta = i64(u8(a)) - i64(u8(b))
+    return maximum(delta, -delta)
+}
+fn sum_gaps(a: u64, b: u64) {
+    return gap(a, b) + gap(a >> 8, b >> 8) + gap(a >> 16, b >> 16) + gap(a >> 24, b >> 24)
+        + gap(a >> 32, b >> 32) + gap(a >> 40, b >> 40) + gap(a >> 48, b >> 48) + gap(a >> 56, b >> 56)
+}
+
+// Packed operations on a single element, low bits first.
+// The result width is also the stride within each packed word.
+let x = symbolic<u64>("x")
+let y = symbolic<u64>("y")
+let count = symbolic<u64>("count")
+let bit = symbolic<u64>("bit")
+let narrow = symbolic<u64>("narrow")
+let x0 = symbolic<u64>("x0")
+let x1 = symbolic<u64>("x1")
+let y0 = symbolic<u64>("y0")
+let y1 = symbolic<u64>("y1")
+let half = bit >> 6
+let lo = choose(x0, y0, half)
+let hi = choose(x1, y1, half)
+let pair = at(lo, hi, (bit & 63) << 1)
+let sum = x + y
+let difference = x - y
+let product = x * y
+emit {
+    paddb: u8(sum),
+    paddw: u16(sum),
+    paddd: u32(sum),
+    vpaddd: u32(sum),
+    paddq: u64(sum),
+    vpaddq: u64(sum),
+
+    psubb: u8(difference),
+    psubw: u16(difference),
+    psubd: u32(difference),
+    vpsubd: u32(difference),
+    psubq: u64(difference),
+    vpsubq: u64(difference),
+
+    pand: u64(x & y),
+    vpand: u64(x & y),
+    andps: u64(x & y),
+    vandps: u64(x & y),
+    andpd: u64(x & y),
+    vandpd: u64(x & y),
+
+    por: u64(x | y),
+    vpor: u64(x | y),
+    orps: u64(x | y),
+    vorps: u64(x | y),
+    orpd: u64(x | y),
+    vorpd: u64(x | y),
+
+    pxor: u64(x ^ y),
+    vpxor: u64(x ^ y),
+    xorps: u64(x ^ y),
+    vxorps: u64(x ^ y),
+    xorpd: u64(x ^ y),
+    vxorpd: u64(x ^ y),
+
+    psllw: u16(left(x, count)),
+    vpsllw: u16(left(x, count)),
+    pslld: u32(left(x, count)),
+    vpslld: u32(left(x, count)),
+    psllq: u64(left(x, count)),
+    vpsllq: u64(left(x, count)),
+    psrlw: u16(right(u64(u16(x)), count)),
+    psrld: u32(right(u64(u32(x)), count)),
+    vpsrld: u32(right(u64(u32(x)), count)),
+    psrlq: u64(right(u64(u64(x)), count)),
+    vpsrlq: u64(right(u64(u64(x)), count)),
+    psraw: u16(arithmetic(i64(i16(x)), count)),
+    psrad: u32(arithmetic(i64(i32(x)), count)),
+    vpsrad: u32(arithmetic(i64(i32(x)), count)),
+
+    pcmpeqb: u8(equal(u64(u8(x ^ y)))),
+    vpcmpeqb: u8(equal(u64(u8(x ^ y)))),
+    pcmpeqw: u16(equal(u64(u16(x ^ y)))),
+    vpcmpeqw: u16(equal(u64(u16(x ^ y)))),
+    pcmpeqd: u32(equal(u64(u32(x ^ y)))),
+    vpcmpeqq: u64(equal(u64(u64(x ^ y)))),
+    pcmpgtb: u8(greater(i64(i8(x)), i64(i8(y)))),
+    pcmpgtw: u16(greater(i64(i16(x)), i64(i16(y)))),
+    pcmpgtd: u32(greater(i64(i32(x)), i64(i32(y)))),
+
+    pminsb: u8(minimum(i64(i8(x)), i64(i8(y)))),
+    pmaxsb: u8(maximum(i64(i8(x)), i64(i8(y)))),
+    pminub: u8(minimum(i64(u8(x)), i64(u8(y)))),
+    pmaxub: u8(maximum(i64(u8(x)), i64(u8(y)))),
+    pminsw: u16(minimum(i64(i16(x)), i64(i16(y)))),
+    pmaxsw: u16(maximum(i64(i16(x)), i64(i16(y)))),
+    pminuw: u16(minimum(i64(u16(x)), i64(u16(y)))),
+    pmaxuw: u16(maximum(i64(u16(x)), i64(u16(y)))),
+    pminsd: u32(minimum(i64(i32(x)), i64(i32(y)))),
+    pmaxsd: u32(maximum(i64(i32(x)), i64(i32(y)))),
+    pminud: u32(minimum(i64(u32(x)), i64(u32(y)))),
+    pmaxud: u32(maximum(i64(u32(x)), i64(u32(y)))),
+
+    paddsb: u8(sat8(i64(i8(x)) + i64(i8(y)))),
+    psubsb: u8(sat8(i64(i8(x)) - i64(i8(y)))),
+    paddsw: u16(sat16(i64(i16(x)) + i64(i16(y)))),
+    psubsw: u16(sat16(i64(i16(x)) - i64(i16(y)))),
+    paddusb: u8(usat8(i64(u8(x)) + i64(u8(y)))),
+    psubusb: u8(usat8(i64(u8(x)) - i64(u8(y)))),
+    paddusw: u16(usat16(i64(u16(x)) + i64(u16(y)))),
+    psubusw: u16(usat16(i64(u16(x)) - i64(u16(y)))),
+
+    pmovsxbw: u16(i8(narrow >> (bit / 2))),
+    pmovsxbd: u32(i8(narrow >> (bit / 4))),
+    pmovsxbq: u64(i8(narrow >> (bit / 8))),
+    pmovsxwd: u32(i16(narrow >> (bit / 2))),
+    pmovsxwq: u64(i16(narrow >> (bit / 4))),
+    pmovsxdq: u64(i32(narrow >> (bit / 2))),
+    vpmovsxdq: u64(i32(narrow >> (bit / 2))),
+    pmovzxbw: u16(u8(narrow >> (bit / 2))),
+    pmovzxbd: u32(u8(narrow >> (bit / 4))),
+    pmovzxbq: u64(u8(narrow >> (bit / 8))),
+    pmovzxwd: u32(u16(narrow >> (bit / 2))),
+    pmovzxwq: u64(u16(narrow >> (bit / 4))),
+    pmovzxdq: u64(u32(narrow >> (bit / 2))),
+    vpmovzxdq: u64(u32(narrow >> (bit / 2))),
+
+    packsswb: u8(sat8(i64(i16(pair)))),
+    packuswb: u8(usat8(i64(i16(pair)))),
+    packssdw: u16(sat16(i64(i32(pair)))),
+    packusdw: u16(usat16(i64(i32(pair)))),
+
+    pmullw: u16(product),
+    pmulld: u32(product),
+    pmulhw: u16((i64(i16(x)) * i64(i16(y))) >> 16),
+    pmulhuw: u16((u64(u16(x)) * u64(u16(y))) >> 16),
+    pmulhrsw: u16((i64(i16(x)) * i64(i16(y)) + 16384) >> 15),
+    pmuldq: u64(i64(i32(x)) * i64(i32(y))),
+    pmuludq: u64(u64(u32(x)) * u64(u32(y))),
+    vpmuludq: u64(u64(u32(x)) * u64(u32(y))),
+    pmaddwd: u32(i64(i16(x)) * i64(i16(y)) + i64(i16(x >> 16)) * i64(i16(y >> 16))),
+    pmaddubsw: u16(sat16(i64(u8(x)) * i64(i8(y)) + i64(u8(x >> 8)) * i64(i8(y >> 8)))),
+
+    pavgb: u8((u64(u8(x)) + u64(u8(y)) + 1) >> 1),
+    pavgw: u16((u64(u16(x)) + u64(u16(y)) + 1) >> 1),
+    pabsb: u8(maximum(i64(i8(y)), -i64(i8(y)))),
+    pabsw: u16(maximum(i64(i16(y)), -i64(i16(y)))),
+    pabsd: u32(maximum(i64(i32(y)), -i64(i32(y)))),
+
+    pandn: u64(and_not(x, y)),
+    andnps: u64(and_not(x, y)),
+    andnpd: u64(and_not(x, y)),
+    vandnpd: u64(and_not(x, y)),
+
+    pshufd: u32(dword(y0, y1, bit, count)),
+    vpshufd: u32(dword(y0, y1, bit, count)),
+    shufps: u32(dword(lo, hi, bit, count)),
+    vshufps: u32(dword(lo, hi, bit, count)),
+    shufpd: u64(choose(lo, hi, count >> half)),
+    pshuflw: u16(choose(word(y0, bit, count), y, half)),
+    pshufhw: u16(choose(y, word(y1, bit, count), half)),
+    pshufb: u8(at(x0, x1, (y & 15) << 3) & equal((y >> 7) & 1)),
+    vpshufb: u8(at(x0, x1, (y & 15) << 3) & equal((y >> 7) & 1)),
+
+    punpcklbw: u8(zip(x0, y0, bit, 8)),
+    punpckhbw: u8(zip(x1, y1, bit, 8)),
+    punpcklwd: u16(zip(x0, y0, bit, 16)),
+    punpckhwd: u16(zip(x1, y1, bit, 16)),
+    punpckldq: u32(zip(x0, y0, bit, 32)),
+    vpunpckldq: u32(zip(x0, y0, bit, 32)),
+    punpckhdq: u32(zip(x1, y1, bit, 32)),
+    unpcklps: u32(zip(x0, y0, bit, 32)),
+    unpckhps: u32(zip(x1, y1, bit, 32)),
+    punpcklqdq: u64(choose(x0, y0, half)),
+    punpckhqdq: u64(choose(x1, y1, half)),
+    unpcklpd: u64(choose(x0, y0, half)),
+    vunpcklpd: u64(choose(x0, y0, half)),
+    unpckhpd: u64(choose(x1, y1, half)),
+    movlhps: u64(choose(x0, y0, half)),
+    movhlps: u64(choose(y1, x1, half)),
+
+    pblendw: u16(choose(x, y, count >> (bit / 16))),
+    blendps: u32(choose(x, y, count >> (bit / 32))),
+    blendpd: u64(choose(x, y, count >> (bit / 64))),
+    phaddd: u32(pair + (pair >> 32)),
+    phsubd: u32(pair - (pair >> 32)),
+    psadbw: u64(sum_gaps(x, y))
+}

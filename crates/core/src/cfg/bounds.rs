@@ -2494,7 +2494,7 @@ fn narrow_index(
             if edge.target_rva != Some(b.begin_rva.into()) {
                 continue;
             }
-            if edge.resolution != Resolution::Block || edge.kind == EdgeKind::Call {
+            if !edge.is_local_successor() {
                 return false;
             }
             let Some((last, body)) = from.instructions.split_last() else {

@@ -21,25 +21,12 @@ fn define(types: &mut Types, block: u32, value: Value, ty: Type) -> Result<()> {
 
 fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
     let ty = d.ty;
-    let memory = |range, alignment| match range {
-        super::RangeTag::Vector512Start => ty == Type::I64 && matches!(alignment, 1 | 64),
-        super::RangeTag::Vector256Start => ty == Type::I64 && matches!(alignment, 1 | 32),
-        super::RangeTag::StreamingVector512Start => {
-            matches!(d.op, Op::Store { .. }) && ty == Type::I64 && alignment == 64
-        }
-        super::RangeTag::StreamingVector256Start => {
-            matches!(d.op, Op::Store { .. }) && ty == Type::I64 && alignment == 32
-        }
-        super::RangeTag::StreamingVectorStart => {
-            matches!(d.op, Op::Store { .. }) && ty == Type::I64 && alignment == 16
-        }
-        super::RangeTag::Streaming => {
-            matches!(d.op, Op::Store { .. })
-                && matches!(ty, Type::I32 | Type::I64)
-                && alignment == 1
-        }
-        super::RangeTag::VectorStart => ty == Type::I64 && matches!(alignment, 1 | 16),
-        _ => ty != Type::I1 && alignment == 1,
+    let store = matches!(d.op, Op::Store { .. });
+    let memory = |range: super::RangeTag, alignment| match range.access_shape() {
+        (0, false) => ty != Type::I1 && alignment == 1,
+        (0, true) => store && matches!(ty, Type::I32 | Type::I64) && alignment == 1,
+        (span, false) => ty == Type::I64 && (alignment == 1 || alignment == span),
+        (span, true) => store && ty == Type::I64 && alignment == span,
     };
     let fits = |source: Type, part: Type, offset: u8| {
         u16::from(offset) + u16::from(part.bits()) <= u16::from(source.bits())
@@ -75,15 +62,8 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
             count,
             backwards,
             element,
-        } => {
-            element != Type::I1
-                && ty == Type::I64
-                && get(dst)? == Type::I64
-                && get(source)? == element
-                && get(count)? == Type::I64
-                && get(backwards)? == Type::I1
         }
-        Op::RepeatString {
+        | Op::RepeatString {
             dst,
             source,
             count,
@@ -91,10 +71,15 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
             element,
             ..
         } => {
+            let (result, input) = if matches!(d.op, Op::ScanString { .. }) {
+                (Type::I64, element)
+            } else {
+                (Type::I1, Type::I64)
+            };
             element != Type::I1
-                && ty == Type::I1
+                && ty == result
                 && get(dst)? == Type::I64
-                && get(source)? == Type::I64
+                && get(source)? == input
                 && get(count)? == Type::I64
                 && get(backwards)? == Type::I1
         }
@@ -138,7 +123,7 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
                 }
         }
         Op::LFence | Op::SystemBarrier { .. } => ty == Type::I1,
-        Op::KnownPrefix { source } => ty == get(source)?,
+        Op::KnownPrefix { source } | Op::Not { source } => ty == get(source)?,
         Op::ByteSwap { source } => matches!(ty, Type::I32 | Type::I64) && get(source)? == ty,
         Op::FlagPreserve {
             input,
@@ -174,7 +159,6 @@ fn check_op(d: &Definition, get: impl Fn(Value) -> Result<Type>) -> Result<()> {
         Op::Extract { source, offset } => fits(get(source)?, ty, offset),
         Op::Insert { base, part, offset } => get(base)? == ty && fits(ty, get(part)?, offset),
         Op::Extend { source, .. } => get(source)?.bits() < ty.bits(),
-        Op::Not { source } => get(source)? == ty,
         Op::FlagBundle {
             kind,
             lhs,
@@ -480,7 +464,7 @@ impl Function {
                             "invalid frontier expression at {at:#x}"
                         );
                     }
-                    let call = matches!(f.transfer, Transfer::DirectCall | Transfer::IndirectCall);
+                    let call = f.transfer.is_call();
                     if call {
                         ensure!(
                             site.condition.is_none()

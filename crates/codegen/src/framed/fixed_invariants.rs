@@ -3,7 +3,6 @@
 //! stabilizes. The resulting bound is used only for the memory footprint.
 use super::*;
 use Operand::{Immediate, Memory, Register};
-use std::collections::VecDeque;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Span {
@@ -628,24 +627,67 @@ impl Bounds {
         }
     }
 
-    // Only pay for partitioning on a relocation retry that still lacks
-    // a useful bound after ordinary register and spill propagation.
-    pub(super) fn early_iterations(&self, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
-        self.reloaded.as_ref()?;
-        self.iterations
-            .get_or_init(|| spills::solve(g, spills::Partition::Global))
+    // Keep the most recent proof even when it exceeds the private frame.
+    // The caller may still establish a checked incoming home interval.
+    pub(super) fn access_range(
+        &self,
+        compiler: &RangeCompiler<'_, '_>,
+        g: &cfg::Graph,
+        pc: u32,
+        relocated: bool,
+        usable: u32,
+    ) -> Option<(u64, u64)> {
+        let mut best = self.range(g, pc, relocated);
+        if !relocated || self.reloaded.is_none() {
+            return best;
+        }
+        let fits = |(_, hi)| hi <= u64::from(usable);
+        for retry in [
+            Self::reloaded,
+            Self::early_iterations,
+            Self::local_iterations,
+        ] {
+            if best.is_some_and(fits) {
+                return best;
+            }
+            best = retry(self, g, pc).or(best);
+        }
+        if best.is_some_and(fits) {
+            return best;
+        }
+        self.guarded
+            .get_or_init(|| spills::guarded(g, &leaf_limits::limits(compiler.image_analyzer(), g)))
+            .as_ref()
+            .and_then(|m| m.get(&pc))
+            .copied()
+            .or(best)
+    }
+
+    fn partition(
+        cache: &Cache,
+        g: &cfg::Graph,
+        pc: u32,
+        mode: spills::Partition,
+    ) -> Option<(u64, u64)> {
+        cache
+            .get_or_init(|| spills::solve(g, mode))
             .as_ref()?
             .get(&pc)
             .copied()
     }
 
+    pub(super) fn reloaded(&self, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
+        Self::partition(self.reloaded.as_ref()?, g, pc, spills::Partition::Merged)
+    }
+
+    pub(super) fn early_iterations(&self, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
+        self.reloaded.as_ref()?;
+        Self::partition(&self.iterations, g, pc, spills::Partition::Global)
+    }
+
     pub(super) fn local_iterations(&self, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
         self.reloaded.as_ref()?;
-        self.local
-            .get_or_init(|| spills::solve(g, spills::Partition::Local))
-            .as_ref()
-            .and_then(|m| m.get(&pc))
-            .copied()
+        Self::partition(&self.local, g, pc, spills::Partition::Local)
             .or_else(|| self.outer_iterations(g, pc))
     }
 
@@ -654,29 +696,7 @@ impl Bounds {
         g: &cfg::Graph,
         pc: u32,
     ) -> Option<(u64, u64)> {
-        self.outer
-            .get_or_init(|| spills::solve(g, spills::Partition::Outer))
-            .as_ref()?
-            .get(&pc)
-            .copied()
-    }
-
-    pub(super) fn guarded(&self, a: &Analyzer<'_>, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
-        self.reloaded.as_ref()?;
-        self.guarded
-            .get_or_init(|| spills::guarded(g, &leaf_limits::limits(a, g)))
-            .as_ref()?
-            .get(&pc)
-            .copied()
-    }
-
-    pub(super) fn reloaded(&self, g: &cfg::Graph, pc: u32) -> Option<(u64, u64)> {
-        self.reloaded
-            .as_ref()?
-            .get_or_init(|| spills::solve(g, spills::Partition::Merged))
-            .as_ref()?
-            .get(&pc)
-            .copied()
+        Self::partition(&self.outer, g, pc, spills::Partition::Outer)
     }
 
     #[cfg(test)]
@@ -842,6 +862,35 @@ pub(in crate::framed) fn copy_loops(g: &cfg::Graph) -> Option<BTreeMap<u32, Copy
     (!copies.is_empty()).then_some(copies)
 }
 
+// Revision counts belong to the destination block. Do not carry the
+// predecessor's count over an edge or charge a stable join.
+#[derive(Clone)]
+struct Entry {
+    regs: State,
+    revisions: usize,
+}
+
+impl Entry {
+    fn new(regs: State) -> Self {
+        Self { regs, revisions: 0 }
+    }
+
+    fn merge(&mut self, incoming: &Self) -> bool {
+        let before = self.regs;
+        for (old, new) in self.regs.iter_mut().zip(incoming.regs) {
+            *old = match (new, *old) {
+                (Some(x), Some(y)) if self.revisions < 256 || x.join(y) == y => Some(x.join(y)),
+                _ => None,
+            };
+        }
+        if before == self.regs {
+            return false;
+        }
+        self.revisions += 1;
+        true
+    }
+}
+
 fn solve_with_loops(
     g: &cfg::Graph,
     relocated: bool,
@@ -855,16 +904,14 @@ fn solve_with_loops(
         return None;
     }
     let mut budget = SOLVE_BUDGET;
-    let mut state = BTreeMap::from([(g.range.begin_rva, [None; 16])]);
-    let mut queue = VecDeque::from([g.range.begin_rva]);
+    let mut flow = Worklist::new(g.range.begin_rva, Entry::new([None; 16]), Entry::merge);
     let blocks: BTreeMap<_, _> = g.blocks.iter().map(|b| (b.begin_rva, b)).collect();
-    let mut visits = BTreeMap::new();
     let mut loop_bodies = BTreeMap::new();
     let mut loop_budget = 1_000_000usize;
-    while let Some(at) = queue.pop_front() {
+    while let Some(at) = flow.pop() {
         let b = blocks.get(&at)?;
         budget = budget.checked_sub(1 + b.instructions.len() + b.edges.len() * 16)?;
-        let mut after = state[&at];
+        let mut after = flow.get(at).regs;
         let mut prior = [None; 16];
         let unrolled = if relocated {
             counted_loop(b, after, &mut loop_budget)
@@ -885,38 +932,22 @@ fn solve_with_loops(
                 step(&l.instruction, &mut after, relocated);
             }
         }
-        for e in &b.edges {
+        for e in b.local_edges() {
             if unrolled.is_some() && e.kind == EdgeKind::Taken {
                 continue;
             }
 
-            if e.resolution != Resolution::Block || e.kind == EdgeKind::Call {
-                continue;
-            }
-            let pc = u32::try_from(e.target_rva?).ok()?;
+            let pc = e.target_u32()?;
             let mut next = after;
             if unrolled.is_none() && !constrain(b, e.kind, &mut next, &prior, relocated) {
                 continue;
             }
-            if let Some(old) = state.get(&pc) {
-                let count = visits.entry(pc).or_insert(0usize);
-                for (d, &v) in next.iter_mut().zip(old) {
-                    *d = match (*d, v) {
-                        (Some(x), Some(y)) if *count < 256 || x.join(y) == y => Some(x.join(y)),
-                        _ => None,
-                    };
-                }
-                if next == *old {
-                    continue;
-                }
-                *count += 1;
-            }
-            state.insert(pc, next);
-            queue.push_back(pc);
+            flow.send(pc, &Entry::new(next));
         }
     }
     let mut bounds = Facts::default();
-    for (at, mut s) in state {
+    for (at, entry) in flow.into_states() {
+        let mut s = entry.regs;
         if let Some(body) = loop_bodies.get(&at) {
             record(blocks[&at], s);
             s = *body;

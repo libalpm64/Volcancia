@@ -48,34 +48,25 @@ impl<'a> Expressions<'a> {
             for d in &b.definitions {
                 definitions.insert(d.value, (block, d));
             }
-            for (&location, &value) in &b.params {
+            let mut input = |location: Location, value, source| {
                 inputs.insert(
                     value,
                     Input {
                         value,
                         block,
                         bits: location.ty().bits(),
-                        source: Source::Parameter {
-                            location,
-                            entry: block == f.range.begin_rva,
-                        },
+                        source,
                     },
                 );
+            };
+            let entry = block == f.range.begin_rva;
+            for (&location, &value) in &b.params {
+                input(location, value, Source::Parameter { location, entry });
             }
             if let Exit::Call { site } = &b.exit {
+                let site_rva = b.exit_rva;
                 for (&location, &value) in &site.outputs {
-                    inputs.insert(
-                        value,
-                        Input {
-                            value,
-                            block,
-                            bits: location.ty().bits(),
-                            source: Source::CallResult {
-                                location,
-                                site_rva: b.exit_rva,
-                            },
-                        },
-                    );
+                    input(location, value, Source::CallResult { location, site_rva });
                 }
             }
         }

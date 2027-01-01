@@ -1,5 +1,5 @@
 //! Conservative constant propagation and dead SSA removal with ordered effects.
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -58,8 +58,8 @@ impl Facts {
         for (&loc, id) in &f.blocks[&entry].params {
             facts.slots[id.0 as usize].0 = loc.ty();
         }
-        let mut queue = VecDeque::from([entry]);
-        let mut pending = facts.reachable.clone();
+        let mut queue = crate::ir::dataflow::Worklist::coalesced();
+        queue.schedule(entry);
         // A loop can weaken a dominating store without changing any of
         // the parameters of its reader. Track that extra dependency too.
         let mut readers = HashMap::<Value, BTreeSet<u32>>::new();
@@ -82,8 +82,7 @@ impl Facts {
             }
         }
         let mut budget = 16_000_000usize;
-        while let Some(at) = queue.pop_front() {
-            pending.remove(&at);
+        while let Some(at) = queue.pop() {
             let block = &f.blocks[&at];
             budget = budget
                 .checked_sub(1 + block.params.len() + block.definitions.len())
@@ -95,8 +94,8 @@ impl Facts {
                         && let Some(users) = readers.get(&d.value)
                     {
                         for &user in users {
-                            if facts.reachable.contains(&user) && pending.insert(user) {
-                                queue.push_back(user);
+                            if facts.reachable.contains(&user) {
+                                queue.schedule(user);
                             }
                         }
                     }
@@ -153,8 +152,8 @@ impl Facts {
                     *ty = loc.ty();
                     *bits = next;
                 }
-                if changed && pending.insert(rva) {
-                    queue.push_back(rva);
+                if changed {
+                    queue.schedule(rva);
                 }
             }
         }
@@ -207,6 +206,20 @@ fn identity(d: &Definition, ops: &HashMap<u32, Op>, facts: &Facts) -> Option<Val
     }
 }
 
+/// A common replacement must not turn unrelated partial values into
+/// evidence of equality. Forwarding can still merge proven constants.
+fn merged_operands(op: Op, resolve: impl Fn(Value) -> Value) -> Option<Value> {
+    let Op::Binary { kind, lhs, rhs } = op else {
+        return None;
+    };
+    kind.same_input_result()?;
+    if lhs == rhs {
+        return None;
+    }
+    let next = resolve(lhs);
+    (next == resolve(rhs)).then_some(next)
+}
+
 fn forward(
     block: &mut Block,
     facts: &Facts,
@@ -219,14 +232,7 @@ fn forward(
     let before = stats.forwarded_uses;
     for d in &mut block.definitions {
         let resolve = |v: Value| aliases.get(&v).copied().unwrap_or((v, false));
-        // The interpreter recognizes x-x, x^x and comparisons of the same
-        // SSA ID even when some bits are unknown. Do not create new evidence
-        // of equality by combining two different partial operands.
-        let sensitive = matches!(d.op, Op::Binary {
-            kind: Binary::Eq | Binary::Ult | Binary::Sub | Binary::Xor, lhs, rhs
-        } if lhs != rhs && resolve(lhs).0 == resolve(rhs).0
-            && facts.constant(resolve(lhs).0).is_none());
-        if !sensitive {
+        if merged_operands(d.op, |v| resolve(v).0).is_none_or(|v| facts.constant(v).is_some()) {
             d.op.operands(|v| {
                 let (next, load) = resolve(*v);
                 stats.forwarded_uses += usize::from(*v != next);
@@ -300,9 +306,7 @@ impl Function {
             for d in &mut block.definitions {
                 types.insert(d.value, d.ty);
                 let resolve = |v: Value| copies.get(&v).copied().unwrap_or(v);
-                if !matches!(d.op,Op::Binary{kind:Binary::Eq|Binary::Ult|Binary::Sub|Binary::Xor,lhs,rhs}
-                    if lhs!=rhs && resolve(lhs)==resolve(rhs))
-                {
+                if merged_operands(d.op, resolve).is_none() {
                     d.op.operands(|v| *v = resolve(*v));
                 }
                 if let Op::Extract { source, offset: 0 } = d.op

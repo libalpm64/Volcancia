@@ -35,7 +35,11 @@ pub(super) struct Arrays<'a> {
 
 impl Arrays<'_> {
     fn flush(&mut self, f: &mut Procedure) {
-        for (info, value) in self.pending.drain(..) {
+        self.flush_prefix(f, self.pending.len());
+    }
+
+    fn flush_prefix(&mut self, f: &mut Procedure, count: usize) {
+        for (info, value) in self.pending.drain(..count) {
             let slot = f.slots.len();
             f.slots.push(info);
             f.statements.push(Statement::Set { slot, value });
@@ -190,19 +194,14 @@ impl<'a> Parser<'a> {
         let mut required = BTreeSet::from([root]);
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            let mut push = |v| {
-                if required.insert(v) {
-                    stack.push(v)
+            let expr = &self.nodes[id].expr;
+            if matches!(expr, Expr::Read(_) | Expr::Symbol(_) | Expr::Simplify(_)) {
+                bail!("unsupported expression");
+            }
+            for input in expr.inputs() {
+                if required.insert(input) {
+                    stack.push(input);
                 }
-            };
-            match self.nodes[id].expr {
-                Expr::Unary(_, a) | Expr::Cast(a) => push(a),
-                Expr::Binary(_, a, b) => {
-                    push(a);
-                    push(b)
-                }
-                Expr::Literal(_) | Expr::Param(_) => {}
-                _ => bail!("unsupported expression"),
             }
         }
         let mut nodes = vec![];
@@ -271,7 +270,11 @@ impl<'a> Parser<'a> {
         Ok(Rhs::Expression { formula, slots })
     }
 
-    fn comparison(&self, id: Id) -> Result<(Type, Test, Atom, Atom)> {
+    fn comparison(
+        &mut self,
+        id: Id,
+        branch: Option<&Procedure>,
+    ) -> Result<(Type, Test, Atom, Atom)> {
         let Expr::Binary(op, l, r) = self.nodes[id].expr else {
             bail!("expected comparison")
         };
@@ -284,12 +287,20 @@ impl<'a> Parser<'a> {
             Binary::AtLeast => Test::Ge,
             _ => bail!("expected comparison"),
         };
-        Ok((
-            word(self.nodes[l].ty)?,
-            test,
-            self.simple(l)?,
-            self.simple(r)?,
-        ))
+        let ty = self.nodes[l].ty;
+        let simple = || Ok((word(ty)?, test, self.simple(l)?, self.simple(r)?));
+        match (simple(), branch) {
+            // Composite operands can be materialized only at a branch.
+            (Err(_), Some(f)) => {
+                ensure!(
+                    self.arrays.pending.is_empty(),
+                    "bind the computed array value before comparing it"
+                );
+                self.arrays.base = f.slots.len();
+                Ok((word(ty)?, test, self.materialize(l)?, self.materialize(r)?))
+            }
+            (result, _) => result,
+        }
     }
 
     // The preferred outcome falls through. Each leaf flushes only its
@@ -318,54 +329,19 @@ impl<'a> Parser<'a> {
                 Ok((n, y))
             }
             _ => {
-                // Materialize composite scalar operands at the branch, preserving
-                // short circuit order. Pending reads are already in source order.
-                let (ty, test, left, right) = match self.comparison(id) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let Expr::Binary(op, l, r) = self.nodes[id].expr else {
-                            return Err(err);
-                        };
-                        let test = match op {
-                            Binary::Equal => Test::Eq,
-                            Binary::Different => Test::Ne,
-                            Binary::Less => Test::Lt,
-                            Binary::AtMost => Test::Le,
-                            Binary::Greater => Test::Gt,
-                            Binary::AtLeast => Test::Ge,
-                            _ => return Err(err),
-                        };
-                        ensure!(
-                            self.arrays.pending.is_empty(),
-                            "bind the computed array value before comparing it"
-                        );
-                        self.arrays.base = f.slots.len();
-                        (
-                            word(self.nodes[l].ty)?,
-                            test,
-                            self.materialize(l)?,
-                            self.materialize(r)?,
-                        )
-                    }
+                let (ty, test, left, right) = self.comparison(id, Some(f))?;
+                let needed = |a| match a {
+                    Atom::Local(i) => i + 1,
+                    Atom::Constant(_) => 0,
                 };
-                let needed = [left, right]
-                    .iter()
-                    .filter_map(|a| match a {
-                        Atom::Local(i) => Some(*i + 1),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
-                let count = needed.saturating_sub(f.slots.len());
+                let count = needed(left)
+                    .max(needed(right))
+                    .saturating_sub(f.slots.len());
                 ensure!(
                     count <= self.arrays.pending.len(),
                     "missing condition operand"
                 );
-                for (info, value) in self.arrays.pending.drain(..count) {
-                    let slot = f.slots.len();
-                    f.slots.push(info);
-                    f.statements.push(Statement::Set { slot, value });
-                }
+                self.arrays.flush_prefix(f, count);
                 let at = f.statements.len();
                 f.statements.push(Statement::Branch {
                     ty,
@@ -387,7 +363,7 @@ impl<'a> Parser<'a> {
         self.expect("select")?;
         self.expect("(")?;
         let id = self.expression(1, 0)?;
-        let (ty, test, left, right) = self.comparison(id)?;
+        let (ty, test, left, right) = self.comparison(id, None)?;
         self.expect(",")?;
         let mut yes = self.expression(1, 0)?;
         self.expect(",")?;
@@ -568,23 +544,19 @@ impl<'a> Parser<'a> {
                     Self::set_target(f, site);
                 }
                 self.statements(f, functions, depth + 1)?;
+                let otherwise = !looping && self.take("else");
+                let jump = f.statements.len();
                 if looping {
                     f.statements.push(Statement::Jump(head));
-                    for site in no {
-                        Self::set_target(f, site);
-                    }
-                } else if self.take("else") {
-                    let jump = f.statements.len();
+                } else if otherwise {
                     f.statements.push(Statement::Jump(0));
-                    for site in no {
-                        Self::set_target(f, site);
-                    }
+                }
+                for site in no {
+                    Self::set_target(f, site);
+                }
+                if otherwise {
                     self.statements(f, functions, depth + 1)?;
                     Self::set_target(f, jump);
-                } else {
-                    for site in no {
-                        Self::set_target(f, site);
-                    }
                 }
                 continue;
             }

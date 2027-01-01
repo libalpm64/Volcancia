@@ -171,10 +171,7 @@ fn build(index: &RangeCompiler<'_, '_>, layout: &StructuralIr<'_>) -> Option<Pla
     let mut plan = Plan::default();
     let mut redirects = BTreeMap::new();
     for (n, target) in slots.into_iter().enumerate() {
-        let arm = &g.blocks[g
-            .blocks
-            .binary_search_by_key(&target, |b| b.begin_rva)
-            .ok()?];
+        let arm = g.block_at(target)?;
         // In one nonwrapping canonical image both sums have the same
         // sign, neither is zero and neither addition carries or overflows.
         // The 64-KiB delta leaves PF and AF unchanged. Thus an arm killing

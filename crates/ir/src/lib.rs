@@ -6,4 +6,9 @@ use volcanica_x64 as x64;
 // Keep the ir namespace while resolving its children directly under src/.
 #[path = "ir.rs"]
 mod ir;
+pub mod simd_rules;
 pub use ir::*;
+
+#[cfg(test)]
+#[path = "../build.rs"]
+mod rule_compiler;

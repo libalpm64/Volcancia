@@ -17,6 +17,10 @@ macro_rules! base_mem {
     };
 }
 
+#[cfg(test)]
+#[path = "../../../tests/unit/codegen/fixtures.rs"]
+mod fixtures;
+
 mod allocate;
 mod anchored;
 pub mod compact;

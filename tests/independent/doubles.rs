@@ -228,29 +228,18 @@ int main(void){
 
 #[test]
 fn upper_lanes_are_required_at_each_frontier() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    fs::write(
-        d.join("boundary.s"),
+    let bytes = assemble(
+        "boundary",
         r#"
 .text
-.globl boundary
-.seh_proc boundary
-boundary:
-sub $40,%rsp
-.seh_stackalloc 40
-.seh_endprologue
+seh_func boundary, 40
 test %ecx,%ecx
 je 1f
 vaddsd %xmm2,%xmm1,%xmm0
 1: call *%rdx
-add $40,%rsp
-ret
-.seh_endproc
+seh_return 40
 "#,
-    )
-    .unwrap();
-    let bytes = assembly_image(d, "boundary");
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let graph = a.at(entry(&a, "boundary")).unwrap();
     let mut ssa = ir::lift_independent(&graph).unwrap();
@@ -375,16 +364,11 @@ fn native_vex_control_restores_rounding_state() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    fs::write(
+    write_assembly(
         d.join("round.s"),
         r#"
 .text
-.globl round_ops
-.seh_proc round_ops
-round_ops:
-sub $56,%rsp
-.seh_stackalloc 56
-.seh_endprologue
+seh_func round_ops, 56
 vstmxcsr 32(%rsp)
 mov 32(%rsp),%eax
 or $0x1f80,%eax
@@ -394,9 +378,7 @@ vmovd %ecx,%xmm1
 vcvtss2si %xmm1,%eax
 vcvtsi2ss %eax,%xmm1,%xmm2
 vldmxcsr 32(%rsp)
-add $56,%rsp
-ret
-.seh_endproc
+seh_return 56
 "#,
     )
     .unwrap();
@@ -407,7 +389,7 @@ ret
         panic!("expected fixed SSA")
     };
     fs::write(d.join("emitted.bin"), body.fragment.bytes).unwrap();
-    fs::write(
+    write_assembly(
         d.join("reloc.s"),
         ".text\n.globl relocated\nrelocated:\n.incbin \"emitted.bin\"\n",
     )
@@ -453,21 +435,16 @@ int main(void) {
 
 #[test]
 fn computed_address_spill_keeps_the_exact_unwind_record() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    fs::write(
-        d.join("spill.s"),
+    let bytes = assemble(
+        "spill",
         r#"
 .section .rdata,"dr"
 .p2align 3
 coeff:
 .quad 42
 .text
-.globl spill_address
-.seh_proc spill_address
-spill_address:
-sub $72,%rsp
-.seh_stackalloc 72
+seh_func spill_address
+seh_alloc 72
 lea coeff(%rip),%rax
 movsd %xmm0,80(%rsp)
 mov %rax,48(%rsp)
@@ -478,13 +455,9 @@ movaps %xmm6,32(%rsp)
 mov 48(%rsp),%rcx
 mov (%rcx),%rax
 movaps 32(%rsp),%xmm6
-add $72,%rsp
-ret
-.seh_endproc
+seh_return 72
 "#,
-    )
-    .unwrap();
-    let bytes = assembly_image(d, "spill");
+    );
     let a = Analyzer::new(&bytes).unwrap();
     let pc = entry(&a, "spill_address");
     let row = a.map().lookup(pc).unwrap().range;

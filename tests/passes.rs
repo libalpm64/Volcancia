@@ -9,35 +9,12 @@ use volcanica::{
 
 const CLEAN: &str = include_str!("../examples/passes/cleanup.vc");
 
+#[path = "common/graph.rs"]
+mod graph;
+
 fn fixture(code: &[&[u8]]) -> ir::Function {
-    let mut pc = 0x1000;
-    let mut instructions = vec![];
-    for bytes in code.iter().copied().chain([&[0xc3][..]]) {
-        let instruction = x64::decode_typed(bytes, pc).unwrap();
-        instructions.push(cfg::Located {
-            rva: pc,
-            instruction,
-        });
-        pc += bytes.len() as u32;
-    }
-    ir::lift(&cfg::Graph {
-        range: cfg::CodeRange {
-            begin_rva: 0x1000,
-            end_rva: pc,
-            unwind_rva: None,
-        },
-        origin: cfg::Origin::Runtime,
-        blocks: vec![cfg::Block {
-            begin_rva: 0x1000,
-            end_rva: pc,
-            instructions,
-            edges: vec![],
-        }],
-        exception: None,
-        issues: vec![],
-        unvisited: vec![],
-    })
-    .unwrap()
+    let ops = code.iter().copied().chain([&[0xc3][..]]);
+    ir::lift(&graph::runtime(0x1000, ops, graph::typed)).unwrap()
 }
 
 const MOV: &[u8] = &[0x48, 0x89, 0xc8]; // rax = rcx

@@ -190,30 +190,7 @@ fn transfer(state: &mut State, loc: &cfg::Located) {
         }
         return;
     }
-    if i.modifier.is_none()
-        && (matches!(
-            i.mnemonic,
-            "mov"
-                | "movzx"
-                | "movsx"
-                | "movsxd"
-                | "lea"
-                | "add"
-                | "sub"
-                | "and"
-                | "or"
-                | "xor"
-                | "inc"
-                | "dec"
-                | "neg"
-                | "not"
-                | "shr"
-                | "sar"
-                | "shl"
-                | "rol"
-                | "ror"
-        ) || i.mnemonic.starts_with("set"))
-    {
+    if i.modifier.is_none() && (ops::basic_integer(i.mnemonic) || i.mnemonic.starts_with("set")) {
         let Some(&dst @ Register { name, bits }) = i.operands.first() else {
             return;
         };
@@ -279,15 +256,11 @@ pub fn recover(graph: &cfg::Graph) -> Result<Vec<Signature>> {
     for (r, v) in initial.iter_mut().enumerate() {
         v.origin = Some(Origin::Entry(r as u8))
     }
-    let mut work = Worklist::new(graph.range.begin_rva, initial, join).coalesced();
+    let mut work = Worklist::coalesced(graph.range.begin_rva, initial, join);
     let mut budget = cfg::MAX_INSTRUCTIONS.saturating_mul(4);
     let mut calls = BTreeMap::new();
     while let Some(pc) = work.pop() {
-        let b = &graph.blocks[graph
-            .blocks
-            .binary_search_by_key(&pc, |b| b.begin_rva)
-            .ok()
-            .context("unknown interface block")?];
+        let b = graph.block_at(pc).context("unknown interface block")?;
         budget = budget
             .checked_sub(1 + b.instructions.len())
             .context("interface analysis limit")?;
@@ -299,10 +272,7 @@ pub fn recover(graph: &cfg::Graph) -> Result<Vec<Signature>> {
             }
             transfer(&mut state, loc);
         }
-        for e in &b.edges {
-            if e.kind == cfg::EdgeKind::Call || e.resolution != cfg::Resolution::Block {
-                continue;
-            }
+        for e in b.local_edges() {
             let next = u32::try_from(e.target_rva.context("missing successor")?)?;
             // Static PCs may execute again. Never use a previous iteration's
             // definition as an identity for the next dynamic value.

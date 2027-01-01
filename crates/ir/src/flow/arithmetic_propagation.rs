@@ -159,12 +159,14 @@ impl CopiesGraph {
                         Op::Insert { base, part, offset }
                             if offset % 8 == 0 && ix.ty(part)?.bits() % 8 == 0 =>
                         {
-                            let start = offset / 8;
-                            if (start..start + width(part)).contains(&i) {
-                                Ssa(part, i - start)
-                            } else {
-                                Ssa(base, i)
-                            }
+                            let (v, at) = crate::ir::inserted_slice(
+                                base,
+                                part,
+                                offset,
+                                ix.ty(part)?,
+                                i * 8..i * 8 + 8,
+                            )?;
+                            Ssa(v, at / 8)
                         }
                         Op::ByteSwap { source } => Ssa(source, n - 1 - i),
                         Op::Select { yes, no, .. } => {

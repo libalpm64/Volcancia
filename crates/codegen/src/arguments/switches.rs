@@ -16,17 +16,7 @@ fn reaching_lea(g: &cfg::Graph, at: u32, reg: u8, scheduled: bool) -> Option<&cf
     if reg == 4 {
         return None;
     }
-    let mut incoming = BTreeMap::<u32, Vec<u32>>::new();
-    for b in &g.blocks {
-        for edge in &b.edges {
-            if edge.resolution == Resolution::Block && edge.kind != EdgeKind::Call {
-                incoming
-                    .entry(u32::try_from(edge.target_rva?).ok()?)
-                    .or_default()
-                    .push(b.begin_rva);
-            }
-        }
-    }
+    let incoming = g.local_predecessors()?;
     let mut found: Option<&cfg::Located> = None;
     let mut visited = BTreeSet::new();
     let mut pending = vec![at];
@@ -37,7 +27,7 @@ fn reaching_lea(g: &cfg::Graph, at: u32, reg: u8, scheduled: bool) -> Option<&cf
         if visited.len() > 512 {
             return None;
         }
-        let b = &g.blocks[g.blocks.binary_search_by_key(&pc, |b| b.begin_rva).ok()?];
+        let b = g.block_at(pc)?;
         for loc in b.instructions.iter().rev() {
             let i = &loc.instruction;
             if i.modifier.is_some() {
@@ -87,7 +77,7 @@ fn reaching_lea(g: &cfg::Graph, at: u32, reg: u8, scheduled: bool) -> Option<&cf
         if pc == g.range.begin_rva {
             return None;
         }
-        pending.extend(incoming.get(&pc)?);
+        pending.extend(incoming.get(&pc)?.iter().map(|b| b.begin_rva));
     }
     found
 }
@@ -153,11 +143,9 @@ fn bounded_index(
             return None;
         }
         let mut preds = g.blocks.iter().filter(|b| {
-            b.edges.iter().any(|e| {
-                e.target_rva == Some(i64::from(pc))
-                    && e.resolution == Resolution::Block
-                    && e.kind != EdgeKind::Call
-            })
+            b.edges
+                .iter()
+                .any(|e| e.target_rva == Some(i64::from(pc)) && e.is_local_successor())
         });
         let pred = preds.next()?;
         if preds.next().is_some() {
@@ -560,17 +548,14 @@ fn expand_once(a: &Analyzer<'_>, g: cfg::Graph, extra: &BTreeSet<u32>) -> cfg::G
         return g;
     };
     if !expanded.issues.is_empty()
-        || targets.iter().any(|dest| {
-            expanded
-                .blocks
-                .binary_search_by_key(dest, |b| b.begin_rva)
-                .is_err()
-        })
+        || targets
+            .iter()
+            .any(|dest| expanded.block_index(*dest).is_none())
     {
         return g;
     }
     for (&at, targets) in &tables {
-        let Ok(index) = expanded.blocks.binary_search_by_key(&at, |b| b.begin_rva) else {
+        let Some(index) = expanded.block_index(at) else {
             return g;
         };
         // Recheck after restoring all case edges. Before that, newly decoded

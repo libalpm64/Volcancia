@@ -82,26 +82,8 @@ impl Lanes {
     pub(super) fn advance(&mut self, i: &Decoded, before: &State, after: &State) {
         let ops = i.operands.as_slice();
         let first = ops.first().copied();
-        let scalar = matches!(
-            i.mnemonic,
-            "mov"
-                | "lea"
-                | "movzx"
-                | "movsx"
-                | "movsxd"
-                | "add"
-                | "sub"
-                | "or"
-                | "and"
-                | "xor"
-                | "inc"
-                | "dec"
-                | "neg"
-                | "not"
-                | "shl"
-                | "shr"
-                | "sar"
-        ) || i.mnemonic.starts_with("set")
+        let scalar = ops::Proof::Scalar.allows(i.mnemonic)
+            || i.mnemonic.starts_with("set")
             || i.mnemonic.starts_with("cmov")
             || slots::caller_vector_move(i.mnemonic);
         let flags_only = matches!(i.mnemonic, "cmp" | "test" | "bt" | "nop");
@@ -158,13 +140,7 @@ impl Lanes {
                     || (i.mnemonic == "mov"
                         && matches!(
                             ops,
-                            [
-                                Register {
-                                    name: "al",
-                                    bits: 8
-                                },
-                                Memory { bits: 8, .. } | Operand::Immediate { .. }
-                            ]
+                            [gpr::AL, Memory { bits: 8, .. } | Operand::Immediate { .. }]
                         ))
             }
             _ => false,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixtures::unwind_code;
 use volcanica_x64::decode_typed;
 
 #[test]
@@ -25,11 +26,9 @@ fn only_entry_captures_can_bypass_the_repeat_screen() {
 #[test]
 fn callback_update_requires_exact_aligned_dword_and_read_mode() {
     let mut frame = Frame {
-        allocation: 48,
         saved: vec![5],
         frame_pointer: Some(-16),
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(48)
     };
     let store = decode_typed(&[0x89, 0x45, 56], 0).unwrap();
     let add = decode_typed(&[0x83, 0x44, 0x24, 96, 0xff], 0).unwrap();
@@ -58,11 +57,9 @@ fn callback_update_requires_exact_aligned_dword_and_read_mode() {
 #[test]
 fn replay_overwrite_requires_exact_scalar_destination() {
     let frame = Frame {
-        allocation: 48,
         saved: vec![5],
         frame_pointer: Some(-16),
-        frame_offset: 0,
-        prologue: vec![],
+        ..crate::fixtures::frame(48)
     };
     let mut op = Access {
         source_rva: 0,
@@ -98,10 +95,7 @@ fn replay_overwrite_requires_exact_scalar_destination() {
 }
 
 fn indirect(bytes: &[u8]) -> cfg::Located {
-    cfg::Located {
-        rva: 0x1040,
-        instruction: decode_typed(bytes, 0x1040).unwrap(),
-    }
+    crate::fixtures::located(0x1040, bytes)
 }
 
 fn call_frame() -> Frame {
@@ -172,29 +166,14 @@ fn call_home_needs_full_prior_argument_store() {
         ..full.clone()
     }));
     assert!(call_slot(&frame, &call, 4).is_err());
-    frame.prologue.push(volcanica_core::unwind::Code {
-        end_offset: 3,
-        op: Operation::Save {
-            register: 3,
-            offset: 80,
-        },
-    });
+    frame.prologue.push(unwind_code::save(3, 3, 80));
     assert!(checked_call_slot(&frame, &call, 4, &[full]).is_err());
 }
 
 #[test]
 fn stack_extent_replays_the_whole_choice_read() {
-    let frame = Frame {
-        allocation: 64,
-        saved: vec![],
-        frame_pointer: None,
-        frame_offset: 0,
-        prologue: vec![],
-    };
-    let loc = cfg::Located {
-        rva: 0x41,
-        instruction: decode_typed(&[0x8b, 0x44, 0x24, 0x20], 0x41).unwrap(),
-    };
+    let frame = crate::fixtures::frame(64);
+    let loc = crate::fixtures::located(0x41, &[0x8b, 0x44, 0x24, 0x20]);
     let read = |argc| access(&frame, &loc, argc, false).unwrap().unwrap();
     let mut expected = read(16);
     assert_eq!((expected.entry_offset, expected.bytes), (-32, 4));

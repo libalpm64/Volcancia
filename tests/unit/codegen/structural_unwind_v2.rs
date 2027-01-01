@@ -7,10 +7,7 @@ const CHILD: RuntimeFunction = RuntimeFunction {
 };
 
 fn site(bytes: &[u8]) -> Located {
-    Located {
-        rva: CHILD.begin_rva,
-        instruction: decode_typed(bytes, CHILD.begin_rva).unwrap(),
-    }
+    crate::fixtures::located(CHILD.begin_rva, bytes)
 }
 
 #[test]
@@ -54,14 +51,12 @@ fn secondary_transfer_requires_the_proven_destination() {
         ),
     ] {
         let loc = site(bytes);
-        let mut edges = [Edge {
-            from_rva: loc.rva,
+        let mut edges = [crate::fixtures::edge(
+            loc.rva,
             kind,
-            target_rva: loc.instruction.direct_target(),
+            loc.instruction.direct_target(),
             resolution,
-            target_owner_rva: None,
-            slot_rva: None,
-        }];
+        )];
         assert!(secondary_disp32(&loc, bytes, &edges, &[CHILD]));
         assert!(!secondary_disp32(&loc, bytes, &[], &[CHILD]));
         edges[0].resolution = Resolution::UnvisitedTarget;
